@@ -100,6 +100,21 @@ Files:
   `InstanceBufferShrinkTracker` shrinks oversized `instance_data` buffers/textures back to their
   `2 MiB` baseline once usage remains `<= 50%` of baseline for `60` frames or `2 s` (resetting on
   any spike or grow to prevent thrashing), scheduling a reclaim poll right after submit.
+- **2-slot ping-pong `MAP_WRITE | COPY_SRC` video staging pool (`src/atlas_reclaim.rs`,
+  `src/wgpu_atlas.rs`):**
+  - With the `4 MiB..4 MiB` `MemoryHints::Manual` cap keeping active idle VRAM at `40 MB`,
+    per-frame `queue.write_texture` uploads (`>= 4 MiB`) previously triggered fresh personal
+    `VkDeviceMemory` allocations, mappings, ~2,025 page faults, and frees at 60 Hz.
+  - `VideoStagingPool<wgpu::Buffer>` (bounded to `2` slots, 256-byte row-aligned via
+    `compute_staged_upload_layout`) reuses pre-mapped `MAP_WRITE | COPY_SRC` staging buffers for
+    dedicated video uploads (`width >= 1024 || height >= 1024`), submits
+    `encoder.copy_buffer_to_texture(...)` and re-arms `map_async(MapMode::Write)` outside the atlas
+    mutex, and falls back to `queue.write_texture` only if both slots are concurrently in flight.
+  - Idle staging buffers expire after the same `350 ms` `RECYCLED_DEDICATED_TTL` (drained in
+    `before_frame()` and `wgpu-atlas-recycle-sweep`) and are purged immediately in
+    `purge_recycled_dedicated()` (invoked by `unconfigure_surface()` / `destroy()`), `clear()`,
+    `handle_device_lost()`, and `Drop`, preserving `40 MB` active idle VRAM (`0.00 MB` sticky
+    delta) and `0.0 MB` `closed_to_tray` VRAM.
 - Unit tests in `src/atlas_reclaim.rs` run via `tests/gpui_vendor_patches.rs` in `cargo test --workspace`.
 
 ## Tests

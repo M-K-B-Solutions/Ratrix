@@ -21,8 +21,8 @@ use crate::{
     layouts::{
         layout_a::{
             cached_sidebar_room_indices, clear_sidebar_room_list_cache,
-            compute_shell_sidebar_fingerprint, partition_sidebar_sections_with_unjoined,
-            render_empty_section_note, render_unjoined_space_room_row, resolve_sidebar_space_title,
+            partition_sidebar_sections_with_unjoined, render_empty_section_note,
+            render_unjoined_space_room_row, resolve_sidebar_space_title,
             should_show_customize_space_button, SidebarCacheGate,
         },
         shared::{
@@ -43,7 +43,8 @@ use crate::{
     },
 };
 
-/// Cached GPUI 0.3 view wrapping Layout B's non-focused compact left room rail.
+/// Cached GPUI 0.3 view wrapping Layout B's non-focused compact left room rail (excluding the
+/// tiny uncached bottom user/RTT bar so 1 Hz RTT jitter never invalidates the compact room list).
 ///
 /// Subscribes to `RatrixShell` via `cx.observe` gated by [`SidebarCacheGate`] so `VideoViewport`
 /// 60 Hz ticks and unrelated shell/telemetry updates never dirty or rebuild the compact room rail.
@@ -57,8 +58,8 @@ impl gpui::Render for CachedLayoutBSidebar {
         let Some(shell) = self.shell.upgrade() else {
             return div().into_any_element();
         };
-        let fp = compute_shell_sidebar_fingerprint(shell.read(cx), current_unix_ms());
-        self.gate.record_rendered(fp);
+        self.gate
+            .seed_from_shell_if_needed(shell.read(cx), current_unix_ms());
         shell.update(cx, |shell, shell_cx| {
             render_layout_b_sidebar_contents(shell, shell_cx)
         })
@@ -66,11 +67,8 @@ impl gpui::Render for CachedLayoutBSidebar {
 }
 
 fn layout_b_sidebar_cached_style() -> StyleRefinement {
-    let mut style = StyleRefinement {
-        flex_shrink: Some(0.0),
-        ..Default::default()
-    };
-    style.size.width = Some(px(spacing::COMPACT_RAIL_WIDTH).into());
+    let mut style = StyleRefinement::default();
+    style.size.width = Some(relative(1.0).into());
     style.size.height = Some(relative(1.0).into());
     style
 }
@@ -94,8 +92,10 @@ fn get_or_create_layout_b_sidebar(cx: &mut Context<RatrixShell>) -> Entity<Cache
             .observe(
                 &shell_entity,
                 |sidebar: &mut CachedLayoutBSidebar, shell, cx| {
-                    let fp = compute_shell_sidebar_fingerprint(shell.read(cx), current_unix_ms());
-                    if sidebar.gate.observe_fingerprint(fp) {
+                    if sidebar
+                        .gate
+                        .observe_shell(shell.read(cx), current_unix_ms())
+                    {
                         cx.notify();
                     }
                 },
@@ -140,6 +140,22 @@ pub fn render_layout_b(
     let drawer_dragging = shell.is_dragging_layout_b_drawer();
 
     let cached_sidebar = get_or_create_layout_b_sidebar(cx);
+
+    let is_voice_room = state
+        .active_room()
+        .is_some_and(|r| r.kind == RoomKind::Voice);
+    let call_vis = CallUiVisibility::compute_with_media(
+        state.layout,
+        rtc.connection.is_active(),
+        shell.call_stage_override,
+        shell.has_active_call_video(),
+        &state.active_room_id,
+        rtc.active_room_id.as_deref(),
+        is_voice_room,
+    );
+    // Keep the bottom user / mini call status bar uncached so live 1 Hz RTT updates cleanly
+    // without invalidating or rebuilding the cached compact room rail.
+    let bottom_bar = render_bottom_user_bar(shell, "layout-b", call_vis, cx);
 
     // Keep Call Stage and right chat drawer (with focused composer input) uncached.
     let main_workspace: Vec<AnyElement> = if show_call_stage {
@@ -198,7 +214,25 @@ pub fn render_layout_b(
         .min_w_0()
         .min_h_0()
         .w_full()
-        .child(cached_sidebar.cached(layout_b_sidebar_cached_style()))
+        .child(
+            div()
+                .w(px(spacing::COMPACT_RAIL_WIDTH))
+                .flex_shrink_0()
+                .h_full()
+                .bg(mono_rgb(palette::BG_ELEVATED))
+                .border_r_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(cached_sidebar.cached(layout_b_sidebar_cached_style())),
+                )
+                .child(bottom_bar),
+        )
         .children(main_workspace)
         .into_any_element()
 }
@@ -578,27 +612,11 @@ fn render_layout_b_sidebar_contents(
         })
         .collect();
 
-    let is_voice_room = state
-        .active_room()
-        .is_some_and(|r| r.kind == RoomKind::Voice);
-    let call_vis = CallUiVisibility::compute_with_media(
-        state.layout,
-        call_active,
-        shell.call_stage_override,
-        shell.has_active_call_video(),
-        &active_room_id,
-        active_call_room_id.as_deref(),
-        is_voice_room,
-    );
-    let bottom_bar = render_bottom_user_bar(shell, "layout-b", call_vis, cx);
     let quick_switcher_open = shell.is_quick_jump_open();
 
-    // Left compact room rail
+    // Left compact room rail top pane (bottom user/RTT bar sits outside this CachedView).
     div()
         .size_full()
-        .bg(mono_rgb(palette::BG_ELEVATED))
-        .border_r_1()
-        .border_color(mono_rgb(palette::BORDER_SUBTLE))
         .flex()
         .flex_col()
         .child(
@@ -698,6 +716,7 @@ fn render_layout_b_sidebar_contents(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .overflow_x_hidden()
                 .py(px(spacing::SPACE_2))
                 .flex()
                 .flex_col()
@@ -705,7 +724,6 @@ fn render_layout_b_sidebar_contents(
                 .children(pending_invites_section)
                 .children(section_elements),
         )
-        .child(bottom_bar)
         .into_any_element()
 }
 

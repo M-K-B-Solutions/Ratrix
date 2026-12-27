@@ -34,14 +34,10 @@ use crate::{
     },
     rtc_bridge::UiRtcState,
     shell::RatrixShell,
-    style::{
-        classify_call_quality, mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb,
-        mono_toggle_button,
-    },
+    style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
     views::call_stage::{
         cached_room_call_participants, clear_room_call_participants_cache, CallParticipantBadge,
-        CallStageOverride,
     },
 };
 
@@ -276,14 +272,67 @@ impl SidebarRoomListCache {
     }
 }
 
+/// O(1) non-`AppState`/non-`UiRtcState` shell UI snapshot checked before running the full
+/// sidebar content fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SidebarUiSnapshot {
+    pub local_speaking: bool,
+    pub dm_modal_open: bool,
+    pub create_space_modal_open: bool,
+    pub room_modal_open: bool,
+    pub quick_switcher_open: bool,
+    pub space_header_active: bool,
+    pub voice_details_open: bool,
+    pub open_mixer_participant_hash: u64,
+    pub media_assets_len: usize,
+    pub media_assets_bytes: usize,
+}
+
+#[inline]
+fn hash_optional_str(value: Option<&str>) -> u64 {
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+pub(crate) fn capture_shell_sidebar_ui_snapshot(shell: &RatrixShell) -> SidebarUiSnapshot {
+    let state = shell.state();
+    let rtc = shell.rtc_state();
+    let active_space_id = &state.active_space_id;
+    let space_header_active = shell.is_space_header_actions_menu_open(active_space_id)
+        || shell.is_space_settings_modal_open();
+    SidebarUiSnapshot {
+        local_speaking: rtc.connection.is_active() && shell.mic_meter().gate_open,
+        dm_modal_open: shell.is_dm_modal_open(),
+        create_space_modal_open: shell.is_create_space_modal_open(),
+        room_modal_open: shell.is_room_modal_open(),
+        quick_switcher_open: shell.is_quick_jump_open(),
+        space_header_active,
+        voice_details_open: shell.voice_details_popover.is_some(),
+        open_mixer_participant_hash: hash_optional_str(
+            shell
+                .participant_mixer_popover
+                .as_ref()
+                .map(|p| p.participant_id.as_str()),
+        ),
+        media_assets_len: shell.media_assets.len(),
+        media_assets_bytes: shell.media_assets.total_bytes(),
+    }
+}
+
 /// Pure invalidation gate for [`CachedLayoutASidebar`] and [`CachedLayoutBSidebar`].
 ///
-/// Tracks the last rendered sidebar content fingerprint so unrelated `RatrixShell` notifies
-/// (60 Hz video frames, telemetry HUD updates, mic meter levels, composer typing) do not
-/// call `cx.notify()` on the cached sidebar entity or trigger a GPUI `CachedView` rebuild.
+/// Uses an O(1) ABA-safe `Weak<AppState>` / `Weak<UiRtcState>` + [`SidebarUiSnapshot`] fast-path
+/// before hashing the full sidebar content fingerprint, and stores the fingerprint computed in
+/// `observe` so `render()` reuses it without computing a duplicate fingerprint.
 #[derive(Debug, Default)]
 pub(crate) struct SidebarCacheGate {
     last_fingerprint: Option<u64>,
+    last_state_weak: Weak<AppState>,
+    last_rtc_weak: Weak<UiRtcState>,
+    last_ui: Option<SidebarUiSnapshot>,
+    next_call_member_expiry_ms: Option<u64>,
+    fast_path_hits: u64,
     invalidations: u64,
     skips: u64,
 }
@@ -295,6 +344,7 @@ impl SidebarCacheGate {
     }
 
     /// Records the fingerprint just rendered so the first shell notify compares against it.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_rendered(&mut self, fingerprint: u64) {
         self.last_fingerprint = Some(fingerprint);
@@ -312,6 +362,75 @@ impl SidebarCacheGate {
             self.invalidations = self.invalidations.saturating_add(1);
             true
         }
+    }
+
+    /// O(1) fast-path observer comparing `(Weak<AppState>, Weak<UiRtcState>, SidebarUiSnapshot)`
+    /// and active-call member expiration before invoking `compute_fingerprint`.
+    pub(crate) fn observe_with_fast_path(
+        &mut self,
+        state: &Arc<AppState>,
+        rtc: &Arc<UiRtcState>,
+        ui: SidebarUiSnapshot,
+        now_ms: u64,
+        compute_fingerprint: impl FnOnce() -> (u64, Option<u64>),
+    ) -> bool {
+        let expiry_still_valid = self
+            .next_call_member_expiry_ms
+            .is_none_or(|expiry_ms| now_ms <= expiry_ms);
+        if self.last_fingerprint.is_some()
+            && expiry_still_valid
+            && self.last_ui.as_ref() == Some(&ui)
+            && self.last_state_weak.strong_count() > 0
+            && self.last_rtc_weak.strong_count() > 0
+            && std::ptr::eq(self.last_state_weak.as_ptr(), Arc::as_ptr(state))
+            && std::ptr::eq(self.last_rtc_weak.as_ptr(), Arc::as_ptr(rtc))
+        {
+            self.fast_path_hits = self.fast_path_hits.saturating_add(1);
+            self.skips = self.skips.saturating_add(1);
+            return false;
+        }
+
+        let (fingerprint, next_expiry_ms) = compute_fingerprint();
+        self.last_state_weak = Arc::downgrade(state);
+        self.last_rtc_weak = Arc::downgrade(rtc);
+        self.last_ui = Some(ui);
+        self.next_call_member_expiry_ms = next_expiry_ms;
+        self.observe_fingerprint(fingerprint)
+    }
+
+    /// Observes a live [`RatrixShell`] using the O(1) pointer fast-path and stores the resulting
+    /// fingerprint for `render()` to reuse.
+    pub(crate) fn observe_shell(&mut self, shell: &RatrixShell, now_ms: u64) -> bool {
+        let state = shell.state_arc();
+        let rtc = shell.rtc_state_arc();
+        let ui = capture_shell_sidebar_ui_snapshot(shell);
+        self.observe_with_fast_path(&state, &rtc, ui, now_ms, || {
+            compute_shell_sidebar_fingerprint_with_expiry(shell, now_ms)
+        })
+    }
+
+    /// Seeds the initial fingerprint on first render only; subsequent renders reuse the
+    /// fingerprint already stored by [`Self::observe_shell`].
+    pub(crate) fn seed_from_shell_if_needed(&mut self, shell: &RatrixShell, now_ms: u64) {
+        if self.last_fingerprint.is_some() {
+            return;
+        }
+        let state = shell.state_arc();
+        let rtc = shell.rtc_state_arc();
+        let ui = capture_shell_sidebar_ui_snapshot(shell);
+        let (fingerprint, next_expiry_ms) =
+            compute_shell_sidebar_fingerprint_with_expiry(shell, now_ms);
+        self.last_fingerprint = Some(fingerprint);
+        self.last_state_weak = Arc::downgrade(&state);
+        self.last_rtc_weak = Arc::downgrade(&rtc);
+        self.last_ui = Some(ui);
+        self.next_call_member_expiry_ms = next_expiry_ms;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn fast_path_hits(&self) -> u64 {
+        self.fast_path_hits
     }
 
     #[cfg(test)]
@@ -332,8 +451,6 @@ pub(crate) struct SidebarFingerprintInputs<'a> {
     pub state: &'a AppState,
     pub rtc: &'a UiRtcState,
     pub local_speaking: bool,
-    pub call_stage_override: CallStageOverride,
-    pub has_active_call_video: bool,
     pub dm_modal_open: bool,
     pub create_space_modal_open: bool,
     pub room_modal_open: bool,
@@ -346,15 +463,19 @@ pub(crate) struct SidebarFingerprintInputs<'a> {
 }
 
 /// Computes a deterministic, zero-allocation content fingerprint over every field rendered by
-/// `CachedLayoutASidebar` and `CachedLayoutBSidebar`.
+/// `CachedLayoutASidebar` and `CachedLayoutBSidebar`, along with the earliest expiration timestamp
+/// among currently live `active_call_members`.
 ///
 /// Deliberately excludes video frame ticks, `VideoViewport` state, composer input, timeline
-/// content, and telemetry fields that are not displayed in the sidebar (RTT/quality are only
-/// hashed when the docked mini call bar is actually visible).
-pub(crate) fn compute_sidebar_cache_fingerprint(inputs: &SidebarFingerprintInputs<'_>) -> u64 {
+/// content, and volatile 1 Hz telemetry (`rtt_ms` / `packet_loss_pct` / FPS / bitrate — live RTT
+/// renders in the tiny uncached bottom user bar outside the cached room tree).
+pub(crate) fn compute_sidebar_cache_fingerprint_with_expiry(
+    inputs: &SidebarFingerprintInputs<'_>,
+) -> (u64, Option<u64>) {
     let state = inputs.state;
     let rtc = inputs.rtc;
     let mut h = DefaultHasher::new();
+    let mut next_call_member_expiry_ms: Option<u64> = None;
 
     std::mem::discriminant(&state.layout).hash(&mut h);
     state.auth.user_id().hash(&mut h);
@@ -452,6 +573,9 @@ pub(crate) fn compute_sidebar_cache_fingerprint(inputs: &SidebarFingerprintInput
         rid.hash(&mut h);
         for m in members {
             if m.is_live_at(inputs.now_ms) {
+                let expiry_ms = m.created_ts_ms.saturating_add(m.expires_ms);
+                next_call_member_expiry_ms =
+                    Some(next_call_member_expiry_ms.map_or(expiry_ms, |cur| cur.min(expiry_ms)));
                 m.user_id.hash(&mut h);
                 m.display_name.hash(&mut h);
                 m.avatar_url.hash(&mut h);
@@ -464,6 +588,22 @@ pub(crate) fn compute_sidebar_cache_fingerprint(inputs: &SidebarFingerprintInput
                 }
             }
         }
+    }
+
+    // Track per-room server-mute state (`power_level < events_default`) so sidebar call rows
+    // and moderation badges react immediately when moderators mute/unmute room members.
+    state.room_members.len().hash(&mut h);
+    for (rid, snap) in state.room_members.iter() {
+        rid.hash(&mut h);
+        snap.events_default.hash(&mut h);
+        let mut muted_count = 0usize;
+        for member in &snap.members {
+            if snap.is_member_muted(member) {
+                muted_count += 1;
+                member.user_id.hash(&mut h);
+            }
+        }
+        muted_count.hash(&mut h);
     }
 
     let call_active = rtc.connection.is_active();
@@ -507,28 +647,6 @@ pub(crate) fn compute_sidebar_cache_fingerprint(inputs: &SidebarFingerprintInput
         }
     }
 
-    let is_voice_room = state
-        .active_room()
-        .is_some_and(|r| r.kind == RoomKind::Voice);
-    let call_vis = CallUiVisibility::compute_with_media(
-        state.layout,
-        call_active,
-        inputs.call_stage_override,
-        inputs.has_active_call_video,
-        &state.active_room_id,
-        rtc.active_room_id.as_deref(),
-        is_voice_room,
-    );
-    call_vis.show_mini_call_bar.hash(&mut h);
-    if call_vis.show_mini_call_bar && call_active {
-        rtc.telemetry.rtt_ms.hash(&mut h);
-        std::mem::discriminant(&classify_call_quality(
-            rtc.telemetry.rtt_ms,
-            rtc.telemetry.packet_loss_pct,
-        ))
-        .hash(&mut h);
-    }
-
     inputs.dm_modal_open.hash(&mut h);
     inputs.create_space_modal_open.hash(&mut h);
     inputs.room_modal_open.hash(&mut h);
@@ -536,23 +654,30 @@ pub(crate) fn compute_sidebar_cache_fingerprint(inputs: &SidebarFingerprintInput
     inputs.space_header_active.hash(&mut h);
     inputs.voice_details_open.hash(&mut h);
     inputs.open_mixer_participant_id.hash(&mut h);
-    h.finish()
+    (h.finish(), next_call_member_expiry_ms)
 }
 
-/// Computes the sidebar cache fingerprint directly from a live [`RatrixShell`].
-pub(crate) fn compute_shell_sidebar_fingerprint(shell: &RatrixShell, now_ms: u64) -> u64 {
+#[cfg(test)]
+pub(crate) fn compute_sidebar_cache_fingerprint(inputs: &SidebarFingerprintInputs<'_>) -> u64 {
+    compute_sidebar_cache_fingerprint_with_expiry(inputs).0
+}
+
+/// Computes the sidebar cache fingerprint and next active-call member expiry directly from a live
+/// [`RatrixShell`].
+pub(crate) fn compute_shell_sidebar_fingerprint_with_expiry(
+    shell: &RatrixShell,
+    now_ms: u64,
+) -> (u64, Option<u64>) {
     let state = shell.state();
     let rtc = shell.rtc_state();
     let active_space_id = &state.active_space_id;
     let space_header_active = shell.is_space_header_actions_menu_open(active_space_id)
         || shell.is_space_settings_modal_open();
     let avatar_state_tag = |mxc: &str| shell.media_assets.state_tag(mxc);
-    compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
+    compute_sidebar_cache_fingerprint_with_expiry(&SidebarFingerprintInputs {
         state,
         rtc,
         local_speaking: shell.mic_meter().gate_open,
-        call_stage_override: shell.call_stage_override,
-        has_active_call_video: shell.has_active_call_video(),
         dm_modal_open: shell.is_dm_modal_open(),
         create_space_modal_open: shell.is_create_space_modal_open(),
         room_modal_open: shell.is_room_modal_open(),
@@ -568,7 +693,107 @@ pub(crate) fn compute_shell_sidebar_fingerprint(shell: &RatrixShell, now_ms: u64
     })
 }
 
-/// Cached GPUI 0.3 view wrapping Layout A's non-focused Space Rail + Room Tree + Bottom User Bar.
+/// Pure invalidation gate for Layout A's Space Rail (`AppState` + modal/avatar state only).
+/// Never misses its O(1) pointer fast-path on `UiRtcState` telemetry/call updates.
+#[derive(Debug, Default)]
+struct SpaceRailCacheGate {
+    last_fingerprint: Option<u64>,
+    last_state_weak: Weak<AppState>,
+    last_create_space_modal_open: bool,
+    last_media_assets_len: usize,
+    last_media_assets_bytes: usize,
+}
+
+impl SpaceRailCacheGate {
+    fn compute_fingerprint(shell: &RatrixShell) -> u64 {
+        let state = shell.state();
+        let mut h = DefaultHasher::new();
+        state.active_space_id.hash(&mut h);
+        shell.is_create_space_modal_open().hash(&mut h);
+        state.pending_invites.len().hash(&mut h);
+        count_direct_pending_invites(&state.pending_invites).hash(&mut h);
+        state.spaces.len().hash(&mut h);
+        for space in state.spaces.iter() {
+            space.id.hash(&mut h);
+            space.code.hash(&mut h);
+            space.is_synthetic_dm_bucket.hash(&mut h);
+            if !space.is_synthetic_dm_bucket {
+                if let Some(mxc) = state.space_avatar_url(&space.id) {
+                    mxc.hash(&mut h);
+                    shell.media_assets.state_tag(mxc).hash(&mut h);
+                }
+            }
+        }
+        for room in state.rooms.iter() {
+            room.space_id.hash(&mut h);
+            room.is_invited.hash(&mut h);
+            (room.unread_count > 0
+                && state.room_notification_mode_for(&room.id) != RoomNotificationMode::Muted)
+                .hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn observe_shell(&mut self, shell: &RatrixShell) -> bool {
+        let state = shell.state_arc();
+        let create_open = shell.is_create_space_modal_open();
+        let media_len = shell.media_assets.len();
+        let media_bytes = shell.media_assets.total_bytes();
+        if self.last_fingerprint.is_some()
+            && self.last_create_space_modal_open == create_open
+            && self.last_media_assets_len == media_len
+            && self.last_media_assets_bytes == media_bytes
+            && self.last_state_weak.strong_count() > 0
+            && std::ptr::eq(self.last_state_weak.as_ptr(), Arc::as_ptr(&state))
+        {
+            return false;
+        }
+        let fp = Self::compute_fingerprint(shell);
+        self.last_state_weak = Arc::downgrade(&state);
+        self.last_create_space_modal_open = create_open;
+        self.last_media_assets_len = media_len;
+        self.last_media_assets_bytes = media_bytes;
+        if self.last_fingerprint == Some(fp) {
+            false
+        } else {
+            self.last_fingerprint = Some(fp);
+            true
+        }
+    }
+
+    fn seed_from_shell_if_needed(&mut self, shell: &RatrixShell) {
+        if self.last_fingerprint.is_some() {
+            return;
+        }
+        let state = shell.state_arc();
+        self.last_fingerprint = Some(Self::compute_fingerprint(shell));
+        self.last_state_weak = Arc::downgrade(&state);
+        self.last_create_space_modal_open = shell.is_create_space_modal_open();
+        self.last_media_assets_len = shell.media_assets.len();
+        self.last_media_assets_bytes = shell.media_assets.total_bytes();
+    }
+}
+
+/// Cached GPUI 0.3 view wrapping Layout A's narrow Space Rail.
+struct CachedLayoutASpaceRail {
+    shell: WeakEntity<RatrixShell>,
+    gate: SpaceRailCacheGate,
+}
+
+impl gpui::Render for CachedLayoutASpaceRail {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        self.gate.seed_from_shell_if_needed(shell.read(cx));
+        shell.update(cx, |shell, shell_cx| {
+            render_layout_a_space_rail_contents(shell, shell_cx)
+        })
+    }
+}
+
+/// Cached GPUI 0.3 view wrapping Layout A's non-focused Room & Voice Tree (excluding the tiny
+/// uncached bottom user/RTT bar so 1 Hz RTT jitter never invalidates the room tree).
 ///
 /// Subscribes to `RatrixShell` via `cx.observe` gated by [`SidebarCacheGate`] so `VideoViewport`
 /// 60 Hz ticks and unrelated shell/telemetry updates never dirty or rebuild this subtree.
@@ -582,28 +807,41 @@ impl gpui::Render for CachedLayoutASidebar {
         let Some(shell) = self.shell.upgrade() else {
             return div().into_any_element();
         };
-        let fp = compute_shell_sidebar_fingerprint(shell.read(cx), current_unix_ms());
-        self.gate.record_rendered(fp);
+        self.gate
+            .seed_from_shell_if_needed(shell.read(cx), current_unix_ms());
         shell.update(cx, |shell, shell_cx| {
             render_layout_a_sidebar_contents(shell, shell_cx)
         })
     }
 }
 
-fn layout_a_sidebar_cached_style() -> StyleRefinement {
+fn layout_a_space_rail_cached_style() -> StyleRefinement {
     let mut style = StyleRefinement {
         flex_shrink: Some(0.0),
         ..Default::default()
     };
-    style.size.width = Some(px(spacing::SPACE_RAIL_WIDTH + spacing::ROOM_TREE_WIDTH).into());
+    style.size.width = Some(px(spacing::SPACE_RAIL_WIDTH).into());
     style.size.height = Some(relative(1.0).into());
     style
+}
+
+fn layout_a_sidebar_cached_style() -> StyleRefinement {
+    let mut style = StyleRefinement::default();
+    style.size.width = Some(relative(1.0).into());
+    style.size.height = Some(relative(1.0).into());
+    style
+}
+
+#[derive(Clone)]
+struct LayoutACachedChrome {
+    space_rail: Entity<CachedLayoutASpaceRail>,
+    room_tree: Entity<CachedLayoutASidebar>,
 }
 
 thread_local! {
     static SIDEBAR_ROOM_LIST_CACHE: RefCell<SidebarRoomListCache> =
         RefCell::new(SidebarRoomListCache::new());
-    static LAYOUT_A_CACHED_SIDEBARS: RefCell<HashMap<EntityId, Entity<CachedLayoutASidebar>>> =
+    static LAYOUT_A_CACHED_SIDEBARS: RefCell<HashMap<EntityId, LayoutACachedChrome>> =
         RefCell::new(HashMap::new());
 }
 
@@ -629,7 +867,7 @@ pub(crate) fn clear_sidebar_room_list_cache() {
     });
 }
 
-fn get_or_create_layout_a_sidebar(cx: &mut Context<RatrixShell>) -> Entity<CachedLayoutASidebar> {
+fn get_or_create_layout_a_chrome(cx: &mut Context<RatrixShell>) -> LayoutACachedChrome {
     let shell_id = cx.entity_id();
     if let Some(existing) =
         LAYOUT_A_CACHED_SIDEBARS.with(|map| map.borrow().get(&shell_id).cloned())
@@ -637,26 +875,53 @@ fn get_or_create_layout_a_sidebar(cx: &mut Context<RatrixShell>) -> Entity<Cache
         return existing;
     }
     let shell_entity = cx.entity();
-    let shell_weak = shell_entity.downgrade();
-    let sidebar = cx.new(move |sidebar_cx| {
+    let shell_weak_rail = shell_entity.downgrade();
+    let shell_weak_tree = shell_entity.downgrade();
+    let shell_entity_for_rail = shell_entity.clone();
+
+    let space_rail = cx.new(move |rail_cx| {
+        rail_cx
+            .observe(
+                &shell_entity_for_rail,
+                |rail: &mut CachedLayoutASpaceRail, shell, cx| {
+                    if rail.gate.observe_shell(shell.read(cx)) {
+                        cx.notify();
+                    }
+                },
+            )
+            .detach();
+        CachedLayoutASpaceRail {
+            shell: shell_weak_rail,
+            gate: SpaceRailCacheGate::default(),
+        }
+    });
+
+    let room_tree = cx.new(move |sidebar_cx| {
         sidebar_cx
             .observe(
                 &shell_entity,
                 |sidebar: &mut CachedLayoutASidebar, shell, cx| {
-                    let fp = compute_shell_sidebar_fingerprint(shell.read(cx), current_unix_ms());
-                    if sidebar.gate.observe_fingerprint(fp) {
+                    if sidebar
+                        .gate
+                        .observe_shell(shell.read(cx), current_unix_ms())
+                    {
                         cx.notify();
                     }
                 },
             )
             .detach();
         CachedLayoutASidebar {
-            shell: shell_weak,
+            shell: shell_weak_tree,
             gate: SidebarCacheGate::new(),
         }
     });
+
+    let chrome = LayoutACachedChrome {
+        space_rail,
+        room_tree,
+    };
     LAYOUT_A_CACHED_SIDEBARS.with(|map| {
-        map.borrow_mut().insert(shell_id, sidebar.clone());
+        map.borrow_mut().insert(shell_id, chrome.clone());
     });
     cx.on_release(move |_, _| {
         LAYOUT_A_CACHED_SIDEBARS.with(|map| {
@@ -666,7 +931,7 @@ fn get_or_create_layout_a_sidebar(cx: &mut Context<RatrixShell>) -> Entity<Cache
         clear_room_call_participants_cache();
     })
     .detach();
-    sidebar
+    chrome
 }
 
 pub fn render_layout_a(
@@ -674,7 +939,26 @@ pub fn render_layout_a(
     window: &Window,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
-    let cached_sidebar = get_or_create_layout_a_sidebar(cx);
+    let chrome = get_or_create_layout_a_chrome(cx);
+
+    let state = shell.state_arc();
+    let rtc = shell.rtc_state_arc();
+    let is_voice_room = state
+        .active_room()
+        .is_some_and(|r| r.kind == RoomKind::Voice);
+    let call_vis = CallUiVisibility::compute_with_media(
+        state.layout,
+        rtc.connection.is_active(),
+        shell.call_stage_override,
+        shell.has_active_call_video(),
+        &state.active_room_id,
+        rtc.active_room_id.as_deref(),
+        is_voice_room,
+    );
+    // Keep the bottom user / mini call status bar uncached so live 1 Hz RTT updates cleanly
+    // without invalidating or rebuilding the cached Space Rail or Room & Voice Tree.
+    let bottom_bar = render_bottom_user_bar(shell, "layout-a", call_vis, cx);
+
     // Keep main chat pane (and focused composer input) uncached so GPUI focus/IME nodes stay intact.
     let main_chat_pane = render_room_chat_pane(shell, false, window, cx);
 
@@ -685,32 +969,39 @@ pub fn render_layout_a(
         .min_w_0()
         .min_h_0()
         .w_full()
-        .child(cached_sidebar.cached(layout_a_sidebar_cached_style()))
+        .child(chrome.space_rail.cached(layout_a_space_rail_cached_style()))
+        .child(
+            div()
+                .w(px(spacing::ROOM_TREE_WIDTH))
+                .flex_shrink_0()
+                .h_full()
+                .bg(mono_rgb(palette::BG_ELEVATED))
+                .border_r_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(chrome.room_tree.cached(layout_a_sidebar_cached_style())),
+                )
+                .child(bottom_bar),
+        )
         .child(main_chat_pane)
         .into_any_element()
 }
 
-fn render_layout_a_sidebar_contents(
+fn render_layout_a_space_rail_contents(
     shell: &mut RatrixShell,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let state = shell.state_arc();
-    let rtc = shell.rtc_state_arc();
-    let now_ms = current_unix_ms();
     let active_space_id = state.active_space_id.clone();
-    let active_room_id = state.active_room_id.clone();
-    let active_space_title = resolve_sidebar_space_title(&active_space_id, state.active_space());
-    let active_space_title_for_menu = active_space_title.clone();
-    let active_space_id_for_menu = active_space_id.clone();
-
     let has_pending_invites = !state.pending_invites.is_empty();
     let direct_invite_count = count_direct_pending_invites(&state.pending_invites);
-    let dm_modal_open = shell.is_dm_modal_open();
     let create_space_modal_open = shell.is_create_space_modal_open();
-    let space_header_active = shell.is_space_header_actions_menu_open(&active_space_id)
-        || shell.is_space_settings_modal_open();
-    let show_customize_space =
-        should_show_customize_space_button(&active_space_id, state.active_space());
 
     struct SpaceTileSpec {
         space_id: String,
@@ -881,6 +1172,63 @@ fn render_layout_a_sidebar_contents(
     let has_dm_bucket = !dm_space_tiles.is_empty();
     let create_space_tile = render_create_space_tile(create_space_modal_open, cx);
 
+    div()
+        .id("layout-a-space-rail")
+        .size_full()
+        .py(px(spacing::SPACE_3))
+        .bg(mono_rgb(palette::BG_VOID))
+        .border_r_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(spacing::SPACE_2))
+        .children(dm_space_tiles)
+        .when(has_dm_bucket, |rail| {
+            rail.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(28.0))
+                    .h(px(1.0))
+                    .my(px(spacing::SPACE_1))
+                    .bg(mono_rgb(palette::BORDER_SUBTLE)),
+            )
+        })
+        .child(
+            div()
+                .id("layout-a-space-rail-list")
+                .w_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .children(regular_space_tiles),
+        )
+        .child(create_space_tile)
+        .into_any_element()
+}
+
+fn render_layout_a_sidebar_contents(
+    shell: &mut RatrixShell,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let state = shell.state_arc();
+    let rtc = shell.rtc_state_arc();
+    let now_ms = current_unix_ms();
+    let active_space_id = state.active_space_id.clone();
+    let active_room_id = state.active_room_id.clone();
+    let active_space_title = resolve_sidebar_space_title(&active_space_id, state.active_space());
+    let active_space_title_for_menu = active_space_title.clone();
+    let active_space_id_for_menu = active_space_id.clone();
+
+    let dm_modal_open = shell.is_dm_modal_open();
+    let space_header_active = shell.is_space_header_actions_menu_open(&active_space_id)
+        || shell.is_space_settings_modal_open();
+    let show_customize_space =
+        should_show_customize_space_button(&active_space_id, state.active_space());
+
     // 2. Partition active Space channels into sections
     let is_dm_view = active_space_id == SYNTHETIC_DM_SPACE_ID
         || state
@@ -1020,144 +1368,80 @@ fn render_layout_a_sidebar_contents(
         })
         .collect();
 
-    let is_voice_room = state
-        .active_room()
-        .is_some_and(|r| r.kind == RoomKind::Voice);
-    let call_vis = CallUiVisibility::compute_with_media(
-        state.layout,
-        call_active,
-        shell.call_stage_override,
-        shell.has_active_call_video(),
-        &active_room_id,
-        active_call_room_id.as_deref(),
-        is_voice_room,
-    );
-    let bottom_bar = render_bottom_user_bar(shell, "layout-a", call_vis, cx);
     let quick_switcher_open = shell.is_quick_jump_open();
 
+    // Room & Voice Tree top pane (bottom user/RTT bar sits outside this CachedView in render_layout_a).
     div()
-        .flex()
-        .flex_row()
         .size_full()
-        // Pane 1: Narrow Space Rail (non-scrolling outer shell with dedicated inner scrollable Space list)
+        .flex()
+        .flex_col()
+        // Active Space header
         .child(
             div()
-                .id("layout-a-space-rail")
-                .w(px(spacing::SPACE_RAIL_WIDTH))
+                .h(px(spacing::ROOM_HEADER_HEIGHT))
                 .flex_shrink_0()
-                .h_full()
-                .py(px(spacing::SPACE_3))
-                .bg(mono_rgb(palette::BG_VOID))
-                .border_r_1()
+                .px(px(spacing::SPACE_3))
+                .border_b_1()
                 .border_color(mono_rgb(palette::BORDER_SUBTLE))
                 .flex()
-                .flex_col()
                 .items_center()
                 .gap(px(spacing::SPACE_2))
-                .children(dm_space_tiles)
-                .when(has_dm_bucket, |rail| {
-                    rail.child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(28.0))
-                            .h(px(1.0))
-                            .my(px(spacing::SPACE_1))
-                            .bg(mono_rgb(palette::BORDER_SUBTLE)),
-                    )
-                })
                 .child(
                     div()
-                        .id("layout-a-space-rail-list")
-                        .w_full()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(spacing::SPACE_2))
-                        .children(regular_space_tiles),
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_SM))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child(SharedString::from(active_space_title)),
                 )
-                .child(create_space_tile),
+                .when(show_customize_space, |hdr| {
+                    hdr.child(
+                        mono_toggle_button(
+                            "layout-a-customize-space-btn",
+                            "[*]",
+                            space_header_active,
+                        )
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .flex_shrink_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_space_header_actions_menu(
+                                    active_space_id_for_menu.clone(),
+                                    active_space_title_for_menu.clone(),
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    cx,
+                                );
+                            }),
+                        ),
+                    )
+                }),
         )
-        // Pane 2: Room & Voice Tree + Persistent Bottom User Bar
+        .child(render_sidebar_quick_switcher_trigger(
+            "layout-a-quick-switcher-btn",
+            quick_switcher_open,
+            cx,
+        ))
+        // Channel tree scroll container
         .child(
             div()
-                .w(px(spacing::ROOM_TREE_WIDTH))
-                .flex_shrink_0()
-                .h_full()
-                .bg(mono_rgb(palette::BG_ELEVATED))
-                .border_r_1()
-                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .id("layout-a-channel-tree")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .py(px(spacing::SPACE_2))
                 .flex()
                 .flex_col()
-                // Active Space header
-                .child(
-                    div()
-                        .h(px(spacing::ROOM_HEADER_HEIGHT))
-                        .flex_shrink_0()
-                        .px(px(spacing::SPACE_3))
-                        .border_b_1()
-                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_2))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_SM))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(mono_rgb(palette::PURE_WHITE))
-                                .child(SharedString::from(active_space_title)),
-                        )
-                        .when(show_customize_space, |hdr| {
-                            hdr.child(
-                                mono_toggle_button(
-                                    "layout-a-customize-space-btn",
-                                    "[*]",
-                                    space_header_active,
-                                )
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .flex_shrink_0()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_space_header_actions_menu(
-                                            active_space_id_for_menu.clone(),
-                                            active_space_title_for_menu.clone(),
-                                            f32::from(ev.position.x),
-                                            f32::from(ev.position.y),
-                                            cx,
-                                        );
-                                    }),
-                                ),
-                            )
-                        }),
-                )
-                .child(render_sidebar_quick_switcher_trigger(
-                    "layout-a-quick-switcher-btn",
-                    quick_switcher_open,
-                    cx,
-                ))
-                // Channel tree scroll container
-                .child(
-                    div()
-                        .id("layout-a-channel-tree")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .py(px(spacing::SPACE_2))
-                        .flex()
-                        .flex_col()
-                        .gap(px(spacing::SPACE_3))
-                        .children(pending_invites_section)
-                        .children(section_elements),
-                )
-                .child(bottom_bar),
+                .gap(px(spacing::SPACE_3))
+                .children(pending_invites_section)
+                .children(section_elements),
         )
         .into_any_element()
 }
@@ -2483,10 +2767,7 @@ mod tests {
         use super::{
             compute_sidebar_cache_fingerprint, SidebarCacheGate, SidebarFingerprintInputs,
         };
-        use crate::{
-            rtc_bridge::{UiCallConnectionState, UiCallTelemetry, UiRtcState},
-            views::call_stage::CallStageOverride,
-        };
+        use crate::rtc_bridge::{UiCallConnectionState, UiCallTelemetry, UiRtcState};
 
         let mut state = AppState::empty_logged_out();
         state.auth = AuthState::LoggedIn(SessionMeta {
@@ -2518,16 +2799,13 @@ mod tests {
             state.layout = layout;
             let mut gate = SidebarCacheGate::new();
 
-            // 60 Hz video ticks + changing video/audio telemetry (FPS/bitrate) MUST NOT
-            // invalidate the cached sidebar in either layout. In Layout B (`show_mini_call_bar`
-            // is false), even RTT/loss changes MUST NOT invalidate the sidebar.
+            // 60 Hz video ticks + changing video/audio telemetry (FPS/bitrate/RTT/loss) MUST NOT
+            // invalidate the cached sidebar in either layout.
             rtc.telemetry.rtt_ms = Some(20);
             let initial_fp = compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
                 state: &state,
                 rtc: &rtc,
                 local_speaking: false,
-                call_stage_override: CallStageOverride::Auto,
-                has_active_call_video: true,
                 dm_modal_open: false,
                 create_space_modal_open: false,
                 room_modal_open: false,
@@ -2542,16 +2820,8 @@ mod tests {
 
             for tick in 0..60u32 {
                 rtc.telemetry = UiCallTelemetry {
-                    rtt_ms: if layout == LayoutMode::LayoutB {
-                        Some(20 + tick)
-                    } else {
-                        Some(20)
-                    },
-                    packet_loss_pct: if layout == LayoutMode::LayoutB {
-                        (tick % 5) as f32 * 0.1
-                    } else {
-                        0.0
-                    },
+                    rtt_ms: Some(20 + tick),
+                    packet_loss_pct: (tick % 5) as f32 * 0.1,
                     fps: 60.0 - (tick % 3) as f32,
                     video_bitrate_kbps: 4_000 + tick * 25,
                     audio_bitrate_kbps: 64 + (tick % 4),
@@ -2561,8 +2831,6 @@ mod tests {
                     state: &state,
                     rtc: &rtc,
                     local_speaking: false,
-                    call_stage_override: CallStageOverride::Auto,
-                    has_active_call_video: true,
                     dm_modal_open: false,
                     create_space_modal_open: false,
                     room_modal_open: false,
@@ -2587,8 +2855,6 @@ mod tests {
                 state: &state,
                 rtc: &rtc,
                 local_speaking: false,
-                call_stage_override: CallStageOverride::Auto,
-                has_active_call_video: true,
                 dm_modal_open: false,
                 create_space_modal_open: false,
                 room_modal_open: false,
@@ -2608,8 +2874,6 @@ mod tests {
                 state: &state,
                 rtc: &rtc,
                 local_speaking: true,
-                call_stage_override: CallStageOverride::Auto,
-                has_active_call_video: true,
                 dm_modal_open: false,
                 create_space_modal_open: false,
                 room_modal_open: false,
@@ -2625,7 +2889,8 @@ mod tests {
         }
 
         // In Layout A when viewing a DIFFERENT room than the active call, the docked mini call
-        // bar IS visible so an RTT change MUST invalidate the sidebar.
+        // bar renders outside the cached room tree, so 1 Hz `rtt_ms` jitter MUST NOT invalidate
+        // the cached sidebar `CachedView`.
         state.layout = LayoutMode::LayoutA;
         state.active_room_id = "!chat:hs".to_owned();
         let mut mini_gate = SidebarCacheGate::new();
@@ -2634,8 +2899,6 @@ mod tests {
             state: &state,
             rtc: &rtc,
             local_speaking: false,
-            call_stage_override: CallStageOverride::Auto,
-            has_active_call_video: false,
             dm_modal_open: false,
             create_space_modal_open: false,
             room_modal_open: false,
@@ -2647,13 +2910,12 @@ mod tests {
             avatar_state_tag: &avatar_tag,
         });
         mini_gate.record_rendered(fp_a);
-        rtc.telemetry.rtt_ms = Some(48);
+        rtc.telemetry.rtt_ms = Some(148);
+        rtc.telemetry.packet_loss_pct = 4.5;
         let fp_b = compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
             state: &state,
             rtc: &rtc,
             local_speaking: false,
-            call_stage_override: CallStageOverride::Auto,
-            has_active_call_video: false,
             dm_modal_open: false,
             create_space_modal_open: false,
             room_modal_open: false,
@@ -2664,6 +2926,181 @@ mod tests {
             now_ms: 13_000,
             avatar_state_tag: &avatar_tag,
         });
-        assert!(mini_gate.observe_fingerprint(fp_b));
+        assert_eq!(fp_a, fp_b);
+        assert!(!mini_gate.observe_fingerprint(fp_b));
+    }
+
+    #[test]
+    fn cached_sidebar_observer_hits_o1_pointer_fast_path_and_reacts_to_server_mutes() {
+        use ratrix_core::{
+            AppState, AuthState, LayoutMode, RoomKind, RoomMemberItem, RoomMemberMembership,
+            RoomMemberRole, RoomMembersSnapshot, SessionMeta,
+        };
+
+        use super::{
+            compute_sidebar_cache_fingerprint_with_expiry, SidebarCacheGate,
+            SidebarFingerprintInputs, SidebarUiSnapshot,
+        };
+        use crate::rtc_bridge::{UiCallConnectionState, UiRtcState};
+
+        let mut base_state = AppState::empty_logged_out();
+        base_state.layout = LayoutMode::LayoutA;
+        base_state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@me:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "DEVME".to_owned(),
+            cross_signing_ready: true,
+        });
+        base_state.active_space_id = "!space:hs".to_owned();
+        base_state.active_room_id = "!chat:hs".to_owned();
+        let mut voice_room = make_room("Voice", RoomKind::Voice, false, false);
+        voice_room.id = "!voice:hs".to_owned();
+        voice_room.space_id = "!space:hs".to_owned();
+        base_state.rooms = Arc::new(vec![voice_room]);
+        Arc::make_mut(&mut base_state.room_members).insert(
+            "!voice:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![RoomMemberItem {
+                    user_id: "@bob:hs".to_owned(),
+                    display_name: "Bob".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 0,
+                    role: RoomMemberRole::Member,
+                }],
+                events_default: 0,
+                ..Default::default()
+            }),
+        );
+
+        let base_rtc = UiRtcState {
+            connection: UiCallConnectionState::Connected,
+            active_room_id: Some("!voice:hs".to_owned()),
+            ..Default::default()
+        };
+        let state_arc = Arc::new(base_state.clone());
+        let rtc_arc = Arc::new(base_rtc.clone());
+        let ui_snapshot = SidebarUiSnapshot {
+            local_speaking: false,
+            dm_modal_open: false,
+            create_space_modal_open: false,
+            room_modal_open: false,
+            quick_switcher_open: false,
+            space_header_active: false,
+            voice_details_open: false,
+            open_mixer_participant_hash: hash_optional_str(None),
+            media_assets_len: 0,
+            media_assets_bytes: 0,
+        };
+        let avatar_tag = |_: &str| 0u8;
+
+        let make_fp = |s: &AppState, r: &UiRtcState, speaking: bool, now_ms: u64| {
+            compute_sidebar_cache_fingerprint_with_expiry(&SidebarFingerprintInputs {
+                state: s,
+                rtc: r,
+                local_speaking: speaking,
+                dm_modal_open: false,
+                create_space_modal_open: false,
+                room_modal_open: false,
+                quick_switcher_open: false,
+                space_header_active: false,
+                voice_details_open: false,
+                open_mixer_participant_id: None,
+                now_ms,
+                avatar_state_tag: &avatar_tag,
+            })
+        };
+
+        let mut gate = SidebarCacheGate::new();
+        let mut hash_calls = 0u64;
+
+        // First observe computes fingerprint once and stores Arc weak refs + UI snapshot.
+        assert!(gate.observe_with_fast_path(
+            &state_arc,
+            &rtc_arc,
+            ui_snapshot.clone(),
+            10_000,
+            || {
+                hash_calls += 1;
+                make_fp(&state_arc, &rtc_arc, false, 10_000)
+            }
+        ));
+        assert_eq!(hash_calls, 1);
+        assert_eq!(gate.fast_path_hits(), 0);
+        assert_eq!(gate.invalidations(), 1);
+
+        // 60 consecutive observes with identical Arcs & UI snapshot hit O(1) pointer fast-path:
+        // compute_fingerprint closure MUST NOT run at all.
+        for tick in 1..=60u64 {
+            assert!(!gate.observe_with_fast_path(
+                &state_arc,
+                &rtc_arc,
+                ui_snapshot.clone(),
+                10_000 + tick * 16,
+                || {
+                    hash_calls += 1;
+                    make_fp(&state_arc, &rtc_arc, false, 10_000 + tick * 16)
+                }
+            ));
+        }
+        assert_eq!(hash_calls, 1, "O(1) fast-path must skip full hashing");
+        assert_eq!(gate.fast_path_hits(), 60);
+        assert_eq!(gate.invalidations(), 1);
+
+        // 1 Hz RTT jitter creates a new Arc<UiRtcState>, falls through fast-path once,
+        // computes identical fingerprint (rtt_ms excluded), and MUST NOT invalidate.
+        let mut rtt_rtc = base_rtc.clone();
+        rtt_rtc.telemetry.rtt_ms = Some(77);
+        let rtt_rtc_arc = Arc::new(rtt_rtc);
+        assert!(!gate.observe_with_fast_path(
+            &state_arc,
+            &rtt_rtc_arc,
+            ui_snapshot.clone(),
+            11_000,
+            || {
+                hash_calls += 1;
+                make_fp(&state_arc, &rtt_rtc_arc, false, 11_000)
+            }
+        ));
+        assert_eq!(hash_calls, 2);
+        assert_eq!(gate.invalidations(), 1);
+
+        // Server-muting local user (`mic_force_muted_by_room`) MUST invalidate immediately.
+        let mut force_muted_rtc = base_rtc.clone();
+        force_muted_rtc.mic_force_muted_by_room = true;
+        let force_muted_rtc_arc = Arc::new(force_muted_rtc);
+        assert!(gate.observe_with_fast_path(
+            &state_arc,
+            &force_muted_rtc_arc,
+            ui_snapshot.clone(),
+            11_100,
+            || {
+                hash_calls += 1;
+                make_fp(&state_arc, &force_muted_rtc_arc, false, 11_100)
+            }
+        ));
+        assert_eq!(gate.invalidations(), 2);
+
+        // Server-muting a room member (`power_level < events_default`) in `state.room_members`
+        // MUST invalidate immediately.
+        let mut muted_member_state = base_state.clone();
+        let snap = Arc::make_mut(
+            Arc::make_mut(&mut muted_member_state.room_members)
+                .get_mut("!voice:hs")
+                .expect("voice room members"),
+        );
+        snap.members[0].power_level = -1;
+        let muted_member_state_arc = Arc::new(muted_member_state);
+        assert!(gate.observe_with_fast_path(
+            &muted_member_state_arc,
+            &force_muted_rtc_arc,
+            ui_snapshot,
+            11_200,
+            || {
+                hash_calls += 1;
+                make_fp(&muted_member_state_arc, &force_muted_rtc_arc, false, 11_200)
+            }
+        ));
+        assert_eq!(gate.invalidations(), 3);
     }
 }

@@ -74,11 +74,12 @@ const SHUTDOWN_CMD_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Background Tokio runtime worker & blocking pool limits.
-/// Capping blocking threads at 6 with a 2 s keep-alive prevents SQLite/startup bursts from
-/// spawning 16 idle blocking threads (`+15–20 MB` dirty stacks/TLS during active voice calls).
+/// Capping blocking threads at 6 with a 5 s keep-alive prevents SQLite/startup bursts from
+/// spawning 16 idle blocking threads (`+15–20 MB` dirty stacks/TLS during active voice calls)
+/// while avoiding 2 s thread teardown/respawn churn during periodic SQLite/sync work.
 const BG_RUNTIME_WORKER_THREADS: usize = 2;
 const BG_RUNTIME_MAX_BLOCKING_THREADS: usize = 6;
-const BG_RUNTIME_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(2);
+const BG_RUNTIME_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(5);
 
 fn send_shutdown_bounded<T>(tx: &flume::Sender<T>, cmd: T, subsystem: &str) {
     match tx.send_timeout(cmd, SHUTDOWN_CMD_SEND_TIMEOUT) {
@@ -497,7 +498,7 @@ mod tests {
     #[test]
     fn bg_runtime_blocking_pool_constants_are_capped() {
         assert_eq!(BG_RUNTIME_MAX_BLOCKING_THREADS, 6);
-        assert_eq!(BG_RUNTIME_THREAD_KEEP_ALIVE, Duration::from_secs(2));
+        assert_eq!(BG_RUNTIME_THREAD_KEEP_ALIVE, Duration::from_secs(5));
     }
 
     #[test]

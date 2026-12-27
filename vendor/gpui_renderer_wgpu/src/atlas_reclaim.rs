@@ -18,7 +18,10 @@
 
 use std::{
     io,
-    sync::{atomic::AtomicBool, Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -455,10 +458,382 @@ impl InstanceBufferShrinkTracker {
     }
 }
 
+/// RATRIX PATCH (v0.4.14): bounded 2-slot ping-pong staging buffer pool for dedicated video
+/// texture uploads (`width >= 1024 || height >= 1024`).
+///
+/// With `wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 4 MiB..4 MiB }`,
+/// `queue.write_texture` allocates and frees a fresh personal `VkDeviceMemory` staging buffer on
+/// every 1080p/local-preview frame (`vkAllocateMemory + vkMapMemory + ~2,025 page faults +
+/// vkFreeMemory` at 60 Hz). Keeping up to 2 reusable `MAP_WRITE | COPY_SRC` staging buffers
+/// eliminates all steady-state per-frame Vulkan memory allocation and page faults while evicting
+/// idle staging memory after `RECYCLED_DEDICATED_TTL` (`350 ms`) and on explicit purge.
+pub(crate) const VIDEO_STAGING_POOL_CAP: usize = 2;
+pub(crate) const VIDEO_STAGING_COPY_ROW_ALIGNMENT: u32 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StagedUploadLayout {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) unpadded_bytes_per_row: u32,
+    pub(crate) padded_bytes_per_row: u32,
+    pub(crate) total_bytes: u64,
+}
+
+/// Computes the 256-byte row-aligned staging buffer layout required by `copy_buffer_to_texture`.
+pub(crate) fn compute_staged_upload_layout(
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u32,
+) -> Option<StagedUploadLayout> {
+    if width == 0 || height == 0 || bytes_per_pixel == 0 {
+        return None;
+    }
+    let unpadded_bytes_per_row = width.checked_mul(bytes_per_pixel)?;
+    let padded_bytes_per_row =
+        unpadded_bytes_per_row.checked_next_multiple_of(VIDEO_STAGING_COPY_ROW_ALIGNMENT)?;
+    let total_bytes = u64::from(padded_bytes_per_row).checked_mul(u64::from(height))?;
+    Some(StagedUploadLayout {
+        width,
+        height,
+        unpadded_bytes_per_row,
+        padded_bytes_per_row,
+        total_bytes,
+    })
+}
+
+/// Writes pixel rows from `src` into a row-aligned write-only staging destination via `write_at`,
+/// optionally swizzling BGRA -> RGBA one row at a time (optimal sequential writes for
+/// write-combining GPU staging buffers with zero full-frame intermediate allocation).
+pub(crate) fn write_pixels_to_staged_rows(
+    src: &[u8],
+    dst_len: usize,
+    layout: StagedUploadLayout,
+    swizzle_bgra_to_rgba: bool,
+    mut write_at: impl FnMut(usize, &[u8]),
+) -> bool {
+    let unpadded = layout.unpadded_bytes_per_row as usize;
+    let padded = layout.padded_bytes_per_row as usize;
+    let height = layout.height as usize;
+    let expected_src = match unpadded.checked_mul(height) {
+        Some(len) => len,
+        None => return false,
+    };
+    let expected_dst = match padded.checked_mul(height) {
+        Some(len) => len,
+        None => return false,
+    };
+    if src.len() < expected_src || dst_len < expected_dst {
+        return false;
+    }
+
+    if !swizzle_bgra_to_rgba {
+        if unpadded == padded {
+            write_at(0, &src[..expected_src]);
+        } else {
+            for row in 0..height {
+                let src_start = row * unpadded;
+                let dst_start = row * padded;
+                write_at(dst_start, &src[src_start..src_start + unpadded]);
+            }
+        }
+        return true;
+    }
+
+    if !unpadded.is_multiple_of(4) {
+        return false;
+    }
+    let mut row_scratch = vec![0u8; unpadded];
+    for row in 0..height {
+        let src_row = &src[row * unpadded..row * unpadded + unpadded];
+        let (src_chunks, _) = src_row.as_chunks::<4>();
+        let (dst_chunks, _) = row_scratch.as_chunks_mut::<4>();
+        for (src_px, dst_px) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = src_px[3];
+        }
+        write_at(row * padded, &row_scratch);
+    }
+    true
+}
+
+/// Copies pixel rows from `src` into a row-aligned mutable slice `dst` (used in unit tests).
+#[cfg(test)]
+pub(crate) fn copy_pixels_to_staged_rows(
+    src: &[u8],
+    dst: &mut [u8],
+    layout: StagedUploadLayout,
+    swizzle_bgra_to_rgba: bool,
+) -> bool {
+    write_pixels_to_staged_rows(
+        src,
+        dst.len(),
+        layout,
+        swizzle_bgra_to_rgba,
+        |offset, chunk| {
+            dst[offset..offset + chunk.len()].copy_from_slice(chunk);
+        },
+    )
+}
+
+/// One reusable staging buffer slot tracked by [`VideoStagingPool`].
+pub(crate) struct VideoStagingSlot<B> {
+    pub(crate) buffer: B,
+    pub(crate) capacity: u64,
+    pub(crate) ready: Arc<AtomicBool>,
+    pub(crate) map_failed: Arc<AtomicBool>,
+    pub(crate) last_used_at: Instant,
+}
+
+impl<B> VideoStagingSlot<B> {
+    pub(crate) fn new_mapped(buffer: B, capacity: u64, now: Instant) -> Self {
+        Self {
+            buffer,
+            capacity,
+            ready: Arc::new(AtomicBool::new(true)),
+            map_failed: Arc::new(AtomicBool::new(false)),
+            last_used_at: now,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && !self.map_failed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn has_failed(&self) -> bool {
+        self.map_failed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_in_flight(&mut self, now: Instant) {
+        self.ready.store(false, Ordering::Release);
+        self.map_failed.store(false, Ordering::Release);
+        self.last_used_at = now;
+    }
+}
+
+pub(crate) enum AcquireStagingOutcome<B> {
+    Acquired {
+        slot: VideoStagingSlot<B>,
+        evicted: Vec<VideoStagingSlot<B>>,
+    },
+    Busy {
+        evicted: Vec<VideoStagingSlot<B>>,
+    },
+}
+
+/// Bounded 2-slot ping-pong staging buffer pool with best-fit reuse and idle TTL eviction.
+pub(crate) struct VideoStagingPool<B> {
+    slots: Vec<VideoStagingSlot<B>>,
+    #[allow(dead_code)]
+    allocations: u64,
+    #[allow(dead_code)]
+    reuses: u64,
+    #[allow(dead_code)]
+    evictions: u64,
+}
+
+impl<B> Default for VideoStagingPool<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B> VideoStagingPool<B> {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: Vec::with_capacity(VIDEO_STAGING_POOL_CAP),
+            allocations: 0,
+            reuses: 0,
+            evictions: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn allocations(&self) -> u64 {
+        self.allocations
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn reuses(&self) -> u64 {
+        self.reuses
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn slots_mut(&mut self) -> &mut [VideoStagingSlot<B>] {
+        &mut self.slots
+    }
+
+    /// Returns `true` when at least one pooled buffer is currently awaiting GPU completion +
+    /// `map_async(MapMode::Write)` completion.
+    pub(crate) fn has_in_flight(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| !slot.is_ready() && !slot.has_failed())
+    }
+
+    /// Acquires a mapped staging buffer of at least `required_bytes` (up to `2x` oversized),
+    /// reusing an existing ready slot whenever available, allocating up to `VIDEO_STAGING_POOL_CAP`
+    /// slots, or returning `Busy` when both slots are currently in-flight on the GPU.
+    pub(crate) fn acquire<F>(
+        &mut self,
+        required_bytes: u64,
+        now: Instant,
+        create_buffer: F,
+    ) -> AcquireStagingOutcome<B>
+    where
+        F: FnOnce(u64) -> B,
+    {
+        let mut evicted = Vec::new();
+        let mut idx = 0;
+        while idx < self.slots.len() {
+            if self.slots[idx].has_failed() {
+                evicted.push(self.slots.remove(idx));
+                self.evictions = self.evictions.saturating_add(1);
+            } else {
+                idx += 1;
+            }
+        }
+
+        let max_reusable = required_bytes.saturating_mul(2);
+        let best_match = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                slot.is_ready() && slot.capacity >= required_bytes && slot.capacity <= max_reusable
+            })
+            .min_by_key(|(_, slot)| (slot.capacity, slot.last_used_at))
+            .map(|(i, _)| i);
+
+        if let Some(match_idx) = best_match {
+            let mut slot = self.slots.remove(match_idx);
+            slot.last_used_at = now;
+            self.reuses = self.reuses.saturating_add(1);
+            return AcquireStagingOutcome::Acquired { slot, evicted };
+        }
+
+        if self.slots.len() < VIDEO_STAGING_POOL_CAP {
+            let buffer = create_buffer(required_bytes);
+            self.allocations = self.allocations.saturating_add(1);
+            return AcquireStagingOutcome::Acquired {
+                slot: VideoStagingSlot::new_mapped(buffer, required_bytes, now),
+                evicted,
+            };
+        }
+
+        // Pool is at cap (2): replace the oldest ready size-mismatched slot if one exists.
+        let oldest_ready = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.is_ready())
+            .min_by_key(|(_, slot)| slot.last_used_at)
+            .map(|(i, _)| i);
+
+        if let Some(evict_idx) = oldest_ready {
+            evicted.push(self.slots.remove(evict_idx));
+            self.evictions = self.evictions.saturating_add(1);
+            let buffer = create_buffer(required_bytes);
+            self.allocations = self.allocations.saturating_add(1);
+            return AcquireStagingOutcome::Acquired {
+                slot: VideoStagingSlot::new_mapped(buffer, required_bytes, now),
+                evicted,
+            };
+        }
+
+        AcquireStagingOutcome::Busy { evicted }
+    }
+
+    /// Returns a submitted staging slot to the pool, returning any overflow/failed slot for the
+    /// caller to drop outside the atlas mutex.
+    pub(crate) fn release(&mut self, slot: VideoStagingSlot<B>) -> Option<VideoStagingSlot<B>> {
+        if slot.has_failed() {
+            self.evictions = self.evictions.saturating_add(1);
+            return Some(slot);
+        }
+        let evicted = if self.slots.len() >= VIDEO_STAGING_POOL_CAP {
+            let oldest_idx = self
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used_at)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.evictions = self.evictions.saturating_add(1);
+            Some(self.slots.remove(oldest_idx))
+        } else {
+            None
+        };
+        self.slots.push(slot);
+        evicted
+    }
+
+    /// Drains all slots that have been idle for at least `ttl` (or failed mapping).
+    pub(crate) fn drain_expired(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+    ) -> Vec<VideoStagingSlot<B>> {
+        let mut expired = Vec::new();
+        let mut idx = 0;
+        while idx < self.slots.len() {
+            if self.slots[idx].has_failed()
+                || now.saturating_duration_since(self.slots[idx].last_used_at) >= ttl
+            {
+                expired.push(self.slots.remove(idx));
+                self.evictions = self.evictions.saturating_add(1);
+            } else {
+                idx += 1;
+            }
+        }
+        expired
+    }
+
+    /// Immediately drains all pooled staging buffers (for `purge_recycled_dedicated`, `clear`,
+    /// `unconfigure_surface`, `destroy`, `handle_device_lost`, and `Drop`).
+    pub(crate) fn purge(&mut self) -> Vec<VideoStagingSlot<B>> {
+        let drained = std::mem::take(&mut self.slots);
+        self.evictions = self.evictions.saturating_add(drained.len() as u64);
+        drained
+    }
+
+    /// Returns the shortest remaining TTL across all pooled staging buffers, or `None` if empty.
+    pub(crate) fn next_expiry_delay(&self, now: Instant, ttl: Duration) -> Option<Duration> {
+        self.slots
+            .iter()
+            .map(|slot| ttl.saturating_sub(now.saturating_duration_since(slot.last_used_at)))
+            .min()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{atomic::Ordering, Barrier};
+    use std::sync::Barrier;
 
     #[test]
     fn stop_and_join_wakes_sleeping_reclaim_worker_immediately() {
@@ -838,5 +1213,148 @@ mod tests {
                 free_list.push(release_slot);
             }
         }
+    }
+
+    #[test]
+    fn video_staging_pool_reuses_two_slots_at_60hz_with_zero_reallocations() {
+        let layout_1080p = compute_staged_upload_layout(1920, 1080, 4).expect("1080p layout");
+        assert_eq!(layout_1080p.unpadded_bytes_per_row, 7_680);
+        assert_eq!(layout_1080p.padded_bytes_per_row, 7_680);
+        assert_eq!(layout_1080p.total_bytes, 8_294_400);
+
+        let mut pool: VideoStagingPool<u64> = VideoStagingPool::new();
+        let mut next_buf_id = 1u64;
+        let t0 = Instant::now();
+        let mut prev_ready: Option<Arc<AtomicBool>> = None;
+
+        // Simulate 120 frames at 60 Hz where Frame N's GPU copy completes right as Frame N+1
+        // submits (so Frame 0 allocates slot 1, Frame 1 allocates slot 2, and Frames 2..120
+        // ping-pong strictly across those 2 buffers with 0 reallocations).
+        for frame in 0..120u64 {
+            let now = t0 + Duration::from_millis(frame * 16);
+            let outcome = pool.acquire(layout_1080p.total_bytes, now, |_cap| {
+                let id = next_buf_id;
+                next_buf_id += 1;
+                id
+            });
+            let AcquireStagingOutcome::Acquired { mut slot, evicted } = outcome else {
+                panic!("expected staging slot on frame {frame}");
+            };
+            assert!(evicted.is_empty());
+            assert!(slot.buffer == 1 || slot.buffer == 2);
+
+            // Simulate GPU finishing the previous frame right after acquiring the other slot.
+            if let Some(prev) = prev_ready.take() {
+                prev.store(true, Ordering::Release);
+            }
+
+            slot.mark_in_flight(now);
+            prev_ready = Some(Arc::clone(&slot.ready));
+            assert!(pool.release(slot).is_none());
+            assert!(pool.len() <= VIDEO_STAGING_POOL_CAP);
+        }
+
+        assert_eq!(pool.len(), VIDEO_STAGING_POOL_CAP);
+        assert_eq!(pool.allocations(), 2);
+        assert_eq!(pool.reuses(), 118);
+        assert_eq!(pool.evictions(), 0);
+    }
+
+    #[test]
+    fn video_staging_pool_evicts_after_350ms_ttl_and_clears_immediately_on_purge() {
+        let ttl = Duration::from_millis(350);
+        let t0 = Instant::now();
+        let mut pool: VideoStagingPool<u64> = VideoStagingPool::new();
+
+        // Warm 2 slots at t0 and t0 + 16ms.
+        let AcquireStagingOutcome::Acquired { slot: mut s1, .. } =
+            pool.acquire(4_194_304, t0, |_| 1)
+        else {
+            panic!("slot 1");
+        };
+        s1.mark_in_flight(t0);
+        assert!(pool.release(s1).is_none());
+
+        let t1 = t0 + Duration::from_millis(16);
+        let AcquireStagingOutcome::Acquired { slot: mut s2, .. } =
+            pool.acquire(4_194_304, t1, |_| 2)
+        else {
+            panic!("slot 2");
+        };
+        s2.mark_in_flight(t1);
+        assert!(pool.release(s2).is_none());
+        assert_eq!(pool.len(), 2);
+
+        // Before 350 ms: nothing expires.
+        assert!(pool
+            .drain_expired(t0 + Duration::from_millis(349), ttl)
+            .is_empty());
+        assert_eq!(pool.len(), 2);
+        assert_eq!(
+            pool.next_expiry_delay(t0 + Duration::from_millis(300), ttl),
+            Some(Duration::from_millis(50))
+        );
+
+        // At 350 ms: slot 1 expires while slot 2 (used at +16 ms) stays alive for 16 ms more.
+        let expired_one = pool.drain_expired(t0 + Duration::from_millis(350), ttl);
+        assert_eq!(expired_one.len(), 1);
+        assert_eq!(expired_one[0].buffer, 1);
+        assert_eq!(pool.len(), 1);
+
+        // Immediate purge clears remaining non-expired slots without waiting for TTL.
+        let purged = pool.purge();
+        assert_eq!(purged.len(), 1);
+        assert_eq!(purged[0].buffer, 2);
+        assert!(pool.is_empty());
+        assert_eq!(
+            pool.next_expiry_delay(t0 + Duration::from_millis(355), ttl),
+            None
+        );
+        assert_eq!(pool.evictions(), 2);
+    }
+
+    #[test]
+    fn video_staging_pool_returns_busy_when_both_slots_in_flight_and_handles_row_padding_and_swizzle(
+    ) {
+        let t0 = Instant::now();
+        let mut pool: VideoStagingPool<u64> = VideoStagingPool::new();
+        let size = 8_294_400;
+
+        for id in 1..=2u64 {
+            let AcquireStagingOutcome::Acquired { mut slot, .. } = pool.acquire(size, t0, |_| id)
+            else {
+                panic!("expected slot {id}");
+            };
+            slot.mark_in_flight(t0);
+            assert!(pool.release(slot).is_none());
+        }
+        assert!(pool.has_in_flight());
+
+        // Both slots in flight -> Busy (strictly capped at 2 slots, never allocates a 3rd).
+        let busy = pool.acquire(size, t0, |_| panic!("must not allocate 3rd slot"));
+        match busy {
+            AcquireStagingOutcome::Busy { evicted } => assert!(evicted.is_empty()),
+            AcquireStagingOutcome::Acquired { .. } => panic!("expected Busy outcome"),
+        }
+        assert_eq!(pool.allocations(), 2);
+
+        // Verify non-256-aligned width (1400x2 BGRA -> 5600 unpadded, 5632 padded) and swizzle.
+        let layout = compute_staged_upload_layout(1400, 2, 4).expect("1400x2 layout");
+        assert_eq!(layout.unpadded_bytes_per_row, 5600);
+        assert_eq!(layout.padded_bytes_per_row, 5632);
+        assert_eq!(layout.total_bytes, 5632 * 2);
+
+        let mut src = vec![0u8; 5600 * 2];
+        src[0..4].copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+        src[5600..5604].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut dst = vec![0u8; layout.total_bytes as usize];
+
+        assert!(copy_pixels_to_staged_rows(&src, &mut dst, layout, false));
+        assert_eq!(&dst[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+        assert_eq!(&dst[5632..5636], &[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        assert!(copy_pixels_to_staged_rows(&src, &mut dst, layout, true));
+        assert_eq!(&dst[0..4], &[0x30, 0x20, 0x10, 0xFF]);
+        assert_eq!(&dst[5632..5636], &[0xCC, 0xBB, 0xAA, 0xDD]);
     }
 }

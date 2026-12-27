@@ -15,8 +15,9 @@ use std::{
 
 #[cfg(not(target_family = "wasm"))]
 use crate::atlas_reclaim::{
-    ReclaimController, ReclaimStep, ScheduleOutcome, SweepOutcome,
-    select_recycled_slot_and_generation,
+    AcquireStagingOutcome, ReclaimController, ReclaimStep, ScheduleOutcome, SweepOutcome,
+    VideoStagingPool, VideoStagingSlot, compute_staged_upload_layout,
+    select_recycled_slot_and_generation, write_pixels_to_staged_rows,
 };
 use crate::WgpuContext;
 
@@ -56,6 +57,20 @@ fn is_recyclable_video_texture(texture: &WgpuAtlasTexture) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn is_video_staging_upload(texture: &WgpuAtlasTexture, width: u32, height: u32) -> bool {
+    texture.dedicated
+        && width > 0
+        && height > 0
+        && (width >= RECYCLED_DEDICATED_MIN_EDGE || height >= RECYCLED_DEDICATED_MIN_EDGE)
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct PendingStagedSubmit {
+    command_buffer: wgpu::CommandBuffer,
+    slot: VideoStagingSlot<wgpu::Buffer>,
+}
+
+#[cfg(not(target_family = "wasm"))]
 struct RecycledDedicatedTexture {
     kind: AtlasTextureKind,
     format: wgpu::TextureFormat,
@@ -88,7 +103,7 @@ pub struct WgpuAtlas {
 #[cfg(not(target_family = "wasm"))]
 impl Drop for WgpuAtlas {
     fn drop(&mut self) {
-        let (recycled, reclaim) = {
+        let (recycled, staging, pending_submits, pending_dropped, reclaim) = {
             let mut lock = self.state.lock();
             // RATRIX PATCH (v0.4.1): signal stop under the atlas mutex (matching global lock
             // order), then join background threads outside all locks before dropping textures
@@ -96,6 +111,9 @@ impl Drop for WgpuAtlas {
             lock.backend.reclaim.request_stop();
             (
                 std::mem::take(&mut lock.backend.recycled_dedicated),
+                lock.backend.staging_pool.purge(),
+                std::mem::take(&mut lock.backend.pending_staged_submits),
+                std::mem::take(&mut lock.backend.pending_dropped_staging),
                 Arc::clone(&lock.backend.reclaim),
             )
         };
@@ -106,6 +124,9 @@ impl Drop for WgpuAtlas {
                 report.panicked
             );
         }
+        drop(pending_submits);
+        drop(pending_dropped);
+        drop(staging);
         drop(recycled);
     }
 }
@@ -129,6 +150,12 @@ struct WgpuAtlasTextures {
     recycled_dedicated: Vec<RecycledDedicatedTexture>,
     #[cfg(not(target_family = "wasm"))]
     recycled_hits: u64,
+    #[cfg(not(target_family = "wasm"))]
+    staging_pool: VideoStagingPool<wgpu::Buffer>,
+    #[cfg(not(target_family = "wasm"))]
+    pending_staged_submits: Vec<PendingStagedSubmit>,
+    #[cfg(not(target_family = "wasm"))]
+    pending_dropped_staging: Vec<VideoStagingSlot<wgpu::Buffer>>,
     #[cfg(not(target_family = "wasm"))]
     reclaim: Arc<ReclaimController>,
 }
@@ -164,6 +191,12 @@ impl WgpuAtlas {
             #[cfg(not(target_family = "wasm"))]
             recycled_hits: 0,
             #[cfg(not(target_family = "wasm"))]
+            staging_pool: VideoStagingPool::new(),
+            #[cfg(not(target_family = "wasm"))]
+            pending_staged_submits: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            pending_dropped_staging: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
             reclaim: Arc::new(ReclaimController::new()),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
@@ -183,16 +216,25 @@ impl WgpuAtlas {
 
     pub fn before_frame(&self) {
         #[cfg(not(target_family = "wasm"))]
-        let expired = {
+        let (expired_textures, expired_staging, poll_device) = {
+            let now = Instant::now();
             let mut lock = self.state.lock();
-            let expired = lock
-                .backend
-                .drain_expired_recycled_dedicated(Instant::now());
+            let expired_textures = lock.backend.drain_expired_recycled_dedicated(now);
+            let expired_staging = lock.backend.drain_expired_staging_buffers(now);
             lock.backend.flush_uploads();
-            expired
+            let poll_device = (lock.backend.staging_pool.has_in_flight()
+                && !lock.backend.reclaim.is_stopped())
+            .then(|| Arc::clone(&lock.backend.device));
+            (expired_textures, expired_staging, poll_device)
         };
         #[cfg(not(target_family = "wasm"))]
-        drop(expired);
+        {
+            drop(expired_staging);
+            drop(expired_textures);
+            if let Some(device) = poll_device {
+                let _ = device.poll(wgpu::PollType::Poll);
+            }
+        }
         #[cfg(target_family = "wasm")]
         self.state.lock().backend.flush_uploads();
     }
@@ -315,21 +357,24 @@ impl WgpuAtlas {
     }
 
     /// RATRIX PATCH (v0.4.14): immediately releases all recycled dedicated video textures and
-    /// schedules GPU reclaim polling so idle/close-to-tray teardown drops video VRAM without
-    /// waiting for `RECYCLED_DEDICATED_TTL`.
+    /// pooled video staging buffers and schedules GPU reclaim polling so idle/close-to-tray
+    /// teardown drops video VRAM without waiting for `RECYCLED_DEDICATED_TTL`.
     #[cfg(not(target_family = "wasm"))]
     pub fn purge_recycled_dedicated(&self) -> usize {
-        let (recycled, reclaim_targets) = {
+        let (recycled, staging, pending_dropped, reclaim_targets) = {
             let mut lock = self.state.lock();
             let recycled = std::mem::take(&mut lock.backend.recycled_dedicated);
-            if recycled.is_empty() {
-                (recycled, None)
+            let staging = lock.backend.staging_pool.purge();
+            let pending_dropped = std::mem::take(&mut lock.backend.pending_dropped_staging);
+            let total_purged = recycled.len() + staging.len() + pending_dropped.len();
+            if total_purged == 0 {
+                (recycled, staging, pending_dropped, None)
             } else {
                 lock.backend.dropped_textures = true;
                 lock.backend.dropped_texture_count = lock
                     .backend
                     .dropped_texture_count
-                    .wrapping_add(recycled.len() as u64);
+                    .wrapping_add(total_purged as u64);
                 let targets = (!lock.backend.reclaim.is_stopped()).then(|| {
                     (
                         Arc::clone(&lock.backend.device),
@@ -337,10 +382,12 @@ impl WgpuAtlas {
                         Arc::clone(&lock.backend.reclaim),
                     )
                 });
-                (recycled, targets)
+                (recycled, staging, pending_dropped, targets)
             }
         };
         let count = recycled.len();
+        drop(pending_dropped);
+        drop(staging);
         drop(recycled);
         if let Some((device, queue, reclaim)) = reclaim_targets {
             match device.poll(wgpu::PollType::Poll) {
@@ -362,7 +409,7 @@ impl WgpuAtlas {
                 let Some(state) = weak_state.upgrade() else {
                     return;
                 };
-                let (expired, reclaim_targets, next_sleep) = {
+                let (expired_textures, expired_staging, reclaim_targets, next_sleep) = {
                     let mut lock = state.lock();
                     if !Arc::ptr_eq(&lock.backend.reclaim, &worker_reclaim) {
                         return;
@@ -371,25 +418,42 @@ impl WgpuAtlas {
                         return;
                     }
                     let now = Instant::now();
-                    let expired = lock.backend.drain_expired_recycled_dedicated(now);
-                    let reclaim_targets = (!expired.is_empty()).then(|| {
-                        (
-                            Arc::clone(&lock.backend.device),
-                            Arc::clone(&lock.backend.queue),
-                            Arc::clone(&lock.backend.reclaim),
-                        )
-                    });
-                    let next_sleep = lock.backend.recycled_dedicated.first().map(|entry| {
-                        RECYCLED_DEDICATED_TTL
-                            .saturating_sub(now.duration_since(entry.recycled_at))
-                    });
+                    let expired_textures = lock.backend.drain_expired_recycled_dedicated(now);
+                    let expired_staging = lock.backend.drain_expired_staging_buffers(now);
+                    let reclaim_targets =
+                        (!expired_textures.is_empty() || !expired_staging.is_empty()).then(|| {
+                            (
+                                Arc::clone(&lock.backend.device),
+                                Arc::clone(&lock.backend.queue),
+                                Arc::clone(&lock.backend.reclaim),
+                            )
+                        });
+                    let next_texture_sleep =
+                        lock.backend.recycled_dedicated.first().map(|entry| {
+                            RECYCLED_DEDICATED_TTL
+                                .saturating_sub(now.duration_since(entry.recycled_at))
+                        });
+                    let next_staging_sleep = lock
+                        .backend
+                        .staging_pool
+                        .next_expiry_delay(now, RECYCLED_DEDICATED_TTL);
+                    let next_sleep = match (next_texture_sleep, next_staging_sleep) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
                     if next_sleep.is_none() {
                         worker_reclaim.clear_sweep_running();
                     }
-                    (expired, reclaim_targets, next_sleep)
+                    (
+                        expired_textures,
+                        expired_staging,
+                        reclaim_targets,
+                        next_sleep,
+                    )
                 };
-                // Drop recycled `wgpu::Texture`s outside the atlas mutex.
-                drop(expired);
+                // Drop recycled `wgpu::Texture`s and staging `wgpu::Buffer`s outside the atlas mutex.
+                drop(expired_staging);
+                drop(expired_textures);
                 drop(state);
 
                 if let Some((device, queue, reclaim)) = reclaim_targets
@@ -426,25 +490,38 @@ impl WgpuAtlas {
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {
         #[cfg(not(target_family = "wasm"))]
-        let recycled = {
+        let (recycled, staging, pending_submits, pending_dropped) = {
             let mut lock = self.state.lock();
             let mut recycled = Vec::new();
+            let mut staging = Vec::new();
+            let mut pending_submits = Vec::new();
+            let mut pending_dropped = Vec::new();
             lock.clear(|textures| {
                 recycled = std::mem::take(&mut textures.recycled_dedicated);
+                staging = textures.staging_pool.purge();
+                pending_submits = std::mem::take(&mut textures.pending_staged_submits);
+                pending_dropped = std::mem::take(&mut textures.pending_dropped_staging);
+                let purged_count =
+                    recycled.len() + staging.len() + pending_submits.len() + pending_dropped.len();
                 textures.dropped_textures |=
-                    textures.storage.has_live_textures() || !recycled.is_empty();
-                if !recycled.is_empty() {
+                    textures.storage.has_live_textures() || purged_count > 0;
+                if purged_count > 0 {
                     textures.dropped_texture_count = textures
                         .dropped_texture_count
-                        .wrapping_add(recycled.len() as u64);
+                        .wrapping_add(purged_count as u64);
                 }
                 textures.storage = WgpuAtlasStorage::default();
                 textures.pending_uploads.clear();
             });
-            recycled
+            (recycled, staging, pending_submits, pending_dropped)
         };
         #[cfg(not(target_family = "wasm"))]
-        drop(recycled);
+        {
+            drop(pending_submits);
+            drop(pending_dropped);
+            drop(staging);
+            drop(recycled);
+        }
         #[cfg(target_family = "wasm")]
         self.state.lock().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
@@ -457,14 +534,20 @@ impl WgpuAtlas {
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
         #[cfg(not(target_family = "wasm"))]
-        let (recycled, old_reclaim, old_device, old_queue) = {
+        let (recycled, staging, pending_submits, pending_dropped, old_reclaim, old_device, old_queue) = {
             let mut lock = self.state.lock();
             let mut recycled = Vec::new();
+            let mut staging = Vec::new();
+            let mut pending_submits = Vec::new();
+            let mut pending_dropped = Vec::new();
             let mut old_reclaim = None;
             let mut old_device = None;
             let mut old_queue = None;
             lock.clear(|textures| {
                 recycled = std::mem::take(&mut textures.recycled_dedicated);
+                staging = textures.staging_pool.purge();
+                pending_submits = std::mem::take(&mut textures.pending_staged_submits);
+                pending_dropped = std::mem::take(&mut textures.pending_dropped_staging);
                 old_device = Some(std::mem::replace(
                     &mut textures.device,
                     context.device.clone(),
@@ -482,7 +565,15 @@ impl WgpuAtlas {
                 replaced.request_stop();
                 old_reclaim = Some(replaced);
             });
-            (recycled, old_reclaim, old_device, old_queue)
+            (
+                recycled,
+                staging,
+                pending_submits,
+                pending_dropped,
+                old_reclaim,
+                old_device,
+                old_queue,
+            )
         };
         #[cfg(not(target_family = "wasm"))]
         {
@@ -495,6 +586,9 @@ impl WgpuAtlas {
                     );
                 }
             }
+            drop(pending_submits);
+            drop(pending_dropped);
+            drop(staging);
             drop(recycled);
             drop(old_queue);
             drop(old_device);
@@ -517,7 +611,111 @@ impl PlatformAtlas for WgpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        #[cfg(target_family = "wasm")]
+        {
+            self.state.lock().get_or_insert_with(key, build)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (
+                tile_result,
+                staged_submits,
+                evicted_staging,
+                reclaim_targets,
+                submit_context,
+                sweep_reclaim,
+            ) = {
+                let mut lock = self.state.lock();
+                let tile_result = lock.get_or_insert_with(key, build);
+                let staged_submits = std::mem::take(&mut lock.backend.pending_staged_submits);
+                let evicted_staging = std::mem::take(&mut lock.backend.pending_dropped_staging);
+                let reclaim_targets = (!evicted_staging.is_empty()
+                    && !lock.backend.reclaim.is_stopped())
+                .then(|| {
+                    (
+                        Arc::clone(&lock.backend.device),
+                        Arc::clone(&lock.backend.queue),
+                        Arc::clone(&lock.backend.reclaim),
+                    )
+                });
+                let submit_context = (!staged_submits.is_empty()).then(|| {
+                    (
+                        Arc::clone(&lock.backend.queue),
+                        Arc::clone(&lock.backend.reclaim),
+                    )
+                });
+                let sweep_reclaim = ((!staged_submits.is_empty()
+                    || !lock.backend.staging_pool.is_empty()
+                    || !lock.backend.recycled_dedicated.is_empty())
+                    && !lock.backend.reclaim.is_stopped())
+                .then(|| Arc::clone(&lock.backend.reclaim));
+                (
+                    tile_result,
+                    staged_submits,
+                    evicted_staging,
+                    reclaim_targets,
+                    submit_context,
+                    sweep_reclaim,
+                )
+            };
+
+            // Drop evicted staging buffers outside the atlas mutex.
+            drop(evicted_staging);
+
+            // Submit staged copy_buffer_to_texture command buffers and re-arm MAP_WRITE outside
+            // the atlas mutex so queue submission never contends on atlas state.
+            if let Some((queue, expected_reclaim)) = submit_context {
+                let mut returned_slots = Vec::with_capacity(staged_submits.len());
+                let now = Instant::now();
+                for mut staged in staged_submits {
+                    let _ = queue.submit(std::iter::once(staged.command_buffer));
+                    staged.slot.mark_in_flight(now);
+                    let ready = Arc::clone(&staged.slot.ready);
+                    let map_failed = Arc::clone(&staged.slot.map_failed);
+                    staged
+                        .slot
+                        .buffer
+                        .slice(..)
+                        .map_async(wgpu::MapMode::Write, move |result| match result {
+                            Ok(()) => ready.store(true, Ordering::Release),
+                            Err(_) => map_failed.store(true, Ordering::Release),
+                        });
+                    returned_slots.push(staged.slot);
+                }
+
+                let mut overflow_dropped = Vec::new();
+                {
+                    let mut lock = self.state.lock();
+                    if Arc::ptr_eq(&lock.backend.reclaim, &expected_reclaim)
+                        && !lock.backend.reclaim.is_stopped()
+                    {
+                        for slot in returned_slots {
+                            if let Some(dropped) = lock.backend.staging_pool.release(slot) {
+                                lock.backend.dropped_textures = true;
+                                lock.backend.dropped_texture_count =
+                                    lock.backend.dropped_texture_count.wrapping_add(1);
+                                overflow_dropped.push(dropped);
+                            }
+                        }
+                    } else {
+                        overflow_dropped = returned_slots;
+                    }
+                }
+                drop(overflow_dropped);
+            }
+
+            if let Some((device, queue, reclaim)) = reclaim_targets {
+                match device.poll(wgpu::PollType::Poll) {
+                    Ok(wgpu::PollStatus::QueueEmpty) => {}
+                    Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim),
+                    Err(error) => log::debug!("wgpu atlas staging evict poll skipped: {error}"),
+                }
+            }
+            if let Some(sweep_reclaim) = sweep_reclaim {
+                self.spawn_recycle_sweep(sweep_reclaim);
+            }
+            tile_result
+        }
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -534,8 +732,9 @@ impl PlatformAtlas for WgpuAtlas {
                         Arc::clone(&lock.backend.reclaim),
                     )
                 });
-            let sweep_reclaim = (!lock.backend.recycled_dedicated.is_empty())
-                .then(|| Arc::clone(&lock.backend.reclaim));
+            let sweep_reclaim = (!lock.backend.recycled_dedicated.is_empty()
+                || !lock.backend.staging_pool.is_empty())
+            .then(|| Arc::clone(&lock.backend.reclaim));
             (reclaim_targets, sweep_reclaim)
         };
         #[cfg(target_family = "wasm")]
@@ -569,8 +768,9 @@ impl PlatformAtlas for WgpuAtlas {
                         Arc::clone(&lock.backend.reclaim),
                     )
                 });
-            let sweep_reclaim = (!lock.backend.recycled_dedicated.is_empty())
-                .then(|| Arc::clone(&lock.backend.reclaim));
+            let sweep_reclaim = (!lock.backend.recycled_dedicated.is_empty()
+                || !lock.backend.staging_pool.is_empty())
+            .then(|| Arc::clone(&lock.backend.reclaim));
             (reclaim_targets, sweep_reclaim)
         };
         #[cfg(target_family = "wasm")]
@@ -887,6 +1087,170 @@ impl WgpuAtlasTextures {
         expired
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn drain_expired_staging_buffers(&mut self, now: Instant) -> Vec<VideoStagingSlot<wgpu::Buffer>> {
+        let expired = self
+            .staging_pool
+            .drain_expired(now, RECYCLED_DEDICATED_TTL);
+        if !expired.is_empty() {
+            self.dropped_textures = true;
+            self.dropped_texture_count = self
+                .dropped_texture_count
+                .wrapping_add(expired.len() as u64);
+        }
+        expired
+    }
+
+    /// RATRIX PATCH (v0.4.14): zero-alloc 2-slot ping-pong `MAP_WRITE | COPY_SRC` staging path
+    /// for dedicated video texture uploads (`width >= 1024 || height >= 1024`).
+    ///
+    /// Copies pixel rows into an already-mapped pooled staging buffer and records
+    /// `copy_buffer_to_texture` into a command buffer that `WgpuAtlas::get_or_insert_with` submits
+    /// and re-maps (`map_async`) outside the atlas mutex. Returns `false` if both slots are
+    /// in-flight or limits prevent staging, letting the caller fall back to `queue.write_texture`.
+    #[cfg(not(target_family = "wasm"))]
+    fn try_stage_video_upload(
+        &mut self,
+        id: AtlasTextureId,
+        bounds: Bounds<DevicePixels>,
+        bytes: &[u8],
+    ) -> bool {
+        let width = bounds.size.width.0 as u32;
+        let height = bounds.size.height.0 as u32;
+        let (format, bytes_per_pixel) = {
+            let Some(texture) = self.storage.get(id) else {
+                return false;
+            };
+            if !is_video_staging_upload(texture, width, height) {
+                return false;
+            }
+            (texture.format, u32::from(texture.bytes_per_pixel()))
+        };
+
+        let Some(layout) = compute_staged_upload_layout(width, height, bytes_per_pixel) else {
+            return false;
+        };
+        if layout.total_bytes > self.device.limits().max_buffer_size {
+            return false;
+        }
+        let expected_src_bytes = (layout.unpadded_bytes_per_row as usize)
+            .checked_mul(height as usize)
+            .unwrap_or(usize::MAX);
+        if bytes.len() < expected_src_bytes {
+            return false;
+        }
+
+        if self.staging_pool.has_in_flight() {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
+
+        let now = Instant::now();
+        let device = &self.device;
+        let outcome = self.staging_pool.acquire(layout.total_bytes, now, |size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("atlas_video_staging"),
+                size,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
+        });
+
+        let (slot, evicted) = match outcome {
+            AcquireStagingOutcome::Acquired { slot, evicted } => (slot, evicted),
+            AcquireStagingOutcome::Busy { evicted } => {
+                if !evicted.is_empty() {
+                    self.dropped_textures = true;
+                    self.dropped_texture_count = self
+                        .dropped_texture_count
+                        .wrapping_add(evicted.len() as u64);
+                    self.pending_dropped_staging.extend(evicted);
+                }
+                return false;
+            }
+        };
+
+        if !evicted.is_empty() {
+            self.dropped_textures = true;
+            self.dropped_texture_count = self
+                .dropped_texture_count
+                .wrapping_add(evicted.len() as u64);
+            self.pending_dropped_staging.extend(evicted);
+        }
+
+        let swizzle = matches!(format, wgpu::TextureFormat::Rgba8Unorm);
+        let copied = match slot.buffer.slice(..layout.total_bytes).get_mapped_range_mut() {
+            Ok(mut mapped) => {
+                let dst_len = mapped.len();
+                let ok = write_pixels_to_staged_rows(
+                    bytes,
+                    dst_len,
+                    layout,
+                    swizzle,
+                    |offset, chunk| {
+                        mapped.slice(offset..offset + chunk.len()).copy_from_slice(chunk);
+                    },
+                );
+                drop(mapped);
+                slot.buffer.unmap();
+                ok
+            }
+            Err(error) => {
+                log::debug!("wgpu atlas staging map unavailable, falling back: {error}");
+                false
+            }
+        };
+
+        if !copied {
+            self.dropped_textures = true;
+            self.dropped_texture_count = self.dropped_texture_count.wrapping_add(1);
+            self.pending_dropped_staging.push(slot);
+            return false;
+        }
+
+        let Some(texture) = self.storage.get(id) else {
+            self.dropped_textures = true;
+            self.dropped_texture_count = self.dropped_texture_count.wrapping_add(1);
+            self.pending_dropped_staging.push(slot);
+            return false;
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("atlas_video_staging_copy"),
+            });
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &slot.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(layout.padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: bounds.origin.x.0 as u32,
+                    y: bounds.origin.y.0 as u32,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.pending_staged_submits.push(PendingStagedSubmit {
+            command_buffer: encoder.finish(),
+            slot,
+        });
+        true
+    }
+
     fn upload_texture(
         &mut self,
         id: AtlasTextureId,
@@ -894,6 +1258,13 @@ impl WgpuAtlasTextures {
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
     ) {
+        // RATRIX PATCH (v0.4.14): upload dedicated video-sized textures via the 2-slot ping-pong
+        // staging pool to eliminate per-frame VkDeviceMemory alloc/map/page-fault/free churn.
+        #[cfg(not(target_family = "wasm"))]
+        if self.try_stage_video_upload(id, bounds, bytes) {
+            return;
+        }
+
         // RATRIX PATCH (P10): write dedicated textures directly so video frames skip the
         // per-frame `Vec<u8>` clone in `pending_uploads` (`Cow::Borrowed` on Bgra8Unorm).
         if let Some(texture) = self.storage.get(id)
@@ -1756,7 +2127,70 @@ mod tests {
                 lock.backend.dropped_texture_count, warmup_dropped,
                 "expected 0 texture drops/reallocations in steady state for {w}x{h}"
             );
+            assert!(
+                lock.backend.staging_pool.len() <= 2,
+                "staging pool must remain bounded to 2 slots for {w}x{h}"
+            );
+            assert!(
+                lock.backend.staging_pool.allocations() <= 2,
+                "expected at most 2 staging buffer allocations across 60 Hz frames for {w}x{h}, got {}",
+                lock.backend.staging_pool.allocations()
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn video_staging_pool_evicts_after_ttl_and_clears_immediately_on_purge() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let size = Size {
+            width: DevicePixels(1024),
+            height: DevicePixels(1024),
+        };
+        let bytes = vec![0x33u8; 1024 * 1024 * 4];
+        let key1 = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let key2 = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(2),
+            frame_index: 0,
+        });
+
+        atlas
+            .get_or_insert_with(key1.clone(), &mut || {
+                Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
+            })?
+            .context("tile 1")?;
+        assert_eq!(atlas.state.lock().backend.staging_pool.len(), 1);
+        assert_eq!(atlas.state.lock().backend.staging_pool.allocations(), 1);
+
+        // Expire the staging buffer past RECYCLED_DEDICATED_TTL (350 ms) and drain in before_frame.
+        {
+            let mut lock = atlas.state.lock();
+            for slot in lock.backend.staging_pool.slots_mut() {
+                slot.last_used_at =
+                    Instant::now() - RECYCLED_DEDICATED_TTL - Duration::from_millis(10);
+            }
+        }
+        atlas.before_frame();
+        assert!(atlas.state.lock().backend.staging_pool.is_empty());
+        assert!(atlas.take_dropped_textures());
+
+        // Re-upload and verify purge_recycled_dedicated() releases staging buffers immediately.
+        atlas
+            .get_or_insert_with(key2.clone(), &mut || {
+                Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
+            })?
+            .context("tile 2")?;
+        atlas.remove(&key1);
+        atlas.remove(&key2);
+        assert!(!atlas.state.lock().backend.staging_pool.is_empty());
+        let _ = atlas.purge_recycled_dedicated();
+        assert!(atlas.state.lock().backend.staging_pool.is_empty());
+        assert!(atlas.state.lock().backend.recycled_dedicated.is_empty());
+        assert!(atlas.take_dropped_textures());
         Ok(())
     }
 }
