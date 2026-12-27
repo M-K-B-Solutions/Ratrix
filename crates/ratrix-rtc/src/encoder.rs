@@ -150,6 +150,11 @@ pub struct ScreenshareConfig {
     pub capture_source_id: Option<String>,
     #[serde(default)]
     pub audio_source_id: Option<String>,
+    /// When `true` (used by opt-in synthetic performance benchmarks), instructs WebRTC to
+    /// preserve both resolution and framerate (`MaintainFramerateAndResolution`) instead of
+    /// scaling resolution down under transient BWE ramp-up or bandwidth-limitation probes.
+    #[serde(default)]
+    pub preserve_resolution: bool,
 }
 
 impl Default for ScreenshareConfig {
@@ -164,6 +169,7 @@ impl Default for ScreenshareConfig {
             include_system_audio: true,
             capture_source_id: None,
             audio_source_id: None,
+            preserve_resolution: false,
         }
     }
 }
@@ -202,6 +208,7 @@ pub fn classify_screenshare_update(
     let same_audio_source = cur.audio_source_id == nxt.audio_source_id;
     let same_system_audio = cur.include_system_audio == nxt.include_system_audio;
     let same_simulcast = cur.simulcast == nxt.simulcast;
+    let same_preserve_resolution = cur.preserve_resolution == nxt.preserve_resolution;
 
     if same_codec
         && same_backend
@@ -210,6 +217,7 @@ pub fn classify_screenshare_update(
         && same_audio_source
         && same_system_audio
         && same_simulcast
+        && same_preserve_resolution
     {
         ScreenshareUpdateKind::LiveResolutionOrFpsOnly
     } else {
@@ -822,6 +830,7 @@ mod tests {
             include_system_audio: true,
             capture_source_id: Some("monitor-1".to_owned()),
             audio_source_id: Some("system-loopback".to_owned()),
+            preserve_resolution: false,
         };
         let base = validate_screenshare_config(&base_cfg, &caps).expect("base plan");
 

@@ -170,7 +170,11 @@ pub fn build_screenshare_video_publish_options(
         }),
         video_encoder: map_encoder_backend(plan.selected_encoder.backend),
         fec: FecProtection::adaptive(),
-        degradation_preference: Some(DegradationPreference::MaintainFramerate),
+        degradation_preference: Some(if cfg.preserve_resolution {
+            DegradationPreference::MaintainFramerateAndResolution
+        } else {
+            DegradationPreference::MaintainFramerate
+        }),
         ..Default::default()
     }
 }
@@ -3846,7 +3850,7 @@ mod tests {
         assert!((enc.max_framerate - 60.0).abs() < f64::EPSILON);
 
         // Hardware encoder backend also uses MaintainFramerate + single-layer + adaptive FlexFEC.
-        let mut hw_plan = plan;
+        let mut hw_plan = plan.clone();
         hw_plan.selected_encoder.backend = EncoderBackend::Nvenc;
         let hw_opts = build_screenshare_video_publish_options(&hw_plan);
         assert!(!hw_opts.simulcast);
@@ -3855,6 +3859,20 @@ mod tests {
             Some(DegradationPreference::MaintainFramerate)
         );
         assert_eq!(hw_opts.fec, FecProtection::adaptive());
+
+        // Synthetic perf-benchmark shares set preserve_resolution so libwebrtc never scales
+        // 1920x1080@60 down to 1280x720 under transient BWE / quality-limitation probes.
+        let mut synth_plan = plan;
+        synth_plan.config.preserve_resolution = true;
+        let synth_opts = build_screenshare_video_publish_options(&synth_plan);
+        assert!(!synth_opts.simulcast);
+        assert_eq!(
+            synth_opts.degradation_preference,
+            Some(DegradationPreference::MaintainFramerateAndResolution)
+        );
+        let synth_enc = synth_opts.video_encoding.expect("video encoding present");
+        assert_eq!(synth_enc.max_bitrate, 6_500_000);
+        assert!((synth_enc.max_framerate - 60.0).abs() < f64::EPSILON);
     }
 
     #[test]

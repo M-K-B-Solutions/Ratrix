@@ -835,9 +835,9 @@ async fn run_rtc_host_loop(
                                 ..Default::default()
                             },
                         );
-                        rtc_bridge.send(RtcCommand::StartScreenshare(to_screenshare_config(
-                            &config,
-                        )));
+                        let mut screenshare_cfg = to_screenshare_config(&config);
+                        screenshare_cfg.preserve_resolution = true;
+                        rtc_bridge.send(RtcCommand::StartScreenshare(screenshare_cfg));
                     }
                     RtcViewCommand::UpdateScreenshare(cfg) => {
                         if needs_lazy_target_discovery(&selection) {

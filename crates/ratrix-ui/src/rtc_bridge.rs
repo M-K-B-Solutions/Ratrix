@@ -724,6 +724,7 @@ pub struct UiScreenshareConfig {
     pub include_system_audio: bool,
     pub selected_capture_target_id: Option<String>,
     pub selected_audio_target_id: Option<String>,
+    pub preserve_resolution: bool,
 }
 
 impl Default for UiScreenshareConfig {
@@ -741,6 +742,7 @@ impl Default for UiScreenshareConfig {
             include_system_audio: true,
             selected_capture_target_id: None,
             selected_audio_target_id: None,
+            preserve_resolution: false,
         }
     }
 }

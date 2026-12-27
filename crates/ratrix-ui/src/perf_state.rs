@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ratrix_core::{AuthState, SyncLifecycle};
 use serde::{Deserialize, Serialize};
 
-use crate::rtc_bridge::{UiCallConnectionState, UiResolutionPreset, UiRtcState};
+use crate::rtc_bridge::{UiCallConnectionState, UiCallTelemetry, UiResolutionPreset, UiRtcState};
 
 /// Schema version emitted in every JSONL telemetry line.
 pub const PERF_STATE_SCHEMA_V: u32 = 1;
@@ -131,6 +131,36 @@ impl PerfStateSnapshot {
     }
 }
 
+/// Formats the active local screenshare resolution for `PerfStateSnapshot.local_share_res`.
+///
+/// Prefers the live `OutboundRtp` encoded resolution reported in `active_resolution` so any
+/// downscaling (for example `1280x720` when `1080p` was requested) is faithfully surfaced
+/// instead of masked by the configured preset. Falls back to `preset` before the first 1 Hz
+/// telemetry tick arrives.
+pub fn format_active_share_resolution(
+    active_resolution: Option<(u32, u32)>,
+    preset: UiResolutionPreset,
+) -> String {
+    if let Some((w, h)) = active_resolution {
+        if w > 0 && h > 0 {
+            return match (w, h) {
+                (1280, 720) => "720p".to_owned(),
+                (1920, 1080) => "1080p".to_owned(),
+                (2560, 1440) => "1440p".to_owned(),
+                (3840, 2160) => "2160p".to_owned(),
+                _ => format!("{w}x{h}"),
+            };
+        }
+    }
+    match preset {
+        UiResolutionPreset::P720 => "720p",
+        UiResolutionPreset::P1080 => "1080p",
+        UiResolutionPreset::P1440 => "1440p",
+        UiResolutionPreset::Native => "native",
+    }
+    .to_owned()
+}
+
 /// Builds a snapshot from current coordinator state using current epoch milliseconds.
 #[allow(clippy::too_many_arguments)]
 pub fn build_perf_state_snapshot(
@@ -138,6 +168,7 @@ pub fn build_perf_state_snapshot(
     sync: SyncLifecycle,
     active_room_encrypted: bool,
     rtc: &UiRtcState,
+    active_telemetry: Option<&UiCallTelemetry>,
     remote_video_attached_count: usize,
     fullscreen: bool,
     popout_active: bool,
@@ -148,15 +179,13 @@ pub fn build_perf_state_snapshot(
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
+    let live_resolution = active_telemetry
+        .and_then(|t| t.resolution)
+        .or(rtc.telemetry.resolution);
     let (local_share_active, local_share_res, local_share_fps) =
         if let Some(plan) = rtc.active_screenshare.as_ref() {
-            let res = match plan.config.resolution {
-                UiResolutionPreset::P720 => "720p",
-                UiResolutionPreset::P1080 => "1080p",
-                UiResolutionPreset::P1440 => "1440p",
-                UiResolutionPreset::Native => "native",
-            };
-            (true, Some(res.to_owned()), Some(plan.config.fps.as_u32()))
+            let res = format_active_share_resolution(live_resolution, plan.config.resolution);
+            (true, Some(res), Some(plan.config.fps.as_u32()))
         } else {
             (false, None, None)
         };
@@ -417,5 +446,88 @@ mod tests {
         assert!(!seen[3].in_tray);
         assert_eq!(seen[3].remote_video_attached_count, 1);
         assert_eq!(seen[3].remote_audio_subscribed_count, 1);
+    }
+
+    #[test]
+    fn build_perf_state_snapshot_reports_live_encoded_resolution_when_available() {
+        use crate::rtc_bridge::{
+            UiEncoderBackend, UiFrameRatePreset, UiResolvedScreensharePlan, UiScreenshareConfig,
+        };
+
+        let rtc = UiRtcState {
+            connection: UiCallConnectionState::Connected,
+            active_screenshare: Some(UiResolvedScreensharePlan {
+                config: UiScreenshareConfig {
+                    resolution: UiResolutionPreset::P1080,
+                    fps: UiFrameRatePreset::Fps60,
+                    preserve_resolution: true,
+                    ..Default::default()
+                },
+                selected_encoder_backend: UiEncoderBackend::Software,
+                selected_encoder_name: "Software".to_owned(),
+                fallback_reason: None,
+            }),
+            ..Default::default()
+        };
+
+        // Before the first telemetry tick, falls back to the configured preset.
+        let initial = build_perf_state_snapshot(
+            &AuthState::LoggedOut,
+            SyncLifecycle::Offline,
+            true,
+            &rtc,
+            None,
+            0,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(initial.local_share_res.as_deref(), Some("1080p"));
+        assert_eq!(initial.local_share_fps, Some(60));
+
+        // When OutboundRtp telemetry reports 1280x720, local_share_res must NOT mask it as 1080p.
+        let downscaled_telemetry = UiCallTelemetry {
+            resolution: Some((1280, 720)),
+            fps: 60.0,
+            ..Default::default()
+        };
+        let downscaled = build_perf_state_snapshot(
+            &AuthState::LoggedOut,
+            SyncLifecycle::Offline,
+            true,
+            &rtc,
+            Some(&downscaled_telemetry),
+            0,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(downscaled.local_share_res.as_deref(), Some("720p"));
+
+        // When OutboundRtp telemetry reports true 1920x1080, local_share_res reports 1080p.
+        let full_telemetry = UiCallTelemetry {
+            resolution: Some((1920, 1080)),
+            fps: 60.0,
+            ..Default::default()
+        };
+        let full = build_perf_state_snapshot(
+            &AuthState::LoggedOut,
+            SyncLifecycle::Offline,
+            true,
+            &rtc,
+            Some(&full_telemetry),
+            0,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(full.local_share_res.as_deref(), Some("1080p"));
+        assert_eq!(
+            format_active_share_resolution(Some((1600, 900)), UiResolutionPreset::P1080),
+            "1600x900"
+        );
     }
 }

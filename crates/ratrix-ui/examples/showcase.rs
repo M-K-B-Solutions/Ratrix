@@ -720,6 +720,7 @@ fn build_demo_rtc_state(scene: ShowcaseScene) -> UiRtcState {
             include_system_audio: true,
             selected_capture_target_id: None,
             selected_audio_target_id: None,
+            preserve_resolution: false,
         };
 
         rtc.connection = UiCallConnectionState::Connected;

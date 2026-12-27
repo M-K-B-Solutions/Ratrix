@@ -303,9 +303,31 @@ fn run_synthetic_capture_loop(
     pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// Width in pixels of each smooth diagonal color band (chosen wide enough to avoid preview moiré).
+const DIAGONAL_BAND_WIDTH: usize = 32;
+
+/// Width in pixels of each contrasting block inside the sweeping horizontal bar.
+const SWEEP_BAR_BLOCK_WIDTH: usize = 64;
+
 /// Precomputes two `(width + PATTERN_PERIOD)` BGRA row templates used to assemble animated frames
 /// via fast row `memcpy` slices.
+///
+/// Uses wide 32 px diagonal color bands with smooth inter-band blending and wide 64 px sweep-bar
+/// segments so downscaled local/remote previews stay clean without aliasing/moiré while preserving
+/// continuous full-frame motion for realistic encoder load.
 fn build_pattern_templates(width: usize) -> (Vec<u8>, Vec<u8>) {
+    // 8 balanced, mid-contrast RGB stops (one per 32 px band across the 256 px period).
+    const BAND_PALETTE: [(u8, u8, u8); 8] = [
+        (36, 68, 112),
+        (48, 116, 138),
+        (58, 148, 108),
+        (132, 148, 66),
+        (172, 112, 56),
+        (156, 64, 78),
+        (114, 62, 132),
+        (62, 74, 136),
+    ];
+
     let total_px = width + PATTERN_PERIOD;
     let mut diag_template = vec![0u8; total_px * 4];
     let mut bar_template = vec![0u8; total_px * 4];
@@ -313,31 +335,51 @@ fn build_pattern_templates(width: usize) -> (Vec<u8>, Vec<u8>) {
     for x in 0..total_px {
         let off = x * 4;
         let phase = x % PATTERN_PERIOD;
-        let stripe_hi = (phase / 16).is_multiple_of(2);
-        let b = ((phase * 3) & 0xFF) as u8;
-        let g = if stripe_hi {
-            ((phase.wrapping_mul(5).wrapping_add(64)) & 0xFF) as u8
+        let band = (phase / DIAGONAL_BAND_WIDTH) % BAND_PALETTE.len();
+        let next_band = (band + 1) % BAND_PALETTE.len();
+        let in_band = phase % DIAGONAL_BAND_WIDTH;
+
+        let (r0, g0, b0) = BAND_PALETTE[band];
+        let (r1, g1, b1) = BAND_PALETTE[next_band];
+
+        // Smooth 4 px blend across band edges to eliminate sharp high-frequency aliasing.
+        let blend_start = DIAGONAL_BAND_WIDTH - 4;
+        let (r, g, b) = if in_band >= blend_start {
+            let t = (in_band - blend_start + 1) as u16;
+            let inv = 5 - t;
+            (
+                ((u16::from(r0) * inv + u16::from(r1) * t) / 5) as u8,
+                ((u16::from(g0) * inv + u16::from(g1) * t) / 5) as u8,
+                ((u16::from(b0) * inv + u16::from(b1) * t) / 5) as u8,
+            )
         } else {
-            ((255 - phase) & 0xFF) as u8
+            // Subtle within-band shading so encoder motion estimation sees rich gradients.
+            let delta = ((in_band as i16) - (DIAGONAL_BAND_WIDTH as i16 / 2)) / 2;
+            (
+                (i16::from(r0) + delta).clamp(0, 255) as u8,
+                (i16::from(g0) + delta).clamp(0, 255) as u8,
+                (i16::from(b0) + delta).clamp(0, 255) as u8,
+            )
         };
-        let r = (((x * 7) / 3) & 0xFF) as u8;
+
         diag_template[off] = b;
         diag_template[off + 1] = g;
         diag_template[off + 2] = r;
         diag_template[off + 3] = 0xFF;
 
-        let block_hi = (x / 12).is_multiple_of(2);
-        bar_template[off] = if block_hi { 240 } else { 20 };
-        bar_template[off + 1] = if block_hi { 40 } else { 220 };
-        bar_template[off + 2] = ((phase * 9) & 0xFF) as u8;
+        let block_hi = (x / SWEEP_BAR_BLOCK_WIDTH).is_multiple_of(2);
+        bar_template[off] = if block_hi { 224 } else { 32 };
+        bar_template[off + 1] = if block_hi { 216 } else { 44 };
+        bar_template[off + 2] = if block_hi { 208 } else { 56 };
         bar_template[off + 3] = 0xFF;
     }
 
     (diag_template, bar_template)
 }
 
-/// Fills a tightly packed `width x height` BGRA buffer with moving diagonal stripes/gradients
-/// plus a contrasting sweeping horizontal bar so video encoders perform real motion estimation.
+/// Fills a tightly packed `width x height` BGRA buffer with moving wide diagonal color bands
+/// plus a contrasting sweeping horizontal bar so video encoders perform real motion estimation
+/// without introducing high-frequency preview moiré.
 fn render_synthetic_bgra_frame(
     buf: &mut [u8],
     width: usize,
@@ -347,9 +389,9 @@ fn render_synthetic_bgra_frame(
     bar_template: &[u8],
 ) {
     let row_bytes = width * 4;
-    let x_shift = ((frame_index.wrapping_mul(7)) as usize) % PATTERN_PERIOD;
-    let bar_shift = ((frame_index.wrapping_mul(13)) as usize) % PATTERN_PERIOD;
-    let bar_top = ((frame_index.wrapping_mul(11)) as usize) % height.max(1);
+    let x_shift = ((frame_index.wrapping_mul(4)) as usize) % PATTERN_PERIOD;
+    let bar_shift = ((frame_index.wrapping_mul(6)) as usize) % PATTERN_PERIOD;
+    let bar_top = ((frame_index.wrapping_mul(6)) as usize) % height.max(1);
     let bar_height = SWEEP_BAR_HEIGHT.min(height);
 
     for y in 0..height {
@@ -357,12 +399,12 @@ fn render_synthetic_bgra_frame(
         let dst_row = &mut buf[dst_start..dst_start + row_bytes];
         let in_bar = (y.wrapping_sub(bar_top) % height) < bar_height;
         if in_bar {
-            let shift = (bar_shift + (y & 0x0F) * 4) % PATTERN_PERIOD;
-            let src_start = shift * 4;
+            let src_start = bar_shift * 4;
             dst_row.copy_from_slice(&bar_template[src_start..src_start + row_bytes]);
         } else {
-            let shift = (x_shift + (y.wrapping_mul(3) + (frame_index as usize).wrapping_mul(2)))
-                % PATTERN_PERIOD;
+            // 1:1 diagonal slope keeps 32 px horizontal bands wide (~23 px perpendicular)
+            // when downscaled into local/remote preview viewports.
+            let shift = (x_shift + y) % PATTERN_PERIOD;
             let src_start = shift * 4;
             dst_row.copy_from_slice(&diag_template[src_start..src_start + row_bytes]);
         }

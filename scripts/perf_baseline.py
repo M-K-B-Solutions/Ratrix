@@ -1021,6 +1021,7 @@ def capture_sampling_phase(
     print(
         f"  Recorded: RSS avg={result['rss_mb']['avg']} / max={result['rss_mb']['max']} MB, "
         f"PrivDirty end={result['private_dirty_mb']['end']} MB, "
+        f"vram={result['vram_mb']['end']} MB, "
         f"heap={result['heap_mb']['end']} MB, anon={result['anon_mb']['end']} MB, "
         f"pw_memfd={result['pipewire_memfd_count']['end']} ({result['pipewire_memfd_mb']['end']} MB), "
         f"nv_fds={result['nvidia_dev_fds']['end']}"

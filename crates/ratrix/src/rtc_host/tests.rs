@@ -1280,3 +1280,110 @@ async fn platform_screenshare_provider_uses_synthetic_capture_when_armed_and_sto
         stopper.stop_async().await;
     }
 }
+
+#[tokio::test]
+async fn synthetic_1080p60_configures_true_1920x1080_preserve_resolution_and_telemetry() {
+    use ratrix_core::{AuthState, SyncLifecycle};
+    use ratrix_rtc::{
+        build_screenshare_video_publish_options, FrameRatePreset, ResolutionPreset,
+        ResolvedScreensharePlan, ScreenshareCaptureProvider,
+    };
+    use ratrix_ui::{
+        perf_state::build_perf_state_snapshot, shell::build_perf_screenshare_config,
+        UiCallConnectionState, UiCallTelemetry, UiEncoderBackend, UiFrameRatePreset,
+        UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState,
+    };
+
+    // 1. Coordinator builds a 1080p@60 preserve_resolution config for synthetic 1920x1080@60.
+    let mut ui_rtc = UiRtcState {
+        connection: UiCallConnectionState::Connected,
+        ..Default::default()
+    };
+    let ui_cfg = build_perf_screenshare_config(1920, 1080, 60, true, &ui_rtc);
+    assert_eq!(ui_cfg.resolution, UiResolutionPreset::P1080);
+    assert_eq!(ui_cfg.fps, UiFrameRatePreset::Fps60);
+    assert_eq!(ui_cfg.max_bitrate_bps, 6_500_000);
+    assert!(
+        ui_cfg.preserve_resolution,
+        "synthetic perf share must set preserve_resolution so WebRTC never downscales to 720p"
+    );
+
+    // 2. Host conversion preserves 1080p@60 + preserve_resolution into ScreenshareConfig and
+    //    LiveKit publish options select MaintainFramerateAndResolution (never 720p).
+    let rtc_cfg = to_screenshare_config(&ui_cfg);
+    assert_eq!(rtc_cfg.resolution, ResolutionPreset::P1080);
+    assert_eq!(rtc_cfg.fps, FrameRatePreset::Fps60);
+    assert_eq!(rtc_cfg.max_bitrate_bps, 6_500_000);
+    assert!(rtc_cfg.preserve_resolution);
+
+    let plan = ResolvedScreensharePlan {
+        config: rtc_cfg,
+        selected_encoder: ratrix_media::software_fallback_encoder(),
+        fallback_reason: None,
+    };
+    let pub_opts = build_screenshare_video_publish_options(&plan);
+    let enc = pub_opts.video_encoding.expect("video encoding present");
+    assert_eq!(enc.max_bitrate, 6_500_000);
+    assert!((enc.max_framerate - 60.0).abs() < f64::EPSILON);
+    assert_eq!(
+        format!("{:?}", pub_opts.degradation_preference),
+        "Some(MaintainFramerateAndResolution)"
+    );
+
+    // 3. Synthetic capture armed at 1920x1080@60 produces true 1920x1080 BGRA frames.
+    let selection = Arc::new(StdMutex::new(CaptureSelectionState::default()));
+    set_synthetic_capture(
+        &selection,
+        SyntheticCaptureConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            queue_capacity: 2,
+        },
+    );
+    let provider = PlatformScreenshareProvider::new(Arc::clone(&selection));
+    let mut streams = provider
+        .start_capture(&plan)
+        .await
+        .expect("start 1080p60 synthetic capture");
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), streams.video.recv())
+        .await
+        .expect("first 1080p60 synthetic frame")
+        .expect("frame present");
+    assert_eq!(frame.width(), 1920);
+    assert_eq!(frame.height(), 1080);
+    drop(frame);
+    if let Some(mut stopper) = streams.stopper.take() {
+        stopper.stop_async().await;
+    }
+
+    // 4. Both call banner (format_compact_summary) and PerfStateSnapshot.local_share_res
+    //    report the true live stream resolution from OutboundRtp telemetry.
+    ui_rtc.active_screenshare = Some(UiResolvedScreensharePlan {
+        config: ui_cfg,
+        selected_encoder_backend: UiEncoderBackend::Software,
+        selected_encoder_name: "Software".to_owned(),
+        fallback_reason: None,
+    });
+    let live_telemetry = UiCallTelemetry {
+        resolution: Some((1920, 1080)),
+        fps: 60.0,
+        ..Default::default()
+    };
+    assert_eq!(live_telemetry.format_compact_summary(), "1920x1080 · 60fps");
+    let snap = build_perf_state_snapshot(
+        &AuthState::LoggedOut,
+        SyncLifecycle::Offline,
+        true,
+        &ui_rtc,
+        Some(&live_telemetry),
+        0,
+        false,
+        false,
+        false,
+        false,
+    );
+    assert!(snap.local_share_active);
+    assert_eq!(snap.local_share_res.as_deref(), Some("1080p"));
+    assert_eq!(snap.local_share_fps, Some(60));
+}

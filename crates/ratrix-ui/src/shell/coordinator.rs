@@ -432,6 +432,7 @@ impl ForegroundCoordinator {
         let auth = &self.latest_state.auth;
         let sync = self.latest_state.sync;
         let rtc = &self.latest_rtc_state;
+        let active_telemetry = self.latest_telemetry.as_ref();
         let fullscreen = self.stage_fullscreen;
         let popout_active = self.popped_out_stream_key.is_some();
         let in_tray = self.in_tray;
@@ -442,6 +443,7 @@ impl ForegroundCoordinator {
                 sync,
                 active_room_encrypted,
                 rtc,
+                active_telemetry,
                 remote_video_attached_count,
                 fullscreen,
                 popout_active,
@@ -756,10 +758,11 @@ pub(super) fn handle_quit_requested(cx: &mut App) {
     dispatch_app_quit_shutdown(cx);
 }
 
-fn build_perf_screenshare_config(
+pub fn build_perf_screenshare_config(
     width: u32,
     height: u32,
     fps: u32,
+    synthetic: bool,
     rtc: &UiRtcState,
 ) -> UiScreenshareConfig {
     let resolution = if width <= 1280 && height <= 720 {
@@ -800,6 +803,7 @@ fn build_perf_screenshare_config(
         include_system_audio: false,
         selected_capture_target_id: None,
         selected_audio_target_id: None,
+        preserve_resolution: synthetic,
     }
 }
 
@@ -985,7 +989,13 @@ fn handle_perf_control_command(cmd: PerfControlCommand, cx: &mut App) {
                 let coord = cx.global::<ForegroundCoordinator>();
                 (
                     coord.rtc_bridge.clone(),
-                    build_perf_screenshare_config(width, height, fps, &coord.latest_rtc_state),
+                    build_perf_screenshare_config(
+                        width,
+                        height,
+                        fps,
+                        synthetic,
+                        &coord.latest_rtc_state,
+                    ),
                 )
             };
             if synthetic {
@@ -2200,6 +2210,7 @@ pub fn run_app_with_updater(
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 coord.latest_telemetry = Some(telemetry.clone());
+                                coord.maybe_emit_perf_state();
                                 coord.active_window
                             };
                             if let Some(handle) = active_window {

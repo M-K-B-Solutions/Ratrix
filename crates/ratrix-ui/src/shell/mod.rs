@@ -13,12 +13,12 @@ mod tests;
 pub use crate::updater_bridge::*;
 #[allow(unused_imports)]
 use coordinator::*;
+pub use coordinator::{
+    build_perf_screenshare_config, compute_unmuted_unread_total, run_app, run_app_with_options,
+    run_app_with_updater, ShellLaunchOptions,
+};
 pub(crate) use coordinator::{
     close_popout_window_internally, dock_back_popout_window, stop_watching_popout_stream,
-};
-pub use coordinator::{
-    compute_unmuted_unread_total, run_app, run_app_with_options, run_app_with_updater,
-    ShellLaunchOptions,
 };
 #[allow(unused_imports)]
 use state_helpers::*;

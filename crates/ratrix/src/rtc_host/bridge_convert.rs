@@ -279,6 +279,7 @@ pub fn to_screenshare_config(cfg: &UiScreenshareConfig) -> ScreenshareConfig {
         include_system_audio: cfg.include_system_audio,
         capture_source_id: cfg.selected_capture_target_id.clone(),
         audio_source_id: cfg.selected_audio_target_id.clone(),
+        preserve_resolution: cfg.preserve_resolution,
     }
 }
 
@@ -303,6 +304,7 @@ fn from_resolved_screenshare_plan(plan: &ResolvedScreensharePlan) -> UiResolvedS
             include_system_audio: plan.config.include_system_audio,
             selected_capture_target_id: plan.config.capture_source_id.clone(),
             selected_audio_target_id: plan.config.audio_source_id.clone(),
+            preserve_resolution: plan.config.preserve_resolution,
         },
         selected_encoder_backend: from_encoder_backend(plan.selected_encoder.backend),
         selected_encoder_name: plan.selected_encoder.display_name.clone(),
