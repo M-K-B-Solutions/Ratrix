@@ -309,6 +309,105 @@ class TestBackwardCompatibleCompare(unittest.TestCase):
                 rc = pb.run_diff(str(bp), str(cp), fail_on_regression=True)
             self.assertEqual(rc, 0)
 
+    def test_shared_mapping_rss_downgrade_independent_of_fd_memfd_thread_regressions(self) -> None:
+        base = pb._make_synthetic_report("v0.4.13", idle_rss=200.0)
+        p_base = base["phases"]["voice_call_encrypted"]
+        p_base["rss_mb"] = {"avg": 200.0, "p95": 201.0, "max": 202.0, "end": 200.0}
+        p_base["pss_mb"] = {"avg": 130.0, "max": 131.0, "end": 130.0}
+        p_base["private_dirty_mb"] = {"avg": 60.0, "max": 60.0, "end": 60.0}
+        p_base["pss_file_mb"] = {"end": 25.0}
+        p_base["shared_clean_mb"] = {"end": 40.0}
+        p_base["file_pmd_mapped_mb"] = {"end": 8.0}
+        p_base["fds_total"] = {"max": 90, "end": 90}
+        p_base["pipewire_memfd_count"] = {"end": 6}
+        p_base["threads"] = {"avg": 24.0, "max": 24, "end": 24}
+
+        cur = pb._make_synthetic_report("v0.4.14-fd-reg", idle_rss=200.0)
+        p_cur = cur["phases"]["voice_call_encrypted"]
+        p_cur["rss_mb"] = {"avg": 240.0, "p95": 241.0, "max": 242.0, "end": 240.0}
+        p_cur["pss_mb"] = {"avg": 135.0, "max": 136.0, "end": 135.0}
+        p_cur["private_dirty_mb"] = {"avg": 61.0, "max": 61.0, "end": 61.0}
+        p_cur["pss_file_mb"] = {"end": 28.0}
+        p_cur["shared_clean_mb"] = {"end": 62.0}
+        p_cur["file_pmd_mapped_mb"] = {"end": 18.0}
+        # Unrelated FD / PipeWire memfd / thread regressions in the same phase.
+        p_cur["fds_total"] = {"max": 110, "end": 110}
+        p_cur["pipewire_memfd_count"] = {"end": 12}
+        p_cur["threads"] = {"avg": 30.0, "max": 30, "end": 30}
+
+        diff = pb.compare_reports(base, cur)
+        # Overall still fails due to the real FD/memfd/thread regressions...
+        self.assertEqual(diff["overall"], "REGRESSION")
+        # ...but rss_mb.* MUST still downgrade independently to INFO (shared-mapping-noise)
+        # because pss_mb.end and private_dirty_mb.end both passed.
+        for stat in ("avg", "max", "end"):
+            row = next(
+                r for r in diff["rows"]
+                if r["section"] == "voice_call_encrypted" and r["metric"] == f"rss_mb.{stat}"
+            )
+            self.assertEqual(row["status"], "INFO")
+            self.assertEqual(row.get("note"), "shared-mapping-noise")
+        for real_reg in ("fds_total.end", "pipewire_memfd_count.end", "threads.end"):
+            row = next(
+                r for r in diff["rows"]
+                if r["section"] == "voice_call_encrypted" and r["metric"] == real_reg
+            )
+            self.assertEqual(row["status"], "REGRESSION")
+
+    def test_allocator_split_downgrades_heap_or_anon_only_when_hpa_and_private_dirty_pass(self) -> None:
+        base = pb._make_synthetic_report("v0.4.13", idle_rss=200.0)
+        p_base = base["phases"]["logged_in_idle"]
+        p_base["private_dirty_mb"] = {"avg": 60.0, "max": 60.0, "end": 60.0}
+        p_base["heap_mb"] = {"end": 20.0}
+        p_base["anon_mb"] = {"end": 40.0}
+
+        # Case 1: heap_mb shifts +18 MB while anon_mb drops -18 MB -> heap_plus_anon_mb delta == 0 (PASS)
+        # and private_dirty_mb.end delta == 0 (PASS) -> heap_mb.end downgrades to INFO (allocator-split).
+        cur_split = pb._make_synthetic_report("v0.4.14-split", idle_rss=200.0)
+        p_split = cur_split["phases"]["logged_in_idle"]
+        p_split["private_dirty_mb"] = {"avg": 60.0, "max": 60.0, "end": 60.0}
+        p_split["heap_mb"] = {"end": 38.0}
+        p_split["anon_mb"] = {"end": 22.0}
+        diff_split = pb.compare_reports(base, cur_split)
+        self.assertEqual(diff_split["overall"], "PASS")
+        self.assertEqual(diff_split["regression_count"], 0)
+        heap_row = next(
+            r for r in diff_split["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "heap_mb.end"
+        )
+        self.assertEqual(heap_row["status"], "INFO")
+        self.assertEqual(heap_row.get("note"), "allocator-split")
+
+        # Case 2: anon_mb shifts +10 MB (WARN) while heap_mb drops -9 MB -> still PASS overall.
+        cur_warn_split = pb._make_synthetic_report("v0.4.14-warn-split", idle_rss=200.0)
+        p_ws = cur_warn_split["phases"]["logged_in_idle"]
+        p_ws["private_dirty_mb"] = {"avg": 61.0, "max": 61.0, "end": 61.0}
+        p_ws["heap_mb"] = {"end": 11.0}
+        p_ws["anon_mb"] = {"end": 50.0}
+        diff_ws = pb.compare_reports(base, cur_warn_split)
+        self.assertEqual(diff_ws["overall"], "PASS")
+        anon_row = next(
+            r for r in diff_ws["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "anon_mb.end"
+        )
+        self.assertEqual(anon_row["status"], "INFO")
+        self.assertEqual(anon_row.get("note"), "allocator-split")
+
+        # Case 3: private_dirty_mb.end regresses -> heap_mb.end must NOT downgrade.
+        cur_pd_reg = pb._make_synthetic_report("v0.4.14-pd-reg", idle_rss=200.0)
+        p_pd = cur_pd_reg["phases"]["logged_in_idle"]
+        p_pd["private_dirty_mb"] = {"avg": 82.0, "max": 82.0, "end": 82.0}
+        p_pd["heap_mb"] = {"end": 38.0}
+        p_pd["anon_mb"] = {"end": 22.0}
+        diff_pd = pb.compare_reports(base, cur_pd_reg)
+        self.assertEqual(diff_pd["overall"], "REGRESSION")
+        heap_row_pd = next(
+            r for r in diff_pd["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "heap_mb.end"
+        )
+        self.assertEqual(heap_row_pd["status"], "REGRESSION")
+        self.assertIsNone(heap_row_pd.get("note"))
+
     def test_shared_mapping_rss_downgrades_to_info_and_passes(self) -> None:
         base = pb._make_synthetic_report("v0.4.13", idle_rss=200.0)
         p_base = base["phases"]["logged_in_idle"]

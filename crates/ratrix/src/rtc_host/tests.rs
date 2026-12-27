@@ -1387,3 +1387,70 @@ async fn synthetic_1080p60_configures_true_1920x1080_preserve_resolution_and_tel
     assert_eq!(snap.local_share_res.as_deref(), Some("1080p"));
     assert_eq!(snap.local_share_fps, Some(60));
 }
+
+#[test]
+fn in_call_call_cue_triggers_route_to_call_playback_without_opening_soundboard() {
+    struct RecordingCueSink {
+        played: std::sync::Mutex<Vec<(usize, f32, bool)>>,
+    }
+
+    impl InCallCueSink for RecordingCueSink {
+        fn play_local_cue(
+            &self,
+            samples_48k_stereo: Arc<[f32]>,
+            gain: f32,
+            bypass_deafen: bool,
+        ) -> bool {
+            self.played
+                .lock()
+                .unwrap()
+                .push((samples_48k_stereo.len(), gain, bypass_deafen));
+            true
+        }
+    }
+
+    struct UnusedSoundboard;
+    impl SoundboardOutputBackend for UnusedSoundboard {
+        fn play_clip(&self, _clip: Arc<DecodedSoundClip>, _sender_key: u64) {
+            panic!("soundboard output must not be used for in-call CallCue triggers");
+        }
+        fn mute_sender_now(&self, _sender_key: u64) {}
+        fn stop_all(&self) {}
+        fn set_master_volume(&self, _volume: f32) {}
+        fn set_deafened(&self, _deafened: bool) {}
+        fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
+    }
+
+    let soundboard_slot = LazySoundboardSlot::<UnusedSoundboard>::new(0.8, false, None);
+    let cue_sink = RecordingCueSink {
+        played: std::sync::Mutex::new(Vec::new()),
+    };
+    let settings = CallCueSettings::default();
+    let mut tracker = CallCueTracker::new();
+    let now = Instant::now();
+
+    let join = tracker
+        .on_local_connected(now, false, &settings)
+        .expect("UserJoin decision on connect");
+    assert!(play_in_call_cue(join, &cue_sink));
+
+    let mute =
+        CallCueTracker::on_local_mic_muted_changed(true, &settings).expect("MicMute decision");
+    assert!(play_in_call_cue(mute, &cue_sink));
+
+    let deaf_on =
+        CallCueTracker::on_local_deafened_changed(true, &settings).expect("DeafenOn decision");
+    assert!(play_in_call_cue(deaf_on, &cue_sink));
+
+    let played = cue_sink.played.lock().unwrap();
+    assert_eq!(played.len(), 3);
+    assert!(!played[0].2, "UserJoin must not bypass deafen");
+    assert!(played[1].2, "MicMute must bypass deafen");
+    assert!(played[2].2, "DeafenOn must bypass deafen");
+    assert!(
+        soundboard_slot.needs_open(),
+        "in-call CallCue triggers must NOT lazily open LazySoundboardSlot"
+    );
+}

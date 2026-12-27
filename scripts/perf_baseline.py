@@ -2319,12 +2319,6 @@ def compare_reports(
         # PSS / Pss_File fields (e.g., legacy v0.4.2.json baselines).
         if b_pss is None or c_pss is None or b_pss_file is None or c_pss_file is None:
             return
-        non_rss_regressed = any(
-            r["status"] == "REGRESSION" and not r["metric"].startswith("rss_mb")
-            for r in section_rows
-        )
-        if non_rss_regressed:
-            return
         pss_row = next(
             (r for r in section_rows if r["metric"] in ("pss_mb.end", "pss_mb")),
             None,
@@ -2351,6 +2345,8 @@ def compare_reports(
             + (file_pmd_delta if file_pmd_delta is not None else 0.0)
         )
         shared_ratio = float(th.get("shared_mapping_rss_ratio", 0.70))
+        # Evaluate shared-mapping RSS downgrade strictly against PSS and Private_Dirty in this
+        # phase so unrelated FD/memfd/thread regressions never mask shared-mapping noise.
         if has_shared_fields and pss_is_pass and pd_is_pass and shared_mapping_delta > 0:
             for r in section_rows:
                 if r["status"] != "REGRESSION" or not r["metric"].startswith("rss_mb"):
@@ -2361,6 +2357,8 @@ def compare_reports(
                     r["status"] = "INFO"
                     r["note"] = "shared-mapping-noise"
 
+        if not (pss_is_pass and pd_is_pass):
+            return
         pss_delta = float(c_pss) - float(b_pss)
         pss_pct = ((pss_delta / float(b_pss)) * 100.0) if float(b_pss) > 0 else 0.0
         pss_reg = pss_delta > float(th["pss_abs_reg_mb"]) and (
@@ -2380,6 +2378,30 @@ def compare_reports(
             if pss_file_delta >= excess_rss:
                 r["status"] = "WARN"
                 r["note"] = "file-cache-only"
+
+    def _maybe_downgrade_allocator_split(section_rows: List[Dict[str, Any]]) -> None:
+        hpa_row = next(
+            (r for r in section_rows if r["metric"] == "heap_plus_anon_mb"),
+            None,
+        )
+        pd_row = next(
+            (r for r in section_rows if r["metric"] in ("private_dirty_mb.end", "private_dirty_mb")),
+            None,
+        )
+        if (
+            hpa_row is None
+            or pd_row is None
+            or hpa_row["status"] != "PASS"
+            or pd_row["status"] != "PASS"
+        ):
+            return
+        for r in section_rows:
+            if r["metric"] in ("heap_mb.end", "anon_mb.end", "heap_mb", "anon_mb") and r["status"] in (
+                "WARN",
+                "REGRESSION",
+            ):
+                r["status"] = "INFO"
+                r["note"] = "allocator-split"
 
     gpu_active_before_tray = False
     for _pre_spec in PHASES:
@@ -2580,6 +2602,7 @@ def compare_reports(
             _nested_get(bp, "file_pmd_mapped_mb", "end"),
             _nested_get(cp, "file_pmd_mapped_mb", "end"),
         )
+        _maybe_downgrade_allocator_split(phase_rows)
 
         # Informational smaps_rollup diagnostic rows (never trigger WARN/REGRESSION).
         for info_key in SMAPS_ROLLUP_EXTRA_KEYS:
@@ -2668,6 +2691,7 @@ def compare_reports(
             bd.get("file_pmd_mapped_mb"),
             cd.get("file_pmd_mapped_mb"),
         )
+        _maybe_downgrade_allocator_split(delta_rows)
 
         for info_key in SMAPS_ROLLUP_EXTRA_KEYS:
             if info_key == "pss_mb":

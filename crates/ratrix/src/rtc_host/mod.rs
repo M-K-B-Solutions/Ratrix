@@ -271,14 +271,15 @@ async fn run_rtc_host_loop(
         }
     };
 
+    let audio_device = Arc::new(CpalAudioDevice::with_selection(Arc::clone(
+        &audio_selection,
+    )));
     let actor_task = tokio::spawn(run_rtc_actor(
         rtc_endpoints,
         signalling,
         jwt_exchanger,
         Arc::new(LiveKitTransport),
-        Arc::new(CpalAudioDevice::with_selection(Arc::clone(
-            &audio_selection,
-        ))),
+        Arc::clone(&audio_device),
         Arc::new(StaticHardwareProbe(hardware_caps.clone())),
         RtcActorOptions::<NoopPttBackend, PlatformScreenshareProvider>::with_screenshare(
             screenshare_provider,
@@ -549,9 +550,9 @@ async fn run_rtc_host_loop(
                         };
                         if deafened {
                             // DeafenOn plays right before muting output (with bypass_deafen=true
-                            // so it completes cleanly).
+                            // so it completes cleanly inside the active call playback stream).
                             if let Some(decision) = deaf_cue {
-                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                play_in_call_cue(decision, audio_device.as_ref());
                             }
                             ui_state.deafened = true;
                             soundboard_slot.set_deafened(true);
@@ -562,7 +563,7 @@ async fn run_rtc_host_loop(
                             rtc_bridge.send(RtcCommand::SetDeafened(false));
                             // DeafenOff plays right after unmuting output.
                             if let Some(decision) = deaf_cue {
-                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                play_in_call_cue(decision, audio_device.as_ref());
                             }
                         }
                     }
@@ -838,7 +839,19 @@ async fn run_rtc_host_loop(
                                     UiCallCuePreview::MuteUnmute => CallCue::MicUnmute.as_decoded_clip(),
                                     UiCallCuePreview::Ringtone => CallCue::RingIncoming.preview_clip(),
                                 };
-                                play_in_call_cue_clip(clip, gain, true, &mut soundboard_slot, &sb_open_tx);
+                                if !play_in_call_cue_clip(
+                                    Arc::clone(&clip),
+                                    gain,
+                                    true,
+                                    audio_device.as_ref(),
+                                ) {
+                                    spawn_one_shot_cues(
+                                        &mut active_one_shot_cue,
+                                        Arc::clone(&audio_selection),
+                                        vec![clip],
+                                        gain,
+                                    );
+                                }
                             } else {
                                 let clips = match preview {
                                     UiCallCuePreview::JoinLeave => vec![
@@ -1262,7 +1275,7 @@ async fn run_rtc_host_loop(
                                 ui_state.deafened,
                                 &cue_settings,
                             ) {
-                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                play_in_call_cue(decision, audio_device.as_ref());
                             }
                         } else if is_connected && was_connected {
                             if ui_state.deafened != was_deafened {
@@ -1270,14 +1283,14 @@ async fn run_rtc_host_loop(
                                     ui_state.deafened,
                                     &cue_settings,
                                 ) {
-                                    play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                    play_in_call_cue(decision, audio_device.as_ref());
                                 }
                             } else if ui_state.mic_muted != was_mic_muted {
                                 if let Some(decision) = CallCueTracker::on_local_mic_muted_changed(
                                     ui_state.mic_muted,
                                     &cue_settings,
                                 ) {
-                                    play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                    play_in_call_cue(decision, audio_device.as_ref());
                                 }
                             } else if matches!(
                                 ui_state.voice_input_mode,
@@ -1289,12 +1302,12 @@ async fn run_rtc_host_loop(
                                     !ui_state.ptt_pressed,
                                     &cue_settings,
                                 ) {
-                                    play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                    play_in_call_cue(decision, audio_device.as_ref());
                                 }
                             }
                         }
 
-                        // SoundboardPlaybackHandle stays unopened until the first clip or cue plays.
+                        // SoundboardPlaybackHandle stays unopened until the first explicit soundboard clip plays.
                         // Keep latest deafened/volume state synced even while Unopened.
                         soundboard_slot.set_deafened(ui_state.deafened);
                         soundboard_slot.set_master_volume(ui_state.soundboard_master_volume);
@@ -1588,7 +1601,7 @@ async fn run_rtc_host_loop(
                                 ui_state.deafened,
                                 &cue_settings_from_prefs(&prefs),
                             ) {
-                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                play_in_call_cue(decision, audio_device.as_ref());
                             }
                         }
                     }
@@ -1598,7 +1611,7 @@ async fn run_rtc_host_loop(
                                 ui_state.deafened,
                                 &cue_settings_from_prefs(&prefs),
                             ) {
-                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                play_in_call_cue(decision, audio_device.as_ref());
                             }
                         }
                     }
@@ -1920,36 +1933,45 @@ fn cue_settings_from_prefs(prefs: &PersistedRtcPrefs) -> CallCueSettings {
     }
 }
 
-fn play_in_call_cue(
+pub(super) trait InCallCueSink {
+    fn play_local_cue(
+        &self,
+        samples_48k_stereo: Arc<[f32]>,
+        gain: f32,
+        bypass_deafen: bool,
+    ) -> bool;
+}
+
+impl InCallCueSink for CpalAudioDevice {
+    fn play_local_cue(
+        &self,
+        samples_48k_stereo: Arc<[f32]>,
+        gain: f32,
+        bypass_deafen: bool,
+    ) -> bool {
+        CpalAudioDevice::play_local_cue(self, samples_48k_stereo, gain, bypass_deafen)
+    }
+}
+
+pub(super) fn play_in_call_cue(
     decision: CallCuePlaybackDecision,
-    soundboard_slot: &mut LazySoundboardSlot<SoundboardPlaybackHandle>,
-    sb_open_tx: &mpsc::Sender<(u64, Result<SoundboardPlaybackHandle, RtcError>)>,
-) {
+    cue_sink: &impl InCallCueSink,
+) -> bool {
     play_in_call_cue_clip(
         decision.cue.as_decoded_clip(),
         decision.gain,
         decision.bypass_deafen,
-        soundboard_slot,
-        sb_open_tx,
-    );
+        cue_sink,
+    )
 }
 
-fn play_in_call_cue_clip(
+pub(super) fn play_in_call_cue_clip(
     clip: Arc<DecodedSoundClip>,
     gain: f32,
     bypass_deafen: bool,
-    soundboard_slot: &mut LazySoundboardSlot<SoundboardPlaybackHandle>,
-    sb_open_tx: &mpsc::Sender<(u64, Result<SoundboardPlaybackHandle, RtcError>)>,
-) {
-    if let Some(mut dead) = soundboard_slot.reset_if_dead() {
-        tokio::spawn(async move {
-            dead.stop_async().await;
-        });
-    }
-    if soundboard_slot.needs_open() {
-        spawn_soundboard_open(soundboard_slot, sb_open_tx);
-    }
-    soundboard_slot.enqueue_or_play_cue(clip, gain, bypass_deafen);
+    cue_sink: &impl InCallCueSink,
+) -> bool {
+    cue_sink.play_local_cue(Arc::clone(&clip.samples_48k_stereo), gain, bypass_deafen)
 }
 
 struct ActiveOneShotCue {

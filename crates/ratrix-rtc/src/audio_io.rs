@@ -43,6 +43,10 @@ const PLAYBACK_PRE_ROLL_MS: usize = 30;
 const PLAYBACK_MAX_QUEUED_MS: usize = 160;
 const PLAYBACK_IDLE_WAIT: Duration = Duration::from_millis(25);
 const MIC_IDLE_WAIT: Duration = Duration::from_millis(25);
+/// Maximum simultaneous local UI/call cues mixed inside [`PlaybackRingReader`].
+const MAX_LOCAL_CUE_SLOTS: usize = 4;
+/// Bounded wait-free command ring capacity for local UI/call cues routed to call playback.
+const LOCAL_CUE_CMD_RING_CAP: usize = 16;
 const CAPTURE_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100; // 10 ms
 /// Mono 48 kHz 10 ms AEC3 reverse-reference frame size (480 samples).
 pub(crate) const AEC_REVERSE_FRAME_SAMPLES: usize = CAPTURE_CHUNK_FRAMES_48K;
@@ -1269,6 +1273,179 @@ impl AecReverseRefSlot {
     }
 }
 
+/// Lock-free command sent from the non-RT host to [`PlaybackRingReader`]'s [`LocalCueMixer`].
+#[derive(Debug, Clone)]
+pub(crate) struct LocalCueCommand {
+    pub(crate) samples_48k_stereo: Arc<[f32]>,
+    pub(crate) gain: f32,
+    pub(crate) bypass_deafen: bool,
+}
+
+struct ActiveLocalCue {
+    samples_48k_stereo: Arc<[f32]>,
+    src_pos_frames: f64,
+    gain: f32,
+    bypass_deafen: bool,
+}
+
+/// Pre-allocated, wait-free, zero-allocation local cue mixer owned by [`PlaybackRingReader`]
+/// inside the hardware playback callback.
+///
+/// Mixes short 48 kHz stereo UI/call cues (`CallCue`) directly into the active call playback
+/// output without opening an extra PipeWire/WASAPI stream, and never feeds cues into mic capture
+/// or the AEC3 reverse bus.
+pub(crate) struct LocalCueMixer {
+    cmd_rx: Option<rtrb::Consumer<LocalCueCommand>>,
+    slots: [Option<ActiveLocalCue>; MAX_LOCAL_CUE_SLOTS],
+}
+
+impl LocalCueMixer {
+    pub(crate) fn with_consumer(cmd_rx: rtrb::Consumer<LocalCueCommand>) -> Self {
+        Self {
+            cmd_rx: Some(cmd_rx),
+            slots: [const { None }; MAX_LOCAL_CUE_SLOTS],
+        }
+    }
+
+    fn drain_commands(&mut self, output_muted: bool) {
+        let Some(rx) = self.cmd_rx.as_mut() else {
+            return;
+        };
+        while let Ok(cmd) = rx.pop() {
+            if !cmd.gain.is_finite() || cmd.gain <= 0.0 || cmd.samples_48k_stereo.len() < 2 {
+                continue;
+            }
+            if output_muted && !cmd.bypass_deafen {
+                continue;
+            }
+            let active = ActiveLocalCue {
+                samples_48k_stereo: cmd.samples_48k_stereo,
+                src_pos_frames: 0.0,
+                gain: cmd.gain.clamp(0.0, 1.0),
+                bypass_deafen: cmd.bypass_deafen,
+            };
+            if let Some(empty_slot) = self.slots.iter_mut().find(|s| s.is_none()) {
+                *empty_slot = Some(active);
+            } else {
+                // Replace the furthest-progressed (oldest) active cue slot.
+                let mut oldest_idx = 0usize;
+                let mut oldest_pos = -1.0_f64;
+                for (i, slot) in self.slots.iter().enumerate() {
+                    if let Some(cue) = slot {
+                        if cue.src_pos_frames > oldest_pos {
+                            oldest_pos = cue.src_pos_frames;
+                            oldest_idx = i;
+                        }
+                    }
+                }
+                self.slots[oldest_idx] = Some(active);
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_non_bypass_cues(&mut self) {
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|c| !c.bypass_deafen) {
+                *slot = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn has_active_cues(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
+
+    #[inline]
+    fn next_frame(&mut self, dst_rate: u32, output_muted: bool) -> (f32, f32) {
+        let rate = dst_rate.max(1);
+        let step = f64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ) / f64::from(rate);
+        let mut sum_l = 0.0_f32;
+        let mut sum_r = 0.0_f32;
+        for slot in &mut self.slots {
+            let Some(cue) = slot.as_mut() else {
+                continue;
+            };
+            if output_muted && !cue.bypass_deafen {
+                *slot = None;
+                continue;
+            }
+            let total_src_frames = cue.samples_48k_stereo.len() / 2;
+            let idx0 = cue.src_pos_frames as usize;
+            if idx0 >= total_src_frames {
+                *slot = None;
+                continue;
+            }
+            let (l, r) = if rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+                (
+                    cue.samples_48k_stereo[idx0 * 2],
+                    cue.samples_48k_stereo[idx0 * 2 + 1],
+                )
+            } else {
+                let idx1 = (idx0 + 1).min(total_src_frames - 1);
+                let frac = (cue.src_pos_frames - idx0 as f64) as f32;
+                let l0 = cue.samples_48k_stereo[idx0 * 2];
+                let r0 = cue.samples_48k_stereo[idx0 * 2 + 1];
+                let l1 = cue.samples_48k_stereo[idx1 * 2];
+                let r1 = cue.samples_48k_stereo[idx1 * 2 + 1];
+                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+            };
+            let clean_l = if l.is_finite() { l } else { 0.0 };
+            let clean_r = if r.is_finite() { r } else { 0.0 };
+            sum_l += clean_l * cue.gain;
+            sum_r += clean_r * cue.gain;
+            cue.src_pos_frames += step;
+            if (cue.src_pos_frames as usize) >= total_src_frames {
+                *slot = None;
+            }
+        }
+        (sum_l, sum_r)
+    }
+}
+
+#[derive(Default)]
+struct LocalCueProducerSlot {
+    next_gen: AtomicU64,
+    producers: Mutex<Vec<(u64, rtrb::Producer<LocalCueCommand>)>>,
+}
+
+impl LocalCueProducerSlot {
+    fn register(&self, producer: rtrb::Producer<LocalCueCommand>) -> u64 {
+        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut guard = self.producers.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|(_, p)| !p.is_abandoned());
+        guard.push((gen, producer));
+        gen
+    }
+
+    fn unregister(&self, gen: u64) {
+        let mut guard = self.producers.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|(g, _)| *g != gen);
+    }
+
+    fn push(&self, cmd: LocalCueCommand) -> bool {
+        let mut guard = self.producers.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|(_, p)| !p.is_abandoned());
+        if let Some((_, prod)) = guard.first_mut() {
+            prod.push(cmd).is_ok()
+        } else {
+            false
+        }
+    }
+}
+
+struct LocalCueSlotGuard {
+    slot: Arc<LocalCueProducerSlot>,
+    gen: u64,
+}
+
+impl Drop for LocalCueSlotGuard {
+    fn drop(&mut self) {
+        self.slot.unregister(self.gen);
+    }
+}
+
 /// Production [`LocalAudioDevice`] using `cpal` (ALSA/PipeWire on Linux, WASAPI on Windows).
 #[derive(Default, Clone)]
 pub struct CpalAudioDevice {
@@ -1276,6 +1453,7 @@ pub struct CpalAudioDevice {
     aec_reverse_ref: Arc<AecReverseRefSlot>,
     aec_playback_bus: Arc<AecPlaybackBusSlot>,
     aec_delay_metrics: Arc<AecDelayMetrics>,
+    local_cue_slot: Arc<LocalCueProducerSlot>,
 }
 
 impl std::fmt::Debug for CpalAudioDevice {
@@ -1294,7 +1472,29 @@ impl CpalAudioDevice {
             aec_reverse_ref: Arc::new(AecReverseRefSlot::default()),
             aec_playback_bus: Arc::new(AecPlaybackBusSlot::default()),
             aec_delay_metrics: Arc::new(AecDelayMetrics::default()),
+            local_cue_slot: Arc::new(LocalCueProducerSlot::default()),
         }
+    }
+
+    /// Enqueues a local UI/call cue (`48 kHz` interleaved stereo PCM) directly into the active
+    /// call playback stream's lock-free cue mixer without opening any extra OS audio stream.
+    ///
+    /// Returns `true` if an active playback stream accepted the cue, or `false` if no call
+    /// playback stream is currently running (or its bounded cue queue is full).
+    pub fn play_local_cue(
+        &self,
+        samples_48k_stereo: Arc<[f32]>,
+        gain: f32,
+        bypass_deafen: bool,
+    ) -> bool {
+        if !gain.is_finite() || gain <= 0.0 || samples_48k_stereo.len() < 2 {
+            return false;
+        }
+        self.local_cue_slot.push(LocalCueCommand {
+            samples_48k_stereo,
+            gain: gain.clamp(0.0, 1.0),
+            bypass_deafen,
+        })
     }
 
     /// Enumerates selectable host input (microphone) and output (speaker/headset) audio devices
@@ -1619,6 +1819,8 @@ pub(crate) struct PlaybackRingReader {
     delay_metrics: Arc<AecDelayMetrics>,
     reverse_bus: Option<PlaybackReverseBus>,
     reverse_bus_return: Option<rtrb::Producer<PlaybackReverseBus>>,
+    cue_mixer: Option<LocalCueMixer>,
+    cue_mixer_return: Option<rtrb::Producer<LocalCueMixer>>,
 }
 
 impl Drop for PlaybackRingReader {
@@ -1626,6 +1828,9 @@ impl Drop for PlaybackRingReader {
         if let (Some(bus), Some(ret)) = (self.reverse_bus.take(), self.reverse_bus_return.as_mut())
         {
             let _ = ret.push(bus);
+        }
+        if let (Some(mixer), Some(ret)) = (self.cue_mixer.take(), self.cue_mixer_return.as_mut()) {
+            let _ = ret.push(mixer);
         }
     }
 }
@@ -1646,6 +1851,7 @@ impl PlaybackRingReader {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_counters(
         consumer: rtrb::Consumer<f32>,
@@ -1655,8 +1861,37 @@ impl PlaybackRingReader {
         underruns: Arc<AtomicU64>,
         callback_count: Arc<AtomicU64>,
         delay_metrics: Arc<AecDelayMetrics>,
+        reverse_bus: Option<PlaybackReverseBus>,
+        reverse_bus_return: Option<rtrb::Producer<PlaybackReverseBus>>,
+    ) -> Self {
+        Self::with_counters_and_cues(
+            consumer,
+            sample_rate,
+            channels,
+            output_muted,
+            underruns,
+            callback_count,
+            delay_metrics,
+            reverse_bus,
+            reverse_bus_return,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_counters_and_cues(
+        consumer: rtrb::Consumer<f32>,
+        sample_rate: u32,
+        channels: usize,
+        output_muted: Arc<AtomicBool>,
+        underruns: Arc<AtomicU64>,
+        callback_count: Arc<AtomicU64>,
+        delay_metrics: Arc<AecDelayMetrics>,
         mut reverse_bus: Option<PlaybackReverseBus>,
         reverse_bus_return: Option<rtrb::Producer<PlaybackReverseBus>>,
+        cue_mixer: Option<LocalCueMixer>,
+        cue_mixer_return: Option<rtrb::Producer<LocalCueMixer>>,
     ) -> Self {
         let ch = channels.max(1);
         let rate = sample_rate.max(1);
@@ -1680,6 +1915,8 @@ impl PlaybackRingReader {
             delay_metrics,
             reverse_bus,
             reverse_bus_return,
+            cue_mixer,
+            cue_mixer_return,
         }
     }
 
@@ -1693,10 +1930,43 @@ impl PlaybackRingReader {
         self.priming = true;
     }
 
-    /// Fills `dst` with frame-aligned PCM samples from the wait-free ring buffer and pushes the
-    /// exact post-mute DAC-rendered mono fold (+ optional soundboard tap) into the AEC3 reverse bus.
+    #[inline]
+    fn render_cues_only<T>(
+        mixer: &mut LocalCueMixer,
+        dst: &mut [T],
+        aligned_dst: usize,
+        ch: usize,
+        sample_rate: u32,
+        muted: bool,
+    ) where
+        T: SizedSample + FromSample<f32>,
+    {
+        let total_frames = aligned_dst / ch;
+        for f in 0..total_frames {
+            let (cue_l, cue_r) = mixer.next_frame(sample_rate, muted);
+            let base = f * ch;
+            if ch == 1 {
+                dst[base] = T::from_sample((0.5 * (cue_l + cue_r)).clamp(-1.0, 1.0));
+            } else {
+                dst[base] = T::from_sample(cue_l.clamp(-1.0, 1.0));
+                dst[base + 1] = T::from_sample(cue_r.clamp(-1.0, 1.0));
+                for c in 2..ch {
+                    dst[base + c] = T::EQUILIBRIUM;
+                }
+            }
+        }
+        if aligned_dst < dst.len() {
+            dst[aligned_dst..].fill(T::EQUILIBRIUM);
+        }
+    }
+
+    /// Fills `dst` with frame-aligned PCM samples from the wait-free ring buffer, mixes any
+    /// active local UI/call cues (honoring `output_muted` vs `bypass_deafen`), and pushes the
+    /// exact post-mute DAC-rendered remote voice mono fold (+ optional soundboard tap) into the
+    /// AEC3 reverse bus without polluting the reverse bus with local UI cues.
     ///
-    /// Returns the number of live audio samples written (remainder filled with `T::EQUILIBRIUM`).
+    /// Returns the number of live remote voice audio samples written (remainder filled with
+    /// `T::EQUILIBRIUM` or local cue samples).
     pub(crate) fn fill_output<T>(&mut self, dst: &mut [T]) -> usize
     where
         T: SizedSample + FromSample<f32>,
@@ -1712,11 +1982,29 @@ impl PlaybackRingReader {
         self.delay_metrics
             .record_playback_period(total_frames, self.sample_rate);
 
-        if self.output_muted.load(Ordering::Acquire) {
+        let muted = self.output_muted.load(Ordering::Acquire);
+        if let Some(mixer) = self.cue_mixer.as_mut() {
+            mixer.drain_commands(muted);
+            if muted {
+                mixer.clear_non_bypass_cues();
+            }
+        }
+        let has_cues = self
+            .cue_mixer
+            .as_ref()
+            .is_some_and(LocalCueMixer::has_active_cues);
+
+        if muted {
             self.clear();
-            dst.fill(T::EQUILIBRIUM);
             if let Some(bus) = self.reverse_bus.as_mut() {
                 bus.push_silence_frames(total_frames, self.sample_rate);
+            }
+            if has_cues {
+                if let Some(mixer) = self.cue_mixer.as_mut() {
+                    Self::render_cues_only(mixer, dst, aligned_dst, ch, self.sample_rate, true);
+                }
+            } else {
+                dst.fill(T::EQUILIBRIUM);
             }
             return 0;
         }
@@ -1730,9 +2018,22 @@ impl PlaybackRingReader {
                 .saturating_add(self.pre_roll_samples)
                 .min(self.max_pre_roll_samples);
             if avail < required {
-                dst.fill(T::EQUILIBRIUM);
                 if let Some(bus) = self.reverse_bus.as_mut() {
                     bus.push_silence_frames(total_frames, self.sample_rate);
+                }
+                if has_cues {
+                    if let Some(mixer) = self.cue_mixer.as_mut() {
+                        Self::render_cues_only(
+                            mixer,
+                            dst,
+                            aligned_dst,
+                            ch,
+                            self.sample_rate,
+                            false,
+                        );
+                    }
+                } else {
+                    dst.fill(T::EQUILIBRIUM);
                 }
                 return 0;
             }
@@ -1744,23 +2045,6 @@ impl PlaybackRingReader {
         if to_read > 0 {
             if let Ok(chunk) = self.consumer.read_chunk(to_read) {
                 let (first, second) = chunk.as_slices();
-                for (out, &src) in dst[..first.len()].iter_mut().zip(first.iter()) {
-                    let clean = if src.is_finite() {
-                        src.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    *out = T::from_sample(clean);
-                }
-                let mid = first.len();
-                for (out, &src) in dst[mid..mid + second.len()].iter_mut().zip(second.iter()) {
-                    let clean = if src.is_finite() {
-                        src.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    *out = T::from_sample(clean);
-                }
                 if let Some(bus) = self.reverse_bus.as_mut() {
                     bus.push_rendered_interleaved(
                         first,
@@ -1770,6 +2054,60 @@ impl PlaybackRingReader {
                         self.sample_rate,
                     );
                 }
+                if has_cues {
+                    if let Some(mixer) = self.cue_mixer.as_mut() {
+                        let first_len = first.len();
+                        let sample_at = |idx: usize| -> f32 {
+                            let s = if idx < first_len {
+                                first[idx]
+                            } else if idx < to_read {
+                                second[idx - first_len]
+                            } else {
+                                0.0
+                            };
+                            if s.is_finite() {
+                                s.clamp(-1.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                        };
+                        for f in 0..total_frames {
+                            let (cue_l, cue_r) = mixer.next_frame(self.sample_rate, false);
+                            let base = f * ch;
+                            if ch == 1 {
+                                let remote = sample_at(base);
+                                let mixed = (remote + 0.5 * (cue_l + cue_r)).clamp(-1.0, 1.0);
+                                dst[base] = T::from_sample(mixed);
+                            } else {
+                                let r0 = sample_at(base);
+                                let r1 = sample_at(base + 1);
+                                dst[base] = T::from_sample((r0 + cue_l).clamp(-1.0, 1.0));
+                                dst[base + 1] = T::from_sample((r1 + cue_r).clamp(-1.0, 1.0));
+                                for c in 2..ch {
+                                    dst[base + c] = T::from_sample(sample_at(base + c));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (out, &src) in dst[..first.len()].iter_mut().zip(first.iter()) {
+                        let clean = if src.is_finite() {
+                            src.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        *out = T::from_sample(clean);
+                    }
+                    let mid = first.len();
+                    for (out, &src) in dst[mid..mid + second.len()].iter_mut().zip(second.iter()) {
+                        let clean = if src.is_finite() {
+                            src.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        *out = T::from_sample(clean);
+                    }
+                }
                 chunk.commit_all();
                 written = to_read;
             }
@@ -1778,9 +2116,18 @@ impl PlaybackRingReader {
             if let Some(bus) = self.reverse_bus.as_mut() {
                 bus.push_silence_frames(total_frames, self.sample_rate);
             }
-        }
-
-        if written < dst.len() {
+            if has_cues {
+                if let Some(mixer) = self.cue_mixer.as_mut() {
+                    Self::render_cues_only(mixer, dst, aligned_dst, ch, self.sample_rate, false);
+                }
+            } else {
+                dst.fill(T::EQUILIBRIUM);
+            }
+        } else if has_cues {
+            if aligned_dst < dst.len() {
+                dst[aligned_dst..].fill(T::EQUILIBRIUM);
+            }
+        } else if written < dst.len() {
             dst[written..].fill(T::EQUILIBRIUM);
         }
         if written < aligned_dst {
@@ -1938,6 +2285,14 @@ impl LocalAudioDevice for CpalAudioDevice {
         let selection = Arc::clone(&self.selection);
         let aec_playback_bus = Arc::clone(&self.aec_playback_bus);
         let aec_delay_metrics = Arc::clone(&self.aec_delay_metrics);
+        let local_cue_slot = Arc::clone(&self.local_cue_slot);
+        let (cue_prod, cue_cons) = rtrb::RingBuffer::<LocalCueCommand>::new(LOCAL_CUE_CMD_RING_CAP);
+        let cue_gen = local_cue_slot.register(cue_prod);
+        let cue_guard = LocalCueSlotGuard {
+            slot: local_cue_slot,
+            gen: cue_gen,
+        };
+        let cue_mixer = LocalCueMixer::with_consumer(cue_cons);
         let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
@@ -1948,6 +2303,7 @@ impl LocalAudioDevice for CpalAudioDevice {
         let join = thread::Builder::new()
             .name("ratrix-audio-io-out".to_owned())
             .spawn(move || {
+                let _cue_guard = cue_guard;
                 run_playback_thread(
                     rx,
                     selection,
@@ -1955,6 +2311,7 @@ impl LocalAudioDevice for CpalAudioDevice {
                     aec_delay_metrics,
                     stop_worker,
                     output_muted_worker,
+                    cue_mixer,
                     init_tx,
                 );
             })
@@ -2007,6 +2364,7 @@ struct OpenedOutputStream {
     xruns: Arc<AtomicU64>,
     callback_count: Arc<AtomicU64>,
     reverse_bus_return: rtrb::Consumer<PlaybackReverseBus>,
+    cue_mixer_return: rtrb::Consumer<LocalCueMixer>,
 }
 
 fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
@@ -2169,6 +2527,7 @@ fn try_open_output_device(
     stream_errored: &Arc<AtomicBool>,
     delay_metrics: &Arc<AecDelayMetrics>,
     reverse_bus: &mut Option<PlaybackReverseBus>,
+    cue_mixer: &mut Option<LocalCueMixer>,
 ) -> Result<OpenedOutputStream, String> {
     let supported = device
         .default_output_config()
@@ -2183,10 +2542,11 @@ fn try_open_output_device(
         aligned_ring_samples(dst_rate, dst_channels, PLAYBACK_MAX_QUEUED_MS).min(cap);
     let (producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
     let (ret_prod, mut ret_cons) = rtrb::RingBuffer::<PlaybackReverseBus>::new(2);
+    let (cue_ret_prod, mut cue_ret_cons) = rtrb::RingBuffer::<LocalCueMixer>::new(2);
     let underruns = Arc::new(AtomicU64::new(0));
     let xruns = Arc::new(AtomicU64::new(0));
     let callback_count = Arc::new(AtomicU64::new(0));
-    let reader = PlaybackRingReader::with_counters(
+    let reader = PlaybackRingReader::with_counters_and_cues(
         consumer,
         dst_rate,
         dst_channels,
@@ -2196,6 +2556,8 @@ fn try_open_output_device(
         Arc::clone(delay_metrics),
         reverse_bus.take(),
         Some(ret_prod),
+        cue_mixer.take(),
+        Some(cue_ret_prod),
     );
 
     let stream = match build_typed_output_stream(
@@ -2211,6 +2573,9 @@ fn try_open_output_device(
             if let Ok(bus) = ret_cons.pop() {
                 *reverse_bus = Some(bus);
             }
+            if let Ok(mixer) = cue_ret_cons.pop() {
+                *cue_mixer = Some(mixer);
+            }
             return Err(err);
         }
     };
@@ -2218,6 +2583,9 @@ fn try_open_output_device(
         drop(stream);
         if let Ok(bus) = ret_cons.pop() {
             *reverse_bus = Some(bus);
+        }
+        if let Ok(mixer) = cue_ret_cons.pop() {
+            *cue_mixer = Some(mixer);
         }
         return Err(format!("failed starting output stream: {err}"));
     }
@@ -2232,6 +2600,7 @@ fn try_open_output_device(
         xruns,
         callback_count,
         reverse_bus_return: ret_cons,
+        cue_mixer_return: cue_ret_cons,
     })
 }
 
@@ -2242,6 +2611,7 @@ fn open_output_stream_with_fallback(
     stream_errored: &Arc<AtomicBool>,
     delay_metrics: &Arc<AecDelayMetrics>,
     reverse_bus: &mut Option<PlaybackReverseBus>,
+    cue_mixer: &mut Option<LocalCueMixer>,
 ) -> Result<OpenedOutputStream, String> {
     if let Some(preferred_dev) = resolve_cpal_output_device(host, preferred_output) {
         let dev_name = device_display_name(&preferred_dev);
@@ -2251,6 +2621,7 @@ fn open_output_stream_with_fallback(
             stream_errored,
             delay_metrics,
             reverse_bus,
+            cue_mixer,
         ) {
             Ok(opened) => {
                 tracing::info!(
@@ -2282,6 +2653,7 @@ fn open_output_stream_with_fallback(
             stream_errored,
             delay_metrics,
             reverse_bus,
+            cue_mixer,
         ) {
             tracing::warn!(
                 requested = ?preferred_output,
@@ -2304,6 +2676,7 @@ fn open_output_stream_with_fallback(
             stream_errored,
             delay_metrics,
             reverse_bus,
+            cue_mixer,
         )?;
         tracing::warn!(
             requested = ?preferred_output,
@@ -2803,6 +3176,7 @@ fn run_mic_thread_cpal(
     drop(stream.take());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_playback_thread(
     rx: FrameReceiver<RawAudioFrame>,
     selection: Arc<Mutex<AudioDeviceSelection>>,
@@ -2810,8 +3184,11 @@ fn run_playback_thread(
     delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: Arc<AtomicBool>,
     output_muted: Arc<AtomicBool>,
+    cue_mixer: LocalCueMixer,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
+    let mut held_cue_mixer = Some(cue_mixer);
     #[cfg(target_os = "linux")]
     {
         if run_playback_thread_pipewire(
@@ -2821,6 +3198,7 @@ fn run_playback_thread(
             Arc::clone(&delay_metrics),
             &stop_flag,
             &output_muted,
+            &mut held_cue_mixer,
             &init_tx,
         ) {
             return;
@@ -2833,11 +3211,13 @@ fn run_playback_thread(
         delay_metrics,
         stop_flag,
         output_muted,
+        held_cue_mixer,
         init_tx,
     );
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn run_playback_thread_pipewire(
     rx: &FrameReceiver<RawAudioFrame>,
     selection: Arc<Mutex<AudioDeviceSelection>>,
@@ -2845,6 +3225,7 @@ fn run_playback_thread_pipewire(
     delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: &Arc<AtomicBool>,
     output_muted: &Arc<AtomicBool>,
+    cue_mixer: &mut Option<LocalCueMixer>,
     init_tx: &flume::Sender<Result<(), String>>,
 ) -> bool {
     let dst_layout = AudioChannels::Stereo;
@@ -2863,9 +3244,10 @@ fn run_playback_thread_pipewire(
     let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
     let (bus_gen, reverse_bus) = aec_playback_bus.take();
     let (ret_prod, mut ret_cons) = rtrb::RingBuffer::<PlaybackReverseBus>::new(2);
+    let (cue_ret_prod, mut cue_ret_cons) = rtrb::RingBuffer::<LocalCueMixer>::new(2);
     let underruns = Arc::new(AtomicU64::new(0));
     let callback_count = Arc::new(AtomicU64::new(0));
-    let mut reader = PlaybackRingReader::with_counters(
+    let mut reader = PlaybackRingReader::with_counters_and_cues(
         consumer,
         CANONICAL_AUDIO_SAMPLE_RATE_HZ,
         dst_channels,
@@ -2875,6 +3257,8 @@ fn run_playback_thread_pipewire(
         delay_metrics,
         reverse_bus,
         Some(ret_prod),
+        cue_mixer.take(),
+        Some(cue_ret_prod),
     );
     let resolver = build_pw_target_resolver(selection, AudioDeviceDirection::Output);
 
@@ -2896,6 +3280,9 @@ fn run_playback_thread_pipewire(
             if let Ok(bus) = ret_cons.pop() {
                 aec_playback_bus.return_if_unchanged(bus_gen, bus);
             }
+            if let Ok(mixer) = cue_ret_cons.pop() {
+                *cue_mixer = Some(mixer);
+            }
             tracing::warn!(
                 %err,
                 "PipeWire daemon unavailable; falling back to cpal ALSA for playback output"
@@ -2906,6 +3293,9 @@ fn run_playback_thread_pipewire(
         Err(ratrix_media::linux::PwAudioOpenError::DeviceError(err)) => {
             if let Ok(bus) = ret_cons.pop() {
                 aec_playback_bus.return_if_unchanged(bus_gen, bus);
+            }
+            if let Ok(mixer) = cue_ret_cons.pop() {
+                *cue_mixer = Some(mixer);
             }
             let _ = init_tx.send(Err(err));
             return true;
@@ -2977,6 +3367,7 @@ fn run_playback_thread_pipewire(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_playback_thread_cpal(
     rx: FrameReceiver<RawAudioFrame>,
     selection: Arc<Mutex<AudioDeviceSelection>>,
@@ -2984,6 +3375,7 @@ fn run_playback_thread_cpal(
     delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: Arc<AtomicBool>,
     output_muted: Arc<AtomicBool>,
+    mut held_cue_mixer: Option<LocalCueMixer>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     let host = cpal::default_host();
@@ -2998,6 +3390,7 @@ fn run_playback_thread_cpal(
         &stream_errored,
         &delay_metrics,
         &mut held_reverse_bus,
+        &mut held_cue_mixer,
     ) {
         Ok(o) => o,
         Err(msg) => {
@@ -3019,6 +3412,7 @@ fn run_playback_thread_cpal(
     let mut xruns = opened.xruns;
     let mut callback_count = opened.callback_count;
     let mut reverse_bus_return = opened.reverse_bus_return;
+    let mut cue_mixer_return = opened.cue_mixer_return;
     let mut last_cb_seen = 0u64;
     let mut last_cb_progress = Instant::now();
     let mut last_telemetry = Instant::now();
@@ -3060,6 +3454,9 @@ fn run_playback_thread_cpal(
             if let Ok(bus) = reverse_bus_return.pop() {
                 held_reverse_bus = Some(bus);
             }
+            if let Ok(mixer) = cue_mixer_return.pop() {
+                held_cue_mixer = Some(mixer);
+            }
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
@@ -3075,6 +3472,7 @@ fn run_playback_thread_cpal(
                     &stream_errored,
                     &delay_metrics,
                     &mut held_reverse_bus,
+                    &mut held_cue_mixer,
                 ) {
                     Ok(o) => {
                         tracing::warn!(
@@ -3106,6 +3504,7 @@ fn run_playback_thread_cpal(
                     xruns = o.xruns;
                     callback_count = o.callback_count;
                     reverse_bus_return = o.reverse_bus_return;
+                    cue_mixer_return = o.cue_mixer_return;
                     last_cb_seen = 0;
                     last_cb_progress = Instant::now();
                     dst_layout = if dst_channels_usize == 1 {
@@ -4496,5 +4895,156 @@ mod tests {
         let mut resumed = make_voice_chunk(7);
         dsp.process_chunk_in_place(&mut resumed, 1.0, false, true, false);
         assert!(dsp.apm.is_active());
+    }
+
+    #[test]
+    fn playback_ring_reader_mixes_user_join_when_undeafened_and_suppresses_when_muted() {
+        use super::{AecDelayMetrics, LocalCueCommand, LocalCueMixer, PlaybackReverseBus};
+        use ratrix_media::CallCue;
+
+        let sample_rate = 48_000;
+        let channels = 2;
+        let cap = aligned_ring_samples(sample_rate, channels, RING_CAPACITY_MS);
+        let (_audio_prod, audio_cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let (mut cue_prod, cue_cons) = rtrb::RingBuffer::<LocalCueCommand>::new(8);
+        let (rev_prod, mut rev_cons) = rtrb::RingBuffer::<f32>::new(8_192);
+        let output_muted = std::sync::Arc::new(AtomicBool::new(false));
+        let mut reader = PlaybackRingReader::with_counters_and_cues(
+            audio_cons,
+            sample_rate,
+            channels,
+            std::sync::Arc::clone(&output_muted),
+            std::sync::Arc::new(AtomicU64::new(0)),
+            std::sync::Arc::new(AtomicU64::new(0)),
+            std::sync::Arc::new(AecDelayMetrics::default()),
+            Some(PlaybackReverseBus::new(rev_prod, None)),
+            None,
+            Some(LocalCueMixer::with_consumer(cue_cons)),
+            None,
+        );
+
+        let user_join = CallCue::UserJoin.samples_48k_stereo();
+        cue_prod
+            .push(LocalCueCommand {
+                samples_48k_stereo: std::sync::Arc::clone(&user_join),
+                gain: 0.8,
+                bypass_deafen: false,
+            })
+            .expect("enqueue UserJoin");
+
+        // Undeafened: UserJoin mixes into output even while remote voice ring is empty/priming,
+        // and does NOT pollute the AEC3 reverse bus.
+        let mut out = vec![0.0_f32; 960 * 2];
+        let _ = reader.fill_output(&mut out);
+        let peak_undeafened = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            peak_undeafened > 0.05,
+            "expected audible UserJoin cue when undeafened, got peak={peak_undeafened}"
+        );
+        let mut rev_peak = 0.0_f32;
+        while let Ok(s) = rev_cons.pop() {
+            rev_peak = rev_peak.max(s.abs());
+        }
+        assert_eq!(
+            rev_peak, 0.0,
+            "local UI cues must not pollute the AEC3 reverse bus"
+        );
+
+        // Deafened (`output_muted == true`): non-bypass UserJoin is suppressed completely.
+        output_muted.store(true, Ordering::Release);
+        cue_prod
+            .push(LocalCueCommand {
+                samples_48k_stereo: user_join,
+                gain: 0.8,
+                bypass_deafen: false,
+            })
+            .expect("enqueue UserJoin while muted");
+        out.fill(0.0);
+        let _ = reader.fill_output(&mut out);
+        let peak_deafened = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert_eq!(
+            peak_deafened, 0.0,
+            "non-bypass UserJoin cue must be suppressed when output_muted == true"
+        );
+    }
+
+    #[test]
+    fn playback_ring_reader_outputs_bypass_deafen_cues_when_muted_while_silencing_remote_voice() {
+        use super::{AecDelayMetrics, LocalCueCommand, LocalCueMixer, PlaybackReverseBus};
+        use ratrix_media::CallCue;
+
+        let sample_rate = 48_000;
+        let channels = 2;
+        let cap = aligned_ring_samples(sample_rate, channels, RING_CAPACITY_MS);
+        let (mut audio_prod, audio_cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let (mut cue_prod, cue_cons) = rtrb::RingBuffer::<LocalCueCommand>::new(8);
+        let (rev_prod, mut rev_cons) = rtrb::RingBuffer::<f32>::new(8_192);
+        let output_muted = std::sync::Arc::new(AtomicBool::new(true));
+        let mut reader = PlaybackRingReader::with_counters_and_cues(
+            audio_cons,
+            sample_rate,
+            channels,
+            std::sync::Arc::clone(&output_muted),
+            std::sync::Arc::new(AtomicU64::new(0)),
+            std::sync::Arc::new(AtomicU64::new(0)),
+            std::sync::Arc::new(AecDelayMetrics::default()),
+            Some(PlaybackReverseBus::new(rev_prod, None)),
+            None,
+            Some(LocalCueMixer::with_consumer(cue_cons)),
+            None,
+        );
+
+        // Queue loud constant remote voice samples (+0.75) that MUST be silenced when muted.
+        let remote_voice = vec![0.75_f32; 4_096 * 2];
+        let _ = push_frame_aligned_samples(&mut audio_prod, &remote_voice, channels, cap);
+
+        for cue in [CallCue::MicMute, CallCue::MicUnmute] {
+            let expected = cue.samples_48k_stereo();
+            let gain = 0.8_f32;
+            cue_prod
+                .push(LocalCueCommand {
+                    samples_48k_stereo: std::sync::Arc::clone(&expected),
+                    gain,
+                    bypass_deafen: true,
+                })
+                .expect("enqueue bypass_deafen cue");
+
+            let mut out = vec![0.0_f32; 960 * 2];
+            let remote_written = reader.fill_output(&mut out);
+            assert_eq!(
+                remote_written, 0,
+                "remote voice must not be written when output_muted == true"
+            );
+
+            // Output must match the scaled bypass_deafen cue exactly (zero remote +0.75 bleed).
+            let peak = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            assert!(
+                peak > 0.05,
+                "expected audible {cue:?} when output_muted == true, got peak={peak}"
+            );
+            for (i, &got) in out.iter().enumerate() {
+                let want = expected[i] * gain;
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "{cue:?} sample {i} mismatch: got={got}, want={want}"
+                );
+            }
+
+            // Drain remaining cue frames so the next cue starts cleanly.
+            let mut drain = vec![0.0_f32; 2_048 * 2];
+            for _ in 0..8 {
+                let _ = reader.fill_output(&mut drain);
+            }
+        }
+
+        // AEC3 reverse bus must receive pure silence while output_muted == true.
+        let mut rev_peak = 0.0_f32;
+        while let Ok(s) = rev_cons.pop() {
+            rev_peak = rev_peak.max(s.abs());
+        }
+        assert_eq!(
+            rev_peak, 0.0,
+            "bypass_deafen UI cues must not leak into AEC3 reverse bus"
+        );
     }
 }
