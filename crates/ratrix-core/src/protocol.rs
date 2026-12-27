@@ -533,15 +533,28 @@ pub enum CoreCommand {
     ClearActiveVerification,
     ClearGeneratedRecoveryKey,
 
-    // --- Calling & Ringing (MSC4075) ---
+    // --- Calling & Ringing (MSC4075 / MSC4310) ---
     SendCallNotification {
         room_id: String,
         notification_type: CallNotificationType,
+    },
+    DeclineIncomingCall {
+        room_id: String,
+        notification_event_id: String,
+    },
+    ExpireIncomingCall {
+        room_id: String,
+        notification_event_id: String,
     },
     DismissIncomingCall {
         room_id: Option<String>,
     },
     SilenceIncomingCall,
+    SendCallSummary {
+        room_id: String,
+        duration_secs: u64,
+        caller_mxid: String,
+    },
 
     // --- Actor Lifecycle ---
     Shutdown,
@@ -798,6 +811,14 @@ pub enum BackendEvent {
         sender_ts_ms: Option<u64>,
         lifetime_ms: u64,
         now_ms: u64,
+    },
+    IncomingCallDeclined {
+        event_id: String,
+        room_id: String,
+        sender: String,
+        sender_display_name: String,
+        notification_event_id: String,
+        origin_ts_ms: u64,
     },
     Error {
         scope: String,
@@ -1236,6 +1257,15 @@ pub enum BackendEffect {
         notification_type: CallNotificationType,
         lifetime_ms: u64,
     },
+    SendCallDecline {
+        room_id: String,
+        notification_event_id: String,
+    },
+    SendCallSummary {
+        room_id: String,
+        duration_secs: u64,
+        caller_mxid: String,
+    },
     ShutdownActor,
 }
 
@@ -1291,6 +1321,13 @@ pub enum CoreEvent {
         room_name: String,
         sender: String,
         summary: String,
+    },
+    /// Emitted when an inbound MSC4310 decline stops an active call ring.
+    CallDeclined {
+        room_id: String,
+        notification_event_id: String,
+        decliner_user_id: String,
+        decliner_display_name: String,
     },
     /// Surfaced non-fatal backend error.
     ErrorOccurred { scope: String, message: String },

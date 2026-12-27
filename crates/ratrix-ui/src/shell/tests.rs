@@ -336,6 +336,7 @@ fn room_header_leave_confirm_and_sidebar_context_menu_transitions() {
         is_invited: false,
         unread_count: 0,
         active_participants: 0,
+        last_activity_ts: None,
     });
 
     let mut hdr_state = RoomHeaderActionsMenuState::open(
@@ -1032,6 +1033,7 @@ fn compute_unmuted_unread_total_excludes_muted_rooms() {
                 is_invited: false,
                 dm_peer_mxid: None,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             ratrix_core::RoomItem {
                 id: "!r2:hs".to_owned(),
@@ -1045,6 +1047,7 @@ fn compute_unmuted_unread_total_excludes_muted_rooms() {
                 is_invited: false,
                 dm_peer_mxid: None,
                 active_participants: 0,
+                last_activity_ts: None,
             },
         ],
         space_topics: std::collections::BTreeMap::new(),

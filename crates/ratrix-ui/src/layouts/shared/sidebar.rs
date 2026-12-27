@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
-use ratrix_core::{CoreCommand, DmPeerStatus, PendingInvite, RoomItem, RoomKind};
+use ratrix_core::{
+    state::IncomingCallState, CoreCommand, DmPeerStatus, PendingInvite, RoomItem, RoomKind,
+};
 use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
@@ -101,6 +103,81 @@ pub fn dedupe_dm_rooms_by_peer<'a>(
     }
 
     out
+}
+
+/// Applies strict 3-tier DM hop-to-top ordering to direct-message rooms while preserving
+/// the relative order of non-DM rooms:
+/// - **Tier 0:** DMs with an active incoming call ring (sorted by ring timestamp descending).
+/// - **Tier 1:** DMs with an active ongoing call (`active_call_participants > 0`).
+/// - **Tier 2:** Normal DMs sorted descending by `last_activity_ts` (`Some` > `None`),
+///   tie-broken by `unread_count` descending, then `room.id` ascending.
+pub fn sort_dm_rooms_three_tier<'a>(
+    rooms: Vec<&'a RoomItem>,
+    incoming_call: Option<&IncomingCallState>,
+    active_call_counts: impl Fn(&str) -> usize,
+) -> Vec<&'a RoomItem> {
+    let mut non_dms: Vec<&'a RoomItem> = Vec::new();
+    let mut dms: Vec<&'a RoomItem> = Vec::new();
+    for room in rooms {
+        if room.is_direct {
+            dms.push(room);
+        } else {
+            non_dms.push(room);
+        }
+    }
+
+    dms.sort_by(|a, b| {
+        let tier_and_key =
+            |room: &&'a RoomItem| -> (u8, std::cmp::Reverse<u64>, std::cmp::Reverse<u32>, &'a str) {
+                if let Some(inc) = incoming_call.filter(|inc| inc.room_id == room.id) {
+                    return (
+                        0,
+                        std::cmp::Reverse(inc.received_ts_ms),
+                        std::cmp::Reverse(room.unread_count),
+                        room.id.as_str(),
+                    );
+                }
+                let live_count = active_call_counts(&room.id).max(room.active_participants);
+                if live_count > 0 {
+                    return (
+                        1,
+                        std::cmp::Reverse(room.last_activity_ts.unwrap_or(0)),
+                        std::cmp::Reverse(room.unread_count),
+                        room.id.as_str(),
+                    );
+                }
+                (
+                    2,
+                    std::cmp::Reverse(room.last_activity_ts.unwrap_or(0)),
+                    std::cmp::Reverse(room.unread_count),
+                    room.id.as_str(),
+                )
+            };
+        tier_and_key(a).cmp(&tier_and_key(b))
+    });
+
+    non_dms.extend(dms);
+    non_dms
+}
+
+/// Renders a crisp semantic-green `INCOMING CALL` badge for a ringing DM sidebar row.
+pub(crate) fn render_sidebar_incoming_call_badge() -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px(px(spacing::SPACE_1))
+        .py(px(1.0))
+        .rounded(px(2.0))
+        .bg(semantic_rgb(semantic::OK_BG))
+        .border_1()
+        .border_color(semantic_rgb(semantic::OK_BORDER))
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_2XS))
+        .line_height(px(typography::LINE_HEIGHT_COMPACT))
+        .font_weight(FontWeight::BOLD)
+        .text_color(semantic_rgb(semantic::OK_FG))
+        .whitespace_nowrap()
+        .child("INCOMING CALL")
+        .into_any_element()
 }
 
 /// Returns `true` when the `PENDING INVITES` section/strip should be displayed.

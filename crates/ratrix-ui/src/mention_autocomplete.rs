@@ -454,6 +454,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
 
         // Even with members=None and empty timeline, DM peer is immediately seeded and @room is excluded in DMs.
@@ -479,6 +480,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
 
         // @room is excluded when can_notify_room == false.

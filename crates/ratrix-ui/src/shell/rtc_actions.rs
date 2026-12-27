@@ -58,12 +58,14 @@ impl RatrixShell {
                 room_id: room_id.clone(),
             });
         }
-        if self
+        if let Some(inc) = self
             .state
             .incoming_call
             .as_ref()
-            .is_some_and(|inc| inc.room_id == room_id)
+            .filter(|inc| inc.room_id == room_id)
+            .cloned()
         {
+            self.call_starter_mxid = Some(inc.caller_user_id);
             self.dispatch(CoreCommand::DismissIncomingCall {
                 room_id: Some(room_id.clone()),
             });
@@ -72,6 +74,7 @@ impl RatrixShell {
                 self.dispatch_desktop(DesktopCommand::StopRingtone);
             }
         } else if self.state.active_call_member_count(&room_id) == 0 {
+            self.call_starter_mxid = self.state.auth.user_id().map(str::to_owned);
             let is_direct = self
                 .state
                 .rooms
@@ -96,6 +99,8 @@ impl RatrixShell {
                     });
                 }
             }
+        } else {
+            self.call_starter_mxid = self.state.auth.user_id().map(str::to_owned);
         }
         self.dispatch_rtc(RtcViewCommand::JoinCall { room_id });
     }
@@ -179,6 +184,7 @@ impl RatrixShell {
         if cx.has_global::<ForegroundCoordinator>() {
             cx.global_mut::<ForegroundCoordinator>().active_ringtone = None;
         }
+        self.call_starter_mxid = Some(inc.caller_user_id.clone());
         self.dispatch(CoreCommand::DismissIncomingCall {
             room_id: Some(inc.room_id.clone()),
         });
@@ -194,7 +200,12 @@ impl RatrixShell {
     }
 
     pub fn decline_incoming_call(&mut self, cx: &mut Context<Self>) {
-        let Some(room_id) = self.state.incoming_call.as_ref().map(|i| i.room_id.clone()) else {
+        let Some((room_id, notification_event_id)) = self
+            .state
+            .incoming_call
+            .as_ref()
+            .map(|i| (i.room_id.clone(), i.event_id.clone()))
+        else {
             return;
         };
         if self.active_ringtone == Some(RingtoneKind::Incoming) {
@@ -204,9 +215,30 @@ impl RatrixShell {
                 cx.global_mut::<ForegroundCoordinator>().active_ringtone = None;
             }
         }
-        self.dispatch(CoreCommand::DismissIncomingCall {
-            room_id: Some(room_id),
+        self.dispatch(CoreCommand::DeclineIncomingCall {
+            room_id,
+            notification_event_id,
         });
+        cx.notify();
+    }
+
+    pub fn handle_call_declined(
+        &mut self,
+        room_id: String,
+        decliner_display_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let was_outgoing = self.outgoing_ringing_room_id.as_deref() == Some(room_id.as_str());
+        if was_outgoing {
+            self.outgoing_ringing_room_id = None;
+            let notice = if decliner_display_name.trim().is_empty() {
+                "Call declined".to_owned()
+            } else {
+                format!("Call declined by {decliner_display_name}")
+            };
+            Arc::make_mut(&mut self.rtc_state).call_notice = Some(notice);
+        }
+        self.sync_ringtone_state(cx);
         cx.notify();
     }
 
@@ -274,8 +306,9 @@ impl RatrixShell {
                     .as_ref()
                     .is_some_and(|inc| inc.event_id == event_id && inc.room_id == room_id);
                 if still_same {
-                    shell.dispatch(CoreCommand::DismissIncomingCall {
-                        room_id: Some(room_id),
+                    shell.dispatch(CoreCommand::ExpireIncomingCall {
+                        room_id,
+                        notification_event_id: event_id,
                     });
                     shell.sync_ringtone_state(cx);
                     cx.notify();
@@ -764,6 +797,20 @@ impl RatrixShell {
     }
 
     pub fn disconnect_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((room_id, started)) = self.call_connected_at.take() {
+            let caller_mxid = self
+                .call_starter_mxid
+                .take()
+                .or_else(|| self.state.auth.user_id().map(str::to_owned))
+                .unwrap_or_default();
+            self.dispatch(CoreCommand::SendCallSummary {
+                room_id,
+                duration_secs: started.elapsed().as_secs(),
+                caller_mxid,
+            });
+        } else {
+            self.call_starter_mxid = None;
+        }
         self.call_stage_override = CallStageOverride::Auto;
         self.outgoing_ringing_room_id = None;
         if self.stage_fullscreen {
@@ -1489,6 +1536,20 @@ impl RatrixShell {
         }
 
         if !is_active {
+            if let Some((room_id, started)) = self.call_connected_at.take() {
+                let caller_mxid = self
+                    .call_starter_mxid
+                    .take()
+                    .or_else(|| self.state.auth.user_id().map(str::to_owned))
+                    .unwrap_or_default();
+                self.dispatch(CoreCommand::SendCallSummary {
+                    room_id,
+                    duration_secs: started.elapsed().as_secs(),
+                    caller_mxid,
+                });
+            } else {
+                self.call_starter_mxid = None;
+            }
             self.call_stage_override = CallStageOverride::Auto;
             self.outgoing_ringing_room_id = None;
             if self.stage_fullscreen {
@@ -1535,6 +1596,11 @@ impl RatrixShell {
         }
         if is_active && !next_rtc.participants.is_empty() {
             self.outgoing_ringing_room_id = None;
+            if self.call_connected_at.is_none() {
+                if let Some(ref rid) = next_rtc.active_room_id {
+                    self.call_connected_at = Some((rid.clone(), Instant::now()));
+                }
+            }
         }
         let was_drawer_collapsed = self.is_layout_b_chat_drawer_collapsed();
         self.rtc_state = next_rtc;

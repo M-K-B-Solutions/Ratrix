@@ -660,6 +660,8 @@ pub struct RoomItem {
     pub is_invited: bool,
     pub unread_count: u32,
     pub active_participants: usize,
+    #[serde(default)]
+    pub last_activity_ts: Option<u64>,
 }
 
 /// Preview metadata for an unjoined (including previously left) text or voice child room
@@ -1414,6 +1416,23 @@ pub struct StickerMeta {
     pub height: Option<u32>,
 }
 
+/// Classification of a synthesized or hydrated call-history timeline card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallNoticeKind {
+    Missed,
+    Declined,
+    Ended,
+    Cancelled,
+}
+
+/// Formats a call duration in seconds as `MM:SS` (with hours rolled into minutes if >= 60m).
+#[inline]
+pub fn format_call_duration_mm_ss(duration_secs: u64) -> String {
+    let mins = duration_secs / 60;
+    let secs = duration_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
 /// Content variant of a timeline item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimelinePayload {
@@ -1429,6 +1448,16 @@ pub enum TimelinePayload {
     },
     SystemPinNotice {
         target_event_id: String,
+    },
+    SystemCallNotice {
+        kind: CallNoticeKind,
+        caller_mxid: String,
+        #[serde(default)]
+        caller_display_name: Option<String>,
+        #[serde(default)]
+        duration_secs: Option<u64>,
+        #[serde(default)]
+        notification_event_id: Option<String>,
     },
     Redacted,
 }
@@ -1448,6 +1477,19 @@ impl TimelinePayload {
             Self::Attachment(meta) => format!("[attachment: {}]", meta.filename),
             Self::UnableToDecrypt { .. } => "[encrypted message]".to_owned(),
             Self::SystemPinNotice { .. } => "pinned a message".to_owned(),
+            Self::SystemCallNotice {
+                kind,
+                duration_secs,
+                ..
+            } => match kind {
+                CallNoticeKind::Missed => "Missed call".to_owned(),
+                CallNoticeKind::Declined => "Call declined".to_owned(),
+                CallNoticeKind::Ended => match duration_secs {
+                    Some(secs) => format!("Call ended · {}", format_call_duration_mm_ss(*secs)),
+                    None => "Call ended".to_owned(),
+                },
+                CallNoticeKind::Cancelled => "Call cancelled".to_owned(),
+            },
             Self::Redacted => "[redacted]".to_owned(),
         }
     }
@@ -3464,6 +3506,7 @@ pub fn search_timeline_messages(
             TimelinePayload::Attachment(meta) => meta.filename.as_str(),
             TimelinePayload::UnableToDecrypt { .. }
             | TimelinePayload::SystemPinNotice { .. }
+            | TimelinePayload::SystemCallNotice { .. }
             | TimelinePayload::Redacted => continue,
         };
 

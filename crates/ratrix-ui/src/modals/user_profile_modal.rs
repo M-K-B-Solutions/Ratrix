@@ -988,6 +988,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         });
 
         let peer = UserProfileTarget::from_state(&state, "@sam_demo:example.org".to_owned(), None);
@@ -1042,6 +1043,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         });
         state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
             room_id: "!r:hs".to_owned(),

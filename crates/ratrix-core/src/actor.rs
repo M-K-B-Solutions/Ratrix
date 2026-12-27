@@ -3341,6 +3341,39 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     tracing::warn!(room_id = %room_id, %err, "Failed sending MSC4075 call notification");
                 }
             }
+            BackendEffect::SendCallDecline {
+                room_id,
+                notification_event_id,
+            } => {
+                if let Err(err) = backend
+                    .send_call_decline(&room_id, &notification_event_id)
+                    .await
+                {
+                    tracing::warn!(
+                        room_id = %room_id,
+                        notification_event_id = %notification_event_id,
+                        %err,
+                        "Failed sending MSC4310 call decline"
+                    );
+                }
+            }
+            BackendEffect::SendCallSummary {
+                room_id,
+                duration_secs,
+                caller_mxid,
+            } => {
+                if let Err(err) = backend
+                    .send_call_summary(&room_id, duration_secs, &caller_mxid)
+                    .await
+                {
+                    tracing::warn!(
+                        room_id = %room_id,
+                        duration_secs,
+                        %err,
+                        "Failed sending call summary notice"
+                    );
+                }
+            }
             BackendEffect::ShutdownActor => {}
         }
     });
@@ -6692,6 +6725,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         });
         Arc::make_mut(&mut initial.timelines).insert(
             room_id.clone(),
@@ -7899,6 +7933,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
         let mut invited_statuses = BTreeMap::new();
         invited_statuses.insert("!dm-live:hs".to_owned(), DmPeerStatus::Invited);

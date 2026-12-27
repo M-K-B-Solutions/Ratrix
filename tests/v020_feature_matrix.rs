@@ -237,6 +237,7 @@ impl MatrixBackend for MatrixFeatureMockBackend {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!dm1:hs".to_owned(),
@@ -250,6 +251,7 @@ impl MatrixBackend for MatrixFeatureMockBackend {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -774,6 +776,7 @@ fn logged_in_state_with_room(room_id: &str) -> AppState {
         is_invited: false,
         unread_count: 0,
         active_participants: 0,
+        last_activity_ts: None,
     }]);
     state.active_room_id = room_id.to_owned();
     state
@@ -882,6 +885,7 @@ async fn slice1_dm_invite_exclusion_error_hygiene_and_retry_dismiss() {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -1314,6 +1318,7 @@ async fn slice6_typing_read_receipts_and_mentions() {
         is_invited: false,
         unread_count: 3,
         active_participants: 0,
+        last_activity_ts: None,
     });
     std::sync::Arc::make_mut(&mut initial.rooms)[0].unread_count = 4;
     std::sync::Arc::make_mut(&mut initial.room_read_states).insert(

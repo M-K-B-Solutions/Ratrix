@@ -15,6 +15,7 @@ fn sample_room(name: &str, kind: RoomKind, is_direct: bool) -> RoomItem {
         is_invited: false,
         unread_count: 0,
         active_participants: 0,
+        last_activity_ts: None,
     }
 }
 
@@ -424,6 +425,7 @@ fn dedupe_dm_rooms_by_peer_prefers_joined_active_and_preserves_non_dms() {
         is_invited,
         unread_count,
         active_participants: 0,
+        last_activity_ts: None,
     };
 
     let dm_invited = make_dm("!dm-a:m", "@neo31:m", true, 5);
@@ -481,6 +483,83 @@ fn dedupe_dm_rooms_by_peer_prefers_joined_active_and_preserves_non_dms() {
         true,
         Some(DmPeerStatus::Joined)
     ));
+}
+
+#[test]
+fn sort_dm_rooms_three_tier_prioritizes_incoming_ring_active_call_and_recency() {
+    use ratrix_core::{
+        state::{CallNotificationType, IncomingCallState},
+        RoomItem, RoomKind, SYNTHETIC_DM_SPACE_ID,
+    };
+
+    let make_dm = |id: &str,
+                   last_activity_ts: Option<u64>,
+                   unread_count: u32,
+                   active_participants: usize| RoomItem {
+        id: id.to_owned(),
+        space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+        name: id.to_owned(),
+        topic: String::new(),
+        kind: RoomKind::Text,
+        is_direct: true,
+        dm_peer_mxid: Some(format!("@{id}:m")),
+        is_encrypted: true,
+        is_invited: false,
+        unread_count,
+        active_participants,
+        last_activity_ts,
+    };
+
+    let normal = sample_room("general", RoomKind::Text, false);
+    let dm_oldest = make_dm("!dm-old:m", Some(1_000), 0, 0);
+    let dm_tie_low_unread = make_dm("!dm-tie-b:m", Some(5_000), 1, 0);
+    let dm_tie_high_unread = make_dm("!dm-tie-a:m", Some(5_000), 4, 0);
+    let dm_tie_id_a = make_dm("!dm-id-a:m", Some(5_000), 1, 0);
+    let dm_newest = make_dm("!dm-newest:m", Some(9_000), 0, 0);
+    let dm_active_call = make_dm("!dm-call:m", Some(2_000), 0, 2);
+    let dm_ringing = make_dm("!dm-ring:m", Some(500), 0, 0);
+
+    let incoming = IncomingCallState {
+        event_id: "$ring1".to_owned(),
+        room_id: "!dm-ring:m".to_owned(),
+        room_name: "Alice".to_owned(),
+        is_direct: true,
+        caller_user_id: "@alice:m".to_owned(),
+        caller_display_name: "Alice".to_owned(),
+        notification_type: CallNotificationType::Ring,
+        received_ts_ms: 10_000,
+        expires_at_ms: 70_000,
+        silenced: false,
+    };
+
+    let sorted = super::sort_dm_rooms_three_tier(
+        vec![
+            &dm_oldest,
+            &normal,
+            &dm_tie_low_unread,
+            &dm_newest,
+            &dm_active_call,
+            &dm_tie_high_unread,
+            &dm_ringing,
+            &dm_tie_id_a,
+        ],
+        Some(&incoming),
+        |rid| if rid == "!dm-call:m" { 2 } else { 0 },
+    );
+    let ids: Vec<&str> = sorted.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            normal.id.as_str(),
+            "!dm-ring:m",
+            "!dm-call:m",
+            "!dm-newest:m",
+            "!dm-tie-a:m",
+            "!dm-id-a:m",
+            "!dm-tie-b:m",
+            "!dm-old:m",
+        ]
+    );
 }
 
 #[test]
@@ -613,6 +692,7 @@ fn discord_style_call_presence_projects_unjoined_joined_space_and_chat_banner_ac
         is_invited: false,
         unread_count: 0,
         active_participants: 0,
+        last_activity_ts: None,
     };
     let text_room = RoomItem {
         id: "!general:hs".to_owned(),
@@ -626,6 +706,7 @@ fn discord_style_call_presence_projects_unjoined_joined_space_and_chat_banner_ac
         is_invited: false,
         unread_count: 0,
         active_participants: 0,
+        last_activity_ts: None,
     };
     let dm_room = RoomItem {
         id: "!dm:hs".to_owned(),
@@ -639,6 +720,7 @@ fn discord_style_call_presence_projects_unjoined_joined_space_and_chat_banner_ac
         is_invited: false,
         unread_count: 0,
         active_participants: 0,
+        last_activity_ts: None,
     };
     state.reduce_backend_event(BackendEvent::TopologyUpdated {
         spaces: vec![space_eng],

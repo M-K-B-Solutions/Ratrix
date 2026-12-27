@@ -142,15 +142,15 @@ use crate::{
         apply_power_levels_policy_update, body_contains_room_mention, can_user_pin_events,
         classify_member_role, compute_call_moderation_power_levels,
         compute_room_settings_permissions, compute_space_settings_permissions, diff_pinned_events,
-        extract_mentioned_user_ids, format_display_label, is_privileged_creator_power_level,
-        normalize_user_search_query, parse_matrix_join_target, sort_account_devices,
-        sort_banned_members, sort_knocked_members, sort_room_members,
+        extract_mentioned_user_ids, format_call_duration_mm_ss, format_display_label,
+        is_privileged_creator_power_level, normalize_user_search_query, parse_matrix_join_target,
+        sort_account_devices, sort_banned_members, sort_knocked_members, sort_room_members,
         validate_assignable_power_level, validate_join_rule_for_room_version,
         validate_matrix_user_id, validate_room_alias, validate_room_server_acl,
         validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
         AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta, BannedMemberItem,
-        BulkRedactReport, CallPowerLevelModerationAction, DeliveryState, DmPeerStatus,
-        HomeserverAuthDiscovery, KnockedMemberItem, PendingInvite, PinnedMessageItem,
+        BulkRedactReport, CallNoticeKind, CallPowerLevelModerationAction, DeliveryState,
+        DmPeerStatus, HomeserverAuthDiscovery, KnockedMemberItem, PendingInvite, PinnedMessageItem,
         RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret, ReplyPreview,
         RoomAliasAction, RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind,
         RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode,
@@ -189,10 +189,12 @@ use crate::{
         sort_topology_rooms_by_space_order, SpaceOrderEntry,
     },
     state::{
-        deduplicate_active_call_members, deduplicate_active_call_users_unfiltered,
-        ActiveCallMember, ActiveCallMemberCandidate, CallNotificationType,
-        INCOMING_CALL_DEFAULT_LIFETIME_MS, LEGACY_CALL_NOTIFY_EVENT_TYPE,
-        MSC4075_RTC_NOTIFICATION_EVENT_TYPE, STABLE_RTC_NOTIFICATION_EVENT_TYPE,
+        build_call_notice_timeline_item, deduplicate_active_call_members,
+        deduplicate_active_call_users_unfiltered, ActiveCallMember, ActiveCallMemberCandidate,
+        CallNotificationType, INCOMING_CALL_DEFAULT_LIFETIME_MS, LEGACY_CALL_NOTIFY_EVENT_TYPE,
+        MSC4075_RTC_NOTIFICATION_EVENT_TYPE, MSC4310_RTC_DECLINE_EVENT_TYPE,
+        RATRIX_CALL_SUMMARY_FIELD, STABLE_RTC_DECLINE_EVENT_TYPE,
+        STABLE_RTC_NOTIFICATION_EVENT_TYPE,
     },
 };
 
@@ -5119,6 +5121,8 @@ impl MatrixBackend for MatrixSdkBackend {
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
 
             let mut items: Vec<TimelineEventItem> = Vec::new();
+            let mut msc4075_notifications: Vec<ParsedCallNotification> = Vec::new();
+            let mut msc4310_declines: BTreeMap<String, ParsedCallDecline> = BTreeMap::new();
             let mut member_name_cache: HashMap<OwnedUserId, Option<String>> = HashMap::new();
             // `backward()` returns newest-first; reverse so prepended slice is chronological.
             for tl_event in resp.chunk.into_iter().rev() {
@@ -5172,16 +5176,37 @@ impl MatrixBackend for MatrixSdkBackend {
                                 &maps,
                             )
                             .await;
-                            if let Some(item) = convert_timeline_message(
-                                &room_id_owned,
-                                orig.event_id.as_str(),
-                                orig.sender.as_str(),
-                                sender_display_name,
-                                u64::from(orig.origin_server_ts.0),
-                                &orig.content,
-                                is_encrypted,
-                                &maps,
-                            ) {
+                            let summary_item = serde_json::from_str::<serde_json::Value>(
+                                tl_event.raw().json().get(),
+                            )
+                            .ok()
+                            .and_then(|val| parse_call_summary_from_json(&val))
+                            .map(|summary| {
+                                build_call_notice_timeline_item(
+                                    orig.event_id.to_string(),
+                                    room_id_owned.clone(),
+                                    orig.sender.to_string(),
+                                    sender_display_name.clone(),
+                                    u64::from(orig.origin_server_ts.0),
+                                    summary.kind,
+                                    summary.caller_mxid,
+                                    sender_display_name.clone(),
+                                    summary.duration_secs,
+                                    None,
+                                )
+                            });
+                            if let Some(item) = summary_item.or_else(|| {
+                                convert_timeline_message(
+                                    &room_id_owned,
+                                    orig.event_id.as_str(),
+                                    orig.sender.as_str(),
+                                    sender_display_name,
+                                    u64::from(orig.origin_server_ts.0),
+                                    &orig.content,
+                                    is_encrypted,
+                                    &maps,
+                                )
+                            }) {
                                 items.push(item);
                             }
                         }
@@ -5326,8 +5351,67 @@ impl MatrixBackend for MatrixSdkBackend {
                             items.push(item);
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if let Ok(val) =
+                            serde_json::from_str::<serde_json::Value>(tl_event.raw().json().get())
+                        {
+                            if let Some(parsed) = parse_incoming_call_notification_json(&val) {
+                                msc4075_notifications.push(parsed);
+                            } else if let Some(decline) = parse_call_decline_json(&val) {
+                                msc4310_declines
+                                    .insert(decline.notification_event_id.clone(), decline);
+                            }
+                        }
+                    }
                 }
+            }
+
+            if !msc4075_notifications.is_empty() {
+                let mut resolved_names: HashMap<String, Option<String>> = HashMap::new();
+                for notif in &msc4075_notifications {
+                    if !resolved_names.contains_key(&notif.sender) {
+                        let name = match UserId::parse(&notif.sender) {
+                            Ok(uid) => {
+                                resolve_member_display_name_cached(
+                                    Some(&room),
+                                    &uid,
+                                    &mut member_name_cache,
+                                    &maps,
+                                )
+                                .await
+                            }
+                            Err(_) => None,
+                        };
+                        resolved_names.insert(notif.sender.clone(), name);
+                    }
+                }
+                for decline in msc4310_declines.values() {
+                    if !resolved_names.contains_key(&decline.sender) {
+                        let name = match UserId::parse(&decline.sender) {
+                            Ok(uid) => {
+                                resolve_member_display_name_cached(
+                                    Some(&room),
+                                    &uid,
+                                    &mut member_name_cache,
+                                    &maps,
+                                )
+                                .await
+                            }
+                            Err(_) => None,
+                        };
+                        resolved_names.insert(decline.sender.clone(), name);
+                    }
+                }
+                let synthesized = synthesize_call_notices_from_history(
+                    &room_id_owned,
+                    &items,
+                    &msc4075_notifications,
+                    &msc4310_declines,
+                    current_unix_ms(),
+                    &resolved_names,
+                );
+                items.extend(synthesized);
+                items.sort_by_key(|it| it.timestamp_ms);
             }
 
             let fully_read_eid = room
@@ -7096,6 +7180,63 @@ impl MatrixBackend for MatrixSdkBackend {
         })
         .await
     }
+
+    async fn send_call_decline(
+        &self,
+        room_id: &str,
+        notification_event_id: &str,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        let notif_owned = notification_event_id.trim().to_owned();
+        if room_id_owned.is_empty() || notif_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "room_id and notification_event_id are required".to_owned(),
+            ));
+        }
+        let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+            BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+        })?;
+        let content = build_msc4310_decline_content(&notif_owned);
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            room.send_raw(MSC4310_RTC_DECLINE_EVENT_TYPE, content)
+                .await
+                .map_err(|e| BackendError::Protocol(format!("send_raw MSC4310 failed: {e}")))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn send_call_summary(
+        &self,
+        room_id: &str,
+        duration_secs: u64,
+        caller_mxid: &str,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput("room_id is required".to_owned()));
+        }
+        let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+            BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+        })?;
+        let caller_owned = caller_mxid.trim().to_owned();
+        let content = build_call_summary_message_content(duration_secs, &caller_owned);
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            room.send_raw("m.room.message", content)
+                .await
+                .map_err(|e| {
+                    BackendError::Protocol(format!("send_raw call summary failed: {e}"))
+                })?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 async fn fetch_newest_room_event_id(room: &Room) -> Option<OwnedEventId> {
@@ -7431,11 +7572,43 @@ fn register_client_handlers(
         let maps = Arc::clone(maps);
         let evt_tx = evt_tx.clone();
         client.add_event_handler(
-            move |ev: OriginalSyncRoomMessageEvent, room: Room, client: Client| {
+            move |raw_ev: Raw<OriginalSyncRoomMessageEvent>, room: Room, client: Client| {
                 let maps = Arc::clone(&maps);
                 let evt_tx = evt_tx.clone();
                 async move {
+                    let raw_json =
+                        serde_json::from_str::<serde_json::Value>(raw_ev.json().get()).ok();
+                    let Ok(ev) = raw_ev.deserialize() else {
+                        return;
+                    };
                     maybe_heal_dm_peer_on_message(&client, &room, &ev.sender, &maps).await;
+
+                    if let Some(summary) = raw_json.as_ref().and_then(parse_call_summary_from_json)
+                    {
+                        let sender_display_name =
+                            resolve_member_display_name(Some(&room), &ev.sender, &maps).await;
+                        let item = build_call_notice_timeline_item(
+                            ev.event_id.to_string(),
+                            room.room_id().to_string(),
+                            ev.sender.to_string(),
+                            sender_display_name.clone(),
+                            u64::from(ev.origin_server_ts.0),
+                            summary.kind,
+                            summary.caller_mxid,
+                            sender_display_name,
+                            summary.duration_secs,
+                            None,
+                        );
+                        let _ = evt_tx
+                            .send_async(BackendEvent::TimelineDiff {
+                                room_id: room.room_id().to_string(),
+                                items: vec![item],
+                                prepend_history: false,
+                                has_more_back: None,
+                            })
+                            .await;
+                        return;
+                    }
 
                     if matches!(ev.content.msgtype, MessageType::VerificationRequest(_)) {
                         if client.user_id().is_some_and(|me| me == ev.sender) {
@@ -7889,7 +8062,8 @@ fn register_client_handlers(
         );
     }
 
-    // 5b. Live MSC4075 (`org.matrix.msc4075.rtc.notification` / `m.rtc.notification`) and legacy `m.call.notify`
+    // 5b. Live MSC4075 (`org.matrix.msc4075.rtc.notification` / `m.rtc.notification`),
+    // MSC4310 (`org.matrix.msc4310.rtc.decline` / `m.rtc.decline`), and legacy `m.call.notify`
     {
         let maps = Arc::clone(maps);
         let evt_tx = evt_tx.clone();
@@ -7901,6 +8075,8 @@ fn register_client_handlers(
                     if let Some(parsed) = parse_incoming_call_notification_json(&val) {
                         emit_parsed_incoming_call_notification(Some(&room), parsed, &maps, &evt_tx)
                             .await;
+                    } else if let Some(decline) = parse_call_decline_json(&val) {
+                        emit_parsed_call_decline(Some(&room), decline, &maps, &evt_tx).await;
                     }
                 }
             }
@@ -9753,6 +9929,7 @@ async fn emit_topology_snapshot(
                 .try_into()
                 .unwrap_or(u32::MAX),
             active_participants,
+            last_activity_ts: room.latest_event().timestamp().map(|t| u64::from(t.0)),
         });
     }
 
@@ -9785,6 +9962,7 @@ async fn emit_topology_snapshot(
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         });
     }
 
@@ -10283,6 +10461,204 @@ async fn emit_parsed_incoming_call_notification(
             sender_ts_ms: parsed.sender_ts_ms,
             lifetime_ms: parsed.lifetime_ms,
             now_ms: current_unix_ms(),
+        })
+        .await;
+}
+
+/// Builds the MSC4310 `org.matrix.msc4310.rtc.decline` content referencing `notification_event_id`.
+fn build_msc4310_decline_content(notification_event_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "m.relates_to": {
+            "rel_type": "m.reference",
+            "event_id": notification_event_id,
+        }
+    })
+}
+
+/// Builds a standard `m.room.message` (`msgtype: "m.notice"`) carrying structured `ratrix.call_summary`
+/// metadata alongside a readable fallback body (`Call ended · MM:SS`).
+fn build_call_summary_message_content(duration_secs: u64, caller_mxid: &str) -> serde_json::Value {
+    let formatted = format_call_duration_mm_ss(duration_secs);
+    serde_json::json!({
+        "msgtype": "m.notice",
+        "body": format!("Call ended · {formatted}"),
+        RATRIX_CALL_SUMMARY_FIELD: {
+            "status": "ended",
+            "duration_secs": duration_secs,
+            "caller_mxid": caller_mxid,
+        }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCallDecline {
+    event_id: String,
+    sender: String,
+    notification_event_id: String,
+    origin_ts_ms: u64,
+}
+
+fn parse_call_decline_json(val: &serde_json::Value) -> Option<ParsedCallDecline> {
+    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+    if ev_type != MSC4310_RTC_DECLINE_EVENT_TYPE && ev_type != STABLE_RTC_DECLINE_EVENT_TYPE {
+        return None;
+    }
+    let event_id = val
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let sender = val
+        .get("sender")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let origin_ts_ms = val
+        .get("origin_server_ts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let relates = val.get("content")?.get("m.relates_to")?.as_object()?;
+    if relates.get("rel_type").and_then(|v| v.as_str()) != Some("m.reference") {
+        return None;
+    }
+    let notification_event_id = relates
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    Some(ParsedCallDecline {
+        event_id,
+        sender,
+        notification_event_id,
+        origin_ts_ms,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCallSummary {
+    kind: CallNoticeKind,
+    duration_secs: Option<u64>,
+    caller_mxid: String,
+}
+
+fn parse_call_summary_from_json(val: &serde_json::Value) -> Option<ParsedCallSummary> {
+    let content = val.get("content")?;
+    let summary = content.get(RATRIX_CALL_SUMMARY_FIELD)?.as_object()?;
+    let status = summary.get("status").and_then(|v| v.as_str())?;
+    let kind = match status {
+        "ended" => CallNoticeKind::Ended,
+        "missed" => CallNoticeKind::Missed,
+        "declined" => CallNoticeKind::Declined,
+        "cancelled" => CallNoticeKind::Cancelled,
+        _ => return None,
+    };
+    let duration_secs = summary.get("duration_secs").and_then(|v| v.as_u64());
+    let caller_mxid = summary
+        .get("caller_mxid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| val.get("sender").and_then(|v| v.as_str()).map(str::trim))
+        .unwrap_or("")
+        .to_owned();
+    Some(ParsedCallSummary {
+        kind,
+        duration_secs,
+        caller_mxid,
+    })
+}
+
+fn synthesize_call_notices_from_history(
+    room_id: &str,
+    existing_items: &[TimelineEventItem],
+    notifications: &[ParsedCallNotification],
+    declines: &BTreeMap<String, ParsedCallDecline>,
+    now_ms: u64,
+    resolved_names: &HashMap<String, Option<String>>,
+) -> Vec<TimelineEventItem> {
+    let mut out = Vec::new();
+    for notif in notifications {
+        let expires_at = notif.origin_ts_ms.saturating_add(notif.lifetime_ms);
+        if let Some(decline) = declines.get(&notif.event_id) {
+            let ts_ms = decline.origin_ts_ms.max(notif.origin_ts_ms);
+            let decliner_name = resolved_names.get(&decline.sender).cloned().flatten();
+            out.push(build_call_notice_timeline_item(
+                format!("{}:call", notif.event_id),
+                room_id.to_owned(),
+                decline.sender.clone(),
+                decliner_name.clone(),
+                ts_ms,
+                CallNoticeKind::Declined,
+                decline.sender.clone(),
+                decliner_name,
+                None,
+                Some(notif.event_id.clone()),
+            ));
+            continue;
+        }
+        if notif.origin_ts_ms == 0 || now_ms < expires_at {
+            continue;
+        }
+        let answered_with_summary = existing_items.iter().any(|item| {
+            matches!(
+                item.payload,
+                TimelinePayload::SystemCallNotice {
+                    kind: CallNoticeKind::Ended,
+                    ..
+                }
+            ) && item.timestamp_ms >= notif.origin_ts_ms
+                && item.timestamp_ms <= expires_at.saturating_add(300_000)
+        });
+        if answered_with_summary {
+            continue;
+        }
+        let caller_name = resolved_names.get(&notif.sender).cloned().flatten();
+        out.push(build_call_notice_timeline_item(
+            format!("{}:call", notif.event_id),
+            room_id.to_owned(),
+            notif.sender.clone(),
+            caller_name.clone(),
+            notif.origin_ts_ms,
+            CallNoticeKind::Missed,
+            notif.sender.clone(),
+            caller_name,
+            None,
+            Some(notif.event_id.clone()),
+        ));
+    }
+    out
+}
+
+async fn emit_parsed_call_decline(
+    room: Option<&Room>,
+    decline: ParsedCallDecline,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    let Some(room) = room else {
+        return;
+    };
+    if room.state() != RoomState::Joined {
+        return;
+    }
+    let sender_display_name = if let Ok(uid) = UserId::parse(&decline.sender) {
+        resolve_member_display_name(Some(room), &uid, maps)
+            .await
+            .unwrap_or_else(|| format_display_label(None, &decline.sender))
+    } else {
+        format_display_label(None, &decline.sender)
+    };
+    let _ = evt_tx
+        .send_async(BackendEvent::IncomingCallDeclined {
+            event_id: decline.event_id,
+            room_id: room.room_id().to_string(),
+            sender: decline.sender,
+            sender_display_name,
+            notification_event_id: decline.notification_event_id,
+            origin_ts_ms: decline.origin_ts_ms,
         })
         .await;
 }
@@ -10959,16 +11335,36 @@ async fn dispatch_decrypted_timeline_event(
                     .and_then(|rid| client.get_room(&rid));
                 let sender_display_name =
                     resolve_member_display_name(room.as_ref(), &orig.sender, maps).await;
-                if let Some(item) = convert_timeline_message(
-                    room_id,
-                    orig.event_id.as_str(),
-                    orig.sender.as_str(),
-                    sender_display_name,
-                    u64::from(orig.origin_server_ts.0),
-                    &orig.content,
-                    is_encrypted,
-                    maps,
-                ) {
+                let summary_item =
+                    serde_json::from_str::<serde_json::Value>(tl_ev.raw().json().get())
+                        .ok()
+                        .and_then(|val| parse_call_summary_from_json(&val))
+                        .map(|summary| {
+                            build_call_notice_timeline_item(
+                                orig.event_id.to_string(),
+                                room_id.to_owned(),
+                                orig.sender.to_string(),
+                                sender_display_name.clone(),
+                                u64::from(orig.origin_server_ts.0),
+                                summary.kind,
+                                summary.caller_mxid,
+                                sender_display_name.clone(),
+                                summary.duration_secs,
+                                None,
+                            )
+                        });
+                if let Some(item) = summary_item.or_else(|| {
+                    convert_timeline_message(
+                        room_id,
+                        orig.event_id.as_str(),
+                        orig.sender.as_str(),
+                        sender_display_name,
+                        u64::from(orig.origin_server_ts.0),
+                        &orig.content,
+                        is_encrypted,
+                        maps,
+                    )
+                }) {
                     let _ = evt_tx
                         .send_async(BackendEvent::TimelineDiff {
                             room_id: room_id.to_owned(),
@@ -11041,12 +11437,14 @@ async fn dispatch_decrypted_timeline_event(
         Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(_))) => false,
         Ok(_) => {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(tl_ev.raw().json().get()) {
+                let room = RoomId::parse(room_id)
+                    .ok()
+                    .and_then(|rid| client.get_room(&rid));
                 if let Some(parsed) = parse_incoming_call_notification_json(&val) {
-                    let room = RoomId::parse(room_id)
-                        .ok()
-                        .and_then(|rid| client.get_room(&rid));
                     emit_parsed_incoming_call_notification(room.as_ref(), parsed, maps, evt_tx)
                         .await;
+                } else if let Some(decline) = parse_call_decline_json(&val) {
+                    emit_parsed_call_decline(room.as_ref(), decline, maps, evt_tx).await;
                 }
             }
             true
@@ -14480,6 +14878,142 @@ mod tests {
             "content": { "msgtype": "m.text", "body": "hi" }
         });
         assert!(parse_incoming_call_notification_json(&unrelated).is_none());
+    }
+
+    #[test]
+    fn msc4310_decline_payload_and_call_summary_history_synthesis() {
+        let content = build_msc4310_decline_content("$ring42");
+        assert_eq!(content["m.relates_to"]["rel_type"], "m.reference");
+        assert_eq!(content["m.relates_to"]["event_id"], "$ring42");
+
+        let decline_ev = serde_json::json!({
+            "type": MSC4310_RTC_DECLINE_EVENT_TYPE,
+            "event_id": "$dec1",
+            "sender": "@bob:matrix.org",
+            "origin_server_ts": 1_733_130_005_000u64,
+            "content": content,
+        });
+        let parsed_decline = parse_call_decline_json(&decline_ev).expect("valid msc4310 decline");
+        assert_eq!(parsed_decline.notification_event_id, "$ring42");
+        assert_eq!(parsed_decline.sender, "@bob:matrix.org");
+
+        let stable_decline_ev = serde_json::json!({
+            "type": STABLE_RTC_DECLINE_EVENT_TYPE,
+            "event_id": "$dec2",
+            "sender": "@bob:matrix.org",
+            "origin_server_ts": 1_733_130_006_000u64,
+            "content": {
+                "m.relates_to": {
+                    "rel_type": "m.reference",
+                    "event_id": "$ring99"
+                }
+            }
+        });
+        assert_eq!(
+            parse_call_decline_json(&stable_decline_ev)
+                .expect("stable decline")
+                .notification_event_id,
+            "$ring99"
+        );
+
+        let bad_rel = serde_json::json!({
+            "type": MSC4310_RTC_DECLINE_EVENT_TYPE,
+            "event_id": "$dec_bad",
+            "sender": "@bob:matrix.org",
+            "content": { "m.relates_to": { "rel_type": "m.replace", "event_id": "$ring42" } }
+        });
+        assert!(parse_call_decline_json(&bad_rel).is_none());
+
+        // Call summary m.notice construction & parsing
+        let summary_content = build_call_summary_message_content(252, "@alice:matrix.org");
+        assert_eq!(summary_content["msgtype"], "m.notice");
+        assert_eq!(summary_content["body"], "Call ended · 04:12");
+        let summary_ev = serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$sum1",
+            "sender": "@alice:matrix.org",
+            "origin_server_ts": 1_733_130_260_000u64,
+            "content": summary_content,
+        });
+        let parsed_summary = parse_call_summary_from_json(&summary_ev).expect("call summary");
+        assert_eq!(parsed_summary.kind, CallNoticeKind::Ended);
+        assert_eq!(parsed_summary.duration_secs, Some(252));
+        assert_eq!(parsed_summary.caller_mxid, "@alice:matrix.org");
+
+        // History synthesis: declined ring -> Declined, expired unanswered ring -> Missed,
+        // ring followed by Ended summary -> skipped.
+        let notifications = vec![
+            ParsedCallNotification {
+                event_id: "$ring42".to_owned(),
+                sender: "@alice:matrix.org".to_owned(),
+                sender_device_id: None,
+                notification_type: CallNotificationType::Ring,
+                origin_ts_ms: 1_733_130_000_000,
+                sender_ts_ms: None,
+                lifetime_ms: 60_000,
+            },
+            ParsedCallNotification {
+                event_id: "$ring_missed".to_owned(),
+                sender: "@alice:matrix.org".to_owned(),
+                sender_device_id: None,
+                notification_type: CallNotificationType::Ring,
+                origin_ts_ms: 1_733_120_000_000,
+                sender_ts_ms: None,
+                lifetime_ms: 60_000,
+            },
+            ParsedCallNotification {
+                event_id: "$ring_answered".to_owned(),
+                sender: "@alice:matrix.org".to_owned(),
+                sender_device_id: None,
+                notification_type: CallNotificationType::Ring,
+                origin_ts_ms: 1_733_130_200_000,
+                sender_ts_ms: None,
+                lifetime_ms: 60_000,
+            },
+        ];
+        let mut declines = BTreeMap::new();
+        declines.insert("$ring42".to_owned(), parsed_decline);
+        let existing_items = vec![build_call_notice_timeline_item(
+            "$sum1".to_owned(),
+            "!dm:matrix.org".to_owned(),
+            "@alice:matrix.org".to_owned(),
+            Some("Alice".to_owned()),
+            1_733_130_260_000,
+            CallNoticeKind::Ended,
+            "@alice:matrix.org".to_owned(),
+            Some("Alice".to_owned()),
+            Some(252),
+            None,
+        )];
+        let names = HashMap::from([
+            ("@alice:matrix.org".to_owned(), Some("Alice".to_owned())),
+            ("@bob:matrix.org".to_owned(), Some("Bob".to_owned())),
+        ]);
+        let synthesized = synthesize_call_notices_from_history(
+            "!dm:matrix.org",
+            &existing_items,
+            &notifications,
+            &declines,
+            1_733_140_000_000,
+            &names,
+        );
+        assert_eq!(synthesized.len(), 2);
+        assert!(matches!(
+            &synthesized[0].payload,
+            TimelinePayload::SystemCallNotice {
+                kind: CallNoticeKind::Declined,
+                notification_event_id: Some(eid),
+                ..
+            } if eid == "$ring42"
+        ));
+        assert!(matches!(
+            &synthesized[1].payload,
+            TimelinePayload::SystemCallNotice {
+                kind: CallNoticeKind::Missed,
+                notification_event_id: Some(eid),
+                ..
+            } if eid == "$ring_missed"
+        ));
     }
 
     #[tokio::test]

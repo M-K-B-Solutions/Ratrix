@@ -269,6 +269,7 @@ impl MatrixBackend for V030MockBackend {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             });
             guard.clone()
         };
@@ -1147,6 +1148,7 @@ async fn slice2_space_ordering_7d_fix_retention_and_unified_sidebar() {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "!voice_first:hs".to_owned(),
@@ -1160,6 +1162,7 @@ async fn slice2_space_ordering_7d_fix_retention_and_unified_sidebar() {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         },
     ];
     let ordered = ordered_rooms_for_space("!eng:hs", Some(&space), &rooms, false);
@@ -1762,6 +1765,7 @@ async fn slice5_drafts_staging_msc3245_voice_notes_and_escape_priority() {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!r2:hs".to_owned(),
@@ -1775,6 +1779,7 @@ async fn slice5_drafts_staging_msc3245_voice_notes_and_escape_priority() {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             dm_peer_statuses: BTreeMap::new(),
@@ -1969,6 +1974,7 @@ fn slice6_global_quick_switcher_indexing_filters_ranking_and_voice_activation() 
             is_invited: false,
             unread_count: 1,
             active_participants: 0,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "!gen:hs".into(),
@@ -1982,6 +1988,7 @@ fn slice6_global_quick_switcher_indexing_filters_ranking_and_voice_activation() 
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "!war:hs".into(),
@@ -1995,6 +2002,7 @@ fn slice6_global_quick_switcher_indexing_filters_ranking_and_voice_activation() 
             is_invited: false,
             unread_count: 0,
             active_participants: 2,
+            last_activity_ts: None,
         },
     ]);
 

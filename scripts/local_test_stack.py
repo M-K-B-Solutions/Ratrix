@@ -2095,6 +2095,44 @@ def extract_msc4075_notifications(
     return active
 
 
+def build_msc4310_decline_content(notification_event_id: str) -> Dict[str, Any]:
+    """Builds an MSC4310 `org.matrix.msc4310.rtc.decline` payload referencing `notification_event_id`."""
+    return {
+        "m.relates_to": {
+            "rel_type": "m.reference",
+            "event_id": notification_event_id,
+        }
+    }
+
+
+def extract_msc4310_declines(
+    events: Sequence[Dict[str, Any]],
+    target_event_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Extracts valid MSC4310 (`org.matrix.msc4310.rtc.decline` / `m.rtc.decline`) events."""
+    declines: List[Dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") not in ("org.matrix.msc4310.rtc.decline", "m.rtc.decline"):
+            continue
+        content = ev.get("content")
+        if not isinstance(content, dict):
+            continue
+        relates = content.get("m.relates_to")
+        if not isinstance(relates, dict):
+            continue
+        if relates.get("rel_type") != "m.reference":
+            continue
+        ref_id = relates.get("event_id")
+        if not isinstance(ref_id, str) or not ref_id.strip():
+            continue
+        if target_event_id is not None and ref_id != target_event_id:
+            continue
+        declines.append(ev)
+    return declines
+
+
 def parse_whoami_restore_response(
     status: int,
     body: Any,
@@ -2478,10 +2516,32 @@ def run_auto_checks(stack: LocalTestStack) -> int:
         active_rings = extract_msc4075_notifications(chunk, now_ms=now_ms, own_user_id=bob["user_id"])
         matched_ring = next((e for e in active_rings if e.get("event_id") == ring_ev_id), None)
         expired_rings = extract_msc4075_notifications(chunk, now_ms=now_ms + 120_000, own_user_id=bob["user_id"])
+
+        decline_txn = f"decline-{secrets.token_hex(6)}"
+        decline_body = build_msc4310_decline_content(ring_ev_id)
+        d_st, d_resp = http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_dm}/send/org.matrix.msc4310.rtc.decline/{decline_txn}",
+            method="PUT",
+            body=decline_body,
+            access_token=bob["access_token"],
+        )
+        decline_ev_id = str(d_resp["event_id"]) if d_st == 200 and isinstance(d_resp, dict) and d_resp.get("event_id") else ""
+        dm_after_st, dm_after_msgs = http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_dm}/messages?dir=b&limit=10",
+            access_token=alice["access_token"],
+        )
+        after_chunk = dm_after_msgs.get("chunk", []) if isinstance(dm_after_msgs, dict) else []
+        matched_declines = extract_msc4310_declines(after_chunk, target_event_id=ring_ev_id)
         record(
             "msc4075_dm_ring_and_clear",
-            dm_st == 200 and matched_ring is not None and all(e.get("event_id") != ring_ev_id for e in expired_rings),
-            f"ring_ev={ring_ev_id}, active_matched={matched_ring is not None}, expired_cleared={len(expired_rings)}",
+            dm_st == 200
+            and matched_ring is not None
+            and all(e.get("event_id") != ring_ev_id for e in expired_rings)
+            and d_st == 200
+            and bool(decline_ev_id)
+            and dm_after_st == 200
+            and any(e.get("event_id") == decline_ev_id for e in matched_declines),
+            f"ring_ev={ring_ev_id}, active_matched={matched_ring is not None}, expired_cleared={len(expired_rings)}, decline_ev={decline_ev_id}, decline_matched={len(matched_declines)}",
         )
     except Exception as exc:
         record("msc4075_dm_ring_and_clear", False, f"{type(exc).__name__}: {exc}")
@@ -3547,6 +3607,37 @@ def run_self_test() -> int:
         len(extract_msc4075_notifications(sample_evs, 120_000, own_user_id="@bob:localhost")) == 1
         and len(extract_msc4075_notifications(sample_evs, 170_000, own_user_id="@bob:localhost")) == 0,
         "filters own sender and expires at origin_server_ts + lifetime",
+    )
+    decline_c = build_msc4310_decline_content("$r1")
+    decline_evs = [
+        {
+            "type": "org.matrix.msc4310.rtc.decline",
+            "event_id": "$d1",
+            "sender": "@bob:localhost",
+            "origin_server_ts": 105_000,
+            "content": decline_c,
+        },
+        {
+            "type": "m.rtc.decline",
+            "event_id": "$d2",
+            "sender": "@bob:localhost",
+            "origin_server_ts": 106_000,
+            "content": {"m.relates_to": {"rel_type": "m.reference", "event_id": "$other"}},
+        },
+        {
+            "type": "org.matrix.msc4310.rtc.decline",
+            "event_id": "$d_bad",
+            "sender": "@bob:localhost",
+            "origin_server_ts": 107_000,
+            "content": {"m.relates_to": {"rel_type": "m.replace", "event_id": "$r1"}},
+        },
+    ]
+    check(
+        "msc4310_decline_relation_formatting",
+        decline_c == {"m.relates_to": {"rel_type": "m.reference", "event_id": "$r1"}}
+        and len(extract_msc4310_declines(decline_evs, target_event_id="$r1")) == 1
+        and len(extract_msc4310_declines(decline_evs)) == 2,
+        "validates MSC4310 m.reference relation payload and extractor",
     )
     check(
         "whoami_restore_parser",

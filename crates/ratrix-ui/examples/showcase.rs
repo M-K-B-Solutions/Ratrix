@@ -164,6 +164,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "room-ratrix-core".to_owned(),
@@ -178,6 +179,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "room-release-ops".to_owned(),
@@ -191,6 +193,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             is_invited: false,
             unread_count: 2,
             active_participants: 0,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "room-voice-lounge".to_owned(),
@@ -204,6 +207,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             is_invited: false,
             unread_count: 0,
             active_participants: 3,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "room-media-pipeline".to_owned(),
@@ -217,6 +221,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             is_invited: false,
             unread_count: 1,
             active_participants: 0,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "room-codec-bench".to_owned(),
@@ -230,6 +235,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "dm-kai".to_owned(),
@@ -243,6 +249,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             is_invited: false,
             unread_count: 1,
             active_participants: 0,
+            last_activity_ts: None,
         },
         RoomItem {
             id: "dm-mina".to_owned(),
@@ -256,6 +263,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         },
     ];
 

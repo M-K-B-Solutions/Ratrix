@@ -852,6 +852,7 @@ fn v031_typing_ttl_unread_divider_muted_rooms_and_avatar_hydration() {
                 is_invited: false,
                 unread_count: 4,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "!muted:hs".to_owned(),
@@ -865,6 +866,7 @@ fn v031_typing_ttl_unread_divider_muted_rooms_and_avatar_hydration() {
                 is_invited: false,
                 unread_count: 11,
                 active_participants: 0,
+                last_activity_ts: None,
             },
         ],
         space_topics: BTreeMap::new(),
@@ -1137,6 +1139,7 @@ async fn v031_stage_collapse_fullscreen_resize_call_members_msc4075_and_ringtone
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "!muted:hs".to_owned(),
@@ -1150,6 +1153,7 @@ async fn v031_stage_collapse_fullscreen_resize_call_members_msc4075_and_ringtone
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
         ],
         space_topics: BTreeMap::new(),

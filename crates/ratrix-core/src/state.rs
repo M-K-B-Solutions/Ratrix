@@ -24,16 +24,17 @@ use crate::{
         validate_matrix_user_id, validate_room_alias, validate_room_id, validate_room_server_acl,
         validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
         AccountProfileSnapshot, ActiveVerificationState, AuthState, BulkRedactReport,
-        CallPowerLevelModerationAction, DeliveryState, DmPeerStatus, E2eeBannerState,
-        HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite, PendingKnockPrompt,
-        ReactionGroup, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview,
-        RoomAliasAction, RoomDraft, RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind,
-        RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
-        RoomPowerLevelsPolicy, RoomReadState, RoomSearchState, RoomServerAcl, RoomSettingsSnapshot,
-        RoomTimelineState, SecretString, SpaceCascadeReport, SpaceChildPreview, SpaceItem,
-        SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings,
-        ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult,
-        VerificationPhase, VerificationSession, VerificationStage, DEFAULT_BULK_REDACT_LIMIT,
+        CallNoticeKind, CallPowerLevelModerationAction, DeliveryState, DmPeerStatus,
+        E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite,
+        PendingKnockPrompt, ReactionGroup, RecoveryState, RecoveryStateKind,
+        RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction, RoomDraft, RoomHistoryVisibility,
+        RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicy, RoomReadState,
+        RoomSearchState, RoomServerAcl, RoomSettingsSnapshot, RoomTimelineState, SecretString,
+        SpaceCascadeReport, SpaceChildPreview, SpaceItem, SpaceModerationAction,
+        SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
+        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
+        VerificationSession, VerificationStage, DEFAULT_BULK_REDACT_LIMIT,
         DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT, MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT,
         SYNTHETIC_DM_SPACE_ID,
     },
@@ -64,6 +65,58 @@ pub const MAX_CALL_NOTIFICATION_SENDER_TS_SKEW_MS: u64 = 20_000;
 pub const MSC4075_RTC_NOTIFICATION_EVENT_TYPE: &str = "org.matrix.msc4075.rtc.notification";
 pub const STABLE_RTC_NOTIFICATION_EVENT_TYPE: &str = "m.rtc.notification";
 pub const LEGACY_CALL_NOTIFY_EVENT_TYPE: &str = "m.call.notify";
+pub const MSC4310_RTC_DECLINE_EVENT_TYPE: &str = "org.matrix.msc4310.rtc.decline";
+pub const STABLE_RTC_DECLINE_EVENT_TYPE: &str = "m.rtc.decline";
+pub const RATRIX_CALL_SUMMARY_FIELD: &str = "ratrix.call_summary";
+
+/// Formats a Unix millisecond timestamp as `HH:MM:SS` (UTC).
+#[inline]
+pub fn format_utc_hms_ms(timestamp_ms: u64) -> String {
+    let total_secs = timestamp_ms / 1000;
+    let hours = (total_secs / 3600) % 24;
+    let mins = (total_secs / 60) % 60;
+    let secs = total_secs % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
+}
+
+/// Builds a deterministic [`TimelineEventItem`] carrying [`TimelinePayload::SystemCallNotice`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_call_notice_timeline_item(
+    event_id: String,
+    room_id: String,
+    sender: String,
+    sender_display_name: Option<String>,
+    timestamp_ms: u64,
+    kind: CallNoticeKind,
+    caller_mxid: String,
+    caller_display_name: Option<String>,
+    duration_secs: Option<u64>,
+    notification_event_id: Option<String>,
+) -> TimelineEventItem {
+    TimelineEventItem {
+        event_id,
+        room_id,
+        sender,
+        sender_display_name,
+        timestamp_ms,
+        formatted_time: format_utc_hms_ms(timestamp_ms),
+        payload: TimelinePayload::SystemCallNotice {
+            kind,
+            caller_mxid,
+            caller_display_name,
+            duration_secs,
+            notification_event_id,
+        },
+        in_reply_to: None,
+        thread_root_id: None,
+        thread_summary: None,
+        reactions: Vec::new(),
+        is_encrypted: false,
+        delivery: DeliveryState::Sent,
+        is_edited: false,
+        latest_edit_ts_ms: None,
+    }
+}
 
 /// Current wall-clock time as milliseconds since Unix epoch.
 #[inline]
@@ -579,6 +632,7 @@ impl AppState {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "room-architecture".to_owned(),
@@ -593,6 +647,7 @@ impl AppState {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "room-studio-voice".to_owned(),
@@ -606,6 +661,7 @@ impl AppState {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "room-stream-stage".to_owned(),
@@ -619,6 +675,7 @@ impl AppState {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "room-pipewire".to_owned(),
@@ -632,6 +689,7 @@ impl AppState {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "room-bench-voice".to_owned(),
@@ -645,6 +703,7 @@ impl AppState {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "room-synapse".to_owned(),
@@ -658,6 +717,7 @@ impl AppState {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
         ];
 
@@ -5107,14 +5167,117 @@ impl AppState {
                 if trimmed.is_empty() || !matches!(self.auth, AuthState::LoggedIn(_)) {
                     return ReduceOutcome::noop();
                 }
+                let bumped = self.bump_room_activity_ts(&trimmed, current_unix_ms());
                 ReduceOutcome::with_effect(
-                    false,
+                    bumped,
                     BackendEffect::SendCallNotification {
                         room_id: trimmed,
                         notification_type,
                         lifetime_ms: INCOMING_CALL_DEFAULT_LIFETIME_MS,
                     },
                 )
+            }
+            CoreCommand::DeclineIncomingCall {
+                room_id,
+                notification_event_id,
+            } => {
+                let trimmed_room = room_id.trim().to_owned();
+                let trimmed_notif = notification_event_id.trim().to_owned();
+                if trimmed_room.is_empty() || !matches!(self.auth, AuthState::LoggedIn(_)) {
+                    return ReduceOutcome::noop();
+                }
+                let now_ms = current_unix_ms();
+                let mut changed = false;
+                let existing_inc = self
+                    .incoming_call
+                    .as_ref()
+                    .filter(|c| c.room_id == trimmed_room)
+                    .cloned();
+                if existing_inc.is_some() {
+                    self.incoming_call = None;
+                    changed = true;
+                }
+                if self.bump_room_activity_ts(&trimmed_room, now_ms) {
+                    changed = true;
+                }
+                let effective_notif = if !trimmed_notif.is_empty() {
+                    trimmed_notif
+                } else {
+                    existing_inc
+                        .as_ref()
+                        .map(|c| c.event_id.clone())
+                        .unwrap_or_default()
+                };
+                if let Some(inc) = existing_inc {
+                    let notice_event_id = if effective_notif.is_empty() {
+                        format!("$call-declined-{now_ms}")
+                    } else {
+                        format!("{effective_notif}:call")
+                    };
+                    let item = build_call_notice_timeline_item(
+                        notice_event_id,
+                        trimmed_room.clone(),
+                        inc.caller_user_id.clone(),
+                        Some(inc.caller_display_name.clone()),
+                        now_ms,
+                        CallNoticeKind::Declined,
+                        inc.caller_user_id,
+                        Some(inc.caller_display_name),
+                        None,
+                        (!effective_notif.is_empty()).then_some(effective_notif.clone()),
+                    );
+                    if self.upsert_or_upgrade_call_notice(&trimmed_room, item) {
+                        changed = true;
+                    }
+                }
+                if effective_notif.is_empty() {
+                    if changed {
+                        ReduceOutcome::changed()
+                    } else {
+                        ReduceOutcome::noop()
+                    }
+                } else {
+                    ReduceOutcome::with_effect(
+                        changed,
+                        BackendEffect::SendCallDecline {
+                            room_id: trimmed_room,
+                            notification_event_id: effective_notif,
+                        },
+                    )
+                }
+            }
+            CoreCommand::ExpireIncomingCall {
+                room_id,
+                notification_event_id,
+            } => {
+                let trimmed_room = room_id.trim();
+                let trimmed_notif = notification_event_id.trim();
+                let matches_active = self.incoming_call.as_ref().is_some_and(|inc| {
+                    inc.room_id == trimmed_room
+                        && (trimmed_notif.is_empty() || inc.event_id == trimmed_notif)
+                });
+                if !matches_active {
+                    return ReduceOutcome::noop();
+                }
+                let Some(inc) = self.incoming_call.take() else {
+                    return ReduceOutcome::noop();
+                };
+                let ts_ms = inc.expires_at_ms.max(inc.received_ts_ms);
+                self.bump_room_activity_ts(&inc.room_id, ts_ms);
+                let item = build_call_notice_timeline_item(
+                    format!("{}:call", inc.event_id),
+                    inc.room_id.clone(),
+                    inc.caller_user_id.clone(),
+                    Some(inc.caller_display_name.clone()),
+                    ts_ms,
+                    CallNoticeKind::Missed,
+                    inc.caller_user_id,
+                    Some(inc.caller_display_name),
+                    None,
+                    Some(inc.event_id),
+                );
+                self.upsert_or_upgrade_call_notice(&inc.room_id, item);
+                ReduceOutcome::changed()
             }
             CoreCommand::DismissIncomingCall { room_id } => {
                 let should_clear = match (&self.incoming_call, room_id.as_deref()) {
@@ -5137,6 +5300,25 @@ impl AppState {
                     }
                 }
                 ReduceOutcome::noop()
+            }
+            CoreCommand::SendCallSummary {
+                room_id,
+                duration_secs,
+                caller_mxid,
+            } => {
+                let trimmed_room = room_id.trim().to_owned();
+                if trimmed_room.is_empty() || !matches!(self.auth, AuthState::LoggedIn(_)) {
+                    return ReduceOutcome::noop();
+                }
+                let bumped = self.bump_room_activity_ts(&trimmed_room, current_unix_ms());
+                ReduceOutcome::with_effect(
+                    bumped,
+                    BackendEffect::SendCallSummary {
+                        room_id: trimmed_room,
+                        duration_secs,
+                        caller_mxid,
+                    },
+                )
             }
             CoreCommand::Shutdown => {
                 ReduceOutcome::with_effect(false, BackendEffect::ShutdownActor)
@@ -5593,6 +5775,21 @@ impl AppState {
 
                 let mut unparented_ids = Vec::new();
                 for room in &mut rooms {
+                    let existing_ts = self
+                        .rooms
+                        .iter()
+                        .find(|prev| prev.id == room.id)
+                        .and_then(|prev| prev.last_activity_ts);
+                    let timeline_ts = self
+                        .timelines
+                        .get(&room.id)
+                        .and_then(|tl| tl.items.iter().map(|i| i.timestamp_ms).max())
+                        .filter(|&ts| ts > 0);
+                    room.last_activity_ts = [room.last_activity_ts, existing_ts, timeline_ts]
+                        .into_iter()
+                        .flatten()
+                        .max();
+
                     if room.space_id.is_empty()
                         || room.space_id == SYNTHETIC_DM_SPACE_ID
                         || !known_space_ids.contains(room.space_id.as_str())
@@ -6455,6 +6652,7 @@ impl AppState {
                             item.payload,
                             TimelinePayload::UnableToDecrypt { .. }
                                 | TimelinePayload::SystemPinNotice { .. }
+                                | TimelinePayload::SystemCallNotice { .. }
                                 | TimelinePayload::Redacted
                         ) {
                             continue;
@@ -6478,6 +6676,7 @@ impl AppState {
                             TimelinePayload::Attachment(meta) => meta.filename.as_str(),
                             TimelinePayload::UnableToDecrypt { .. }
                             | TimelinePayload::SystemPinNotice { .. }
+                            | TimelinePayload::SystemCallNotice { .. }
                             | TimelinePayload::Redacted => "",
                         };
                         if is_remote
@@ -6514,8 +6713,16 @@ impl AppState {
                                 .is_some_and(|peer| items.iter().any(|item| item.sender == peer))
                     });
 
+                let max_item_ts = items
+                    .iter()
+                    .map(|item| item.timestamp_ms)
+                    .max()
+                    .unwrap_or(0);
                 let mut changed =
                     self.upsert_timeline_items(&room_id, items, prepend_history, has_more_back);
+                if self.bump_room_activity_ts(&room_id, max_item_ts) {
+                    changed = true;
+                }
                 let mut effects = Vec::new();
                 if peer_joined_via_message {
                     self.dm_peer_statuses
@@ -7458,16 +7665,35 @@ impl AppState {
                     }
                 }
                 let own_user_id = self.auth.user_id().map(str::to_owned);
+                let own_joined = own_user_id
+                    .as_deref()
+                    .is_some_and(|me| members.iter().any(|m| m.user_id == me));
                 let dismiss_incoming = self.incoming_call.as_ref().is_some_and(|inc| {
                     inc.room_id == room_id
                         && (members.is_empty()
                             || !members.iter().any(|m| m.user_id == inc.caller_user_id)
-                            || own_user_id
-                                .as_deref()
-                                .is_some_and(|me| members.iter().any(|m| m.user_id == me)))
+                            || own_joined)
                 });
                 if dismiss_incoming {
-                    self.incoming_call = None;
+                    if let Some(inc) = self.incoming_call.take() {
+                        if !own_joined {
+                            let ts_ms = current_unix_ms().max(inc.received_ts_ms);
+                            self.bump_room_activity_ts(&inc.room_id, ts_ms);
+                            let notice = build_call_notice_timeline_item(
+                                format!("{}:call", inc.event_id),
+                                inc.room_id.clone(),
+                                inc.caller_user_id.clone(),
+                                Some(inc.caller_display_name.clone()),
+                                ts_ms,
+                                CallNoticeKind::Missed,
+                                inc.caller_user_id,
+                                Some(inc.caller_display_name),
+                                None,
+                                Some(inc.event_id),
+                            );
+                            self.upsert_or_upgrade_call_notice(&inc.room_id, notice);
+                        }
+                    }
                     changed = true;
                 }
                 if changed {
@@ -7574,7 +7800,32 @@ impl AppState {
                     && now_ms.saturating_sub(origin_ts_ms) > INCOMING_CALL_DEFAULT_LIFETIME_MS)
                     || now_ms >= expires_at_ms
                 {
-                    return ReduceOutcome::noop();
+                    let notice_ts = if origin_ts_ms > 0 {
+                        origin_ts_ms
+                    } else {
+                        now_ms
+                    };
+                    let mut changed = self.bump_room_activity_ts(&room_id, notice_ts);
+                    let notice = build_call_notice_timeline_item(
+                        format!("{event_id}:call"),
+                        room_id.clone(),
+                        sender.clone(),
+                        Some(sender_display_name.clone()),
+                        notice_ts,
+                        CallNoticeKind::Missed,
+                        sender,
+                        Some(sender_display_name),
+                        None,
+                        Some(event_id),
+                    );
+                    if self.upsert_or_upgrade_call_notice(&room_id, notice) {
+                        changed = true;
+                    }
+                    return if changed {
+                        ReduceOutcome::changed()
+                    } else {
+                        ReduceOutcome::noop()
+                    };
                 }
                 if self
                     .incoming_call
@@ -7583,6 +7834,8 @@ impl AppState {
                 {
                     return ReduceOutcome::noop();
                 }
+                let activity_ts = origin_ts_ms.max(now_ms);
+                self.bump_room_activity_ts(&room_id, activity_ts);
                 let (room_name, is_direct) = self
                     .rooms
                     .iter()
@@ -7621,6 +7874,75 @@ impl AppState {
                     state_changed: true,
                     effects: Vec::new(),
                     edge_events,
+                }
+            }
+            BackendEvent::IncomingCallDeclined {
+                event_id,
+                room_id,
+                sender,
+                sender_display_name,
+                notification_event_id,
+                origin_ts_ms,
+            } => {
+                if !matches!(self.auth, AuthState::LoggedIn(_)) {
+                    return ReduceOutcome::noop();
+                }
+                let mut changed = false;
+                let matching_inc = self.incoming_call.as_ref().and_then(|inc| {
+                    let same_room = inc.room_id == room_id;
+                    let same_notif =
+                        notification_event_id.is_empty() || inc.event_id == notification_event_id;
+                    (same_room && same_notif).then(|| inc.clone())
+                });
+                if matching_inc.is_some() {
+                    self.incoming_call = None;
+                    changed = true;
+                }
+                let ts_ms = if origin_ts_ms > 0 {
+                    origin_ts_ms
+                } else {
+                    current_unix_ms()
+                };
+                if self.bump_room_activity_ts(&room_id, ts_ms) {
+                    changed = true;
+                }
+                let (caller_mxid, caller_display_name) = if let Some(ref inc) = matching_inc {
+                    (
+                        inc.caller_user_id.clone(),
+                        Some(inc.caller_display_name.clone()),
+                    )
+                } else {
+                    (sender.clone(), Some(sender_display_name.clone()))
+                };
+                let notice_event_id = if notification_event_id.is_empty() {
+                    format!("{event_id}:call")
+                } else {
+                    format!("{notification_event_id}:call")
+                };
+                let notice = build_call_notice_timeline_item(
+                    notice_event_id,
+                    room_id.clone(),
+                    sender.clone(),
+                    Some(sender_display_name.clone()),
+                    ts_ms,
+                    CallNoticeKind::Declined,
+                    caller_mxid,
+                    caller_display_name,
+                    None,
+                    (!notification_event_id.is_empty()).then_some(notification_event_id.clone()),
+                );
+                if self.upsert_or_upgrade_call_notice(&room_id, notice) {
+                    changed = true;
+                }
+                ReduceOutcome {
+                    state_changed: changed,
+                    effects: Vec::new(),
+                    edge_events: vec![CoreEvent::CallDeclined {
+                        room_id,
+                        notification_event_id,
+                        decliner_user_id: sender,
+                        decliner_display_name: sender_display_name,
+                    }],
                 }
             }
             BackendEvent::Error { scope, message } => {
@@ -8106,6 +8428,100 @@ impl AppState {
                 .find(|m| m.user_id == user_id)
                 .and_then(|m| valid_mxc(m.avatar_url.as_deref()))
         })
+    }
+
+    fn bump_room_activity_ts(&mut self, room_id: &str, ts_ms: u64) -> bool {
+        if ts_ms == 0 {
+            return false;
+        }
+        let needs_update = self
+            .rooms
+            .iter()
+            .find(|r| r.id == room_id)
+            .is_some_and(|r| r.last_activity_ts.is_none_or(|prev| ts_ms > prev));
+        if !needs_update {
+            return false;
+        }
+        if let Some(room) = Arc::make_mut(&mut self.rooms)
+            .iter_mut()
+            .find(|r| r.id == room_id)
+        {
+            room.last_activity_ts = Some(ts_ms);
+            return true;
+        }
+        false
+    }
+
+    fn upsert_or_upgrade_call_notice(
+        &mut self,
+        room_id: &str,
+        notice_item: TimelineEventItem,
+    ) -> bool {
+        if let TimelinePayload::SystemCallNotice {
+            kind: incoming_kind,
+            caller_mxid: ref incoming_caller,
+            caller_display_name: ref incoming_name,
+            duration_secs: incoming_duration,
+            notification_event_id: Some(ref target_notif_id),
+        } = notice_item.payload
+        {
+            let existing_idx = self.timelines.get(room_id).and_then(|tl| {
+                tl.items.iter().position(|item| {
+                    matches!(
+                        &item.payload,
+                        TimelinePayload::SystemCallNotice {
+                            notification_event_id: Some(eid),
+                            ..
+                        } if eid == target_notif_id
+                    )
+                })
+            });
+            if let Some(idx) = existing_idx {
+                if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, room_id) {
+                    if let Some(existing) = tl.items.get_mut(idx) {
+                        if let TimelinePayload::SystemCallNotice {
+                            ref mut kind,
+                            ref mut caller_mxid,
+                            ref mut caller_display_name,
+                            ref mut duration_secs,
+                            ..
+                        } = existing.payload
+                        {
+                            let rank = |k: CallNoticeKind| -> u8 {
+                                match k {
+                                    CallNoticeKind::Missed => 0,
+                                    CallNoticeKind::Cancelled => 1,
+                                    CallNoticeKind::Declined => 2,
+                                    CallNoticeKind::Ended => 3,
+                                }
+                            };
+                            let mut modified = false;
+                            if rank(incoming_kind) > rank(*kind) {
+                                *kind = incoming_kind;
+                                if !incoming_caller.is_empty() {
+                                    *caller_mxid = incoming_caller.clone();
+                                }
+                                if incoming_name.is_some() {
+                                    *caller_display_name = incoming_name.clone();
+                                }
+                                modified = true;
+                            }
+                            if incoming_duration.is_some() && *duration_secs != incoming_duration {
+                                *duration_secs = incoming_duration;
+                                modified = true;
+                            }
+                            if notice_item.timestamp_ms > existing.timestamp_ms {
+                                existing.timestamp_ms = notice_item.timestamp_ms;
+                                existing.formatted_time = notice_item.formatted_time;
+                                modified = true;
+                            }
+                            return modified;
+                        }
+                    }
+                }
+            }
+        }
+        self.upsert_timeline_items(room_id, vec![notice_item], false, None)
     }
 
     fn upsert_timeline_items(
@@ -8732,6 +9148,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "!secret:localhost".to_owned(),
@@ -8745,6 +9162,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
         ];
         state.reduce_backend_event(BackendEvent::TopologyUpdated {
@@ -8841,6 +9259,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "!dm_bob:localhost".to_owned(),
@@ -8854,6 +9273,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 2,
                 active_participants: 2,
+                last_activity_ts: None,
             },
         ];
 
@@ -9204,6 +9624,7 @@ mod tests {
                 is_invited: false,
                 is_direct: false,
                 dm_peer_mxid: None,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "!r2:hs".to_owned(),
@@ -9217,6 +9638,7 @@ mod tests {
                 is_invited: false,
                 is_direct: false,
                 dm_peer_mxid: None,
+                last_activity_ts: None,
             },
         ]);
         state.active_space_id = "sp1".to_owned();
@@ -9571,6 +9993,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!dm-bob:matrix.org".to_owned(),
@@ -9584,6 +10007,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 3,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -9775,6 +10199,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         }];
         let out = state.reduce_backend_event(BackendEvent::TopologyUpdated {
             spaces: spaces_only.clone(),
@@ -9821,6 +10246,7 @@ mod tests {
             is_invited: false,
             unread_count: 1,
             active_participants: 2,
+            last_activity_ts: None,
         });
         state_with_dms.reduce_backend_event(BackendEvent::TopologyUpdated {
             spaces: spaces_only.clone(),
@@ -9866,6 +10292,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 2,
+            last_activity_ts: None,
         }];
         let removed_room_out = state_with_dms.reduce_backend_event(BackendEvent::TopologyUpdated {
             spaces: spaces_only,
@@ -9956,6 +10383,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 2,
+            last_activity_ts: None,
         };
         let room_b = RoomItem {
             id: "!room-b:matrix.org".to_owned(),
@@ -9969,6 +10397,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 2,
+            last_activity_ts: None,
         };
         state.reduce_backend_event(BackendEvent::TopologyUpdated {
             spaces: Vec::new(),
@@ -10448,6 +10877,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 2,
+            last_activity_ts: None,
         };
         let regular_room = RoomItem {
             id: "!general:matrix.org".to_owned(),
@@ -10461,6 +10891,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
         let ops_space = SpaceItem {
             id: "!ops:matrix.org".to_owned(),
@@ -10585,6 +11016,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 2,
+            last_activity_ts: None,
         };
         let keep_room = RoomItem {
             id: "!general:matrix.org".to_owned(),
@@ -10598,6 +11030,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
         let ops_space = SpaceItem {
             id: "!ops:matrix.org".to_owned(),
@@ -10670,6 +11103,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
         let ops_space = SpaceItem {
             id: "!ops:matrix.org".to_owned(),
@@ -10742,6 +11176,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
         let ops_space = SpaceItem {
             id: "!ops:matrix.org".to_owned(),
@@ -10805,6 +11240,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 2,
+            last_activity_ts: None,
         };
         let dm_room = RoomItem {
             id: "!dm-bob:matrix.org".to_owned(),
@@ -10818,6 +11254,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
         let ops_space = SpaceItem {
             id: "!ops:matrix.org".to_owned(),
@@ -10894,6 +11331,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
         let ops_space = SpaceItem {
             id: "!ops:matrix.org".to_owned(),
@@ -11043,6 +11481,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
         let ops_space = SpaceItem {
             id: "!ops:matrix.org".to_owned(),
@@ -11144,6 +11583,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -11209,6 +11649,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
         let dm_carol = RoomItem {
             id: "!dm-carol:matrix.org".to_owned(),
@@ -11222,6 +11663,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         };
 
         let mut statuses = BTreeMap::new();
@@ -11338,6 +11780,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -11520,6 +11963,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 3,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -11592,6 +12036,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!r2:matrix.org".to_owned(),
@@ -11605,6 +12050,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -12099,6 +12545,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!r2:hs".to_owned(),
@@ -12112,6 +12559,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -12205,6 +12653,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 2,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!r2:hs".to_owned(),
@@ -12218,6 +12667,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -12335,6 +12785,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!r2:hs".to_owned(),
@@ -12348,6 +12799,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -12479,6 +12931,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!r2:hs".to_owned(),
@@ -12492,6 +12945,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -12648,6 +13102,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -12775,6 +13230,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!r2:hs".to_owned(),
@@ -12788,6 +13244,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -13917,6 +14374,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -13963,6 +14421,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!incidents:matrix.org".to_owned(),
@@ -13976,6 +14435,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -14032,6 +14492,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!incidents:matrix.org".to_owned(),
@@ -14045,6 +14506,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!war-room:matrix.org".to_owned(),
@@ -14058,6 +14520,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -14337,6 +14800,7 @@ mod tests {
                     is_invited: false,
                     dm_peer_mxid: None,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!r2:hs".to_owned(),
@@ -14350,6 +14814,7 @@ mod tests {
                     is_invited: false,
                     dm_peer_mxid: None,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -14490,6 +14955,7 @@ mod tests {
                     is_invited: false,
                     dm_peer_mxid: None,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!r2:hs".to_owned(),
@@ -14503,6 +14969,7 @@ mod tests {
                     is_invited: false,
                     dm_peer_mxid: None,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -14598,6 +15065,7 @@ mod tests {
                 is_invited: false,
                 dm_peer_mxid: None,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -14631,6 +15099,7 @@ mod tests {
                 is_invited: false,
                 dm_peer_mxid: None,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -14780,6 +15249,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!muted:hs".to_owned(),
@@ -14793,6 +15263,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -14950,6 +15421,172 @@ mod tests {
     }
 
     #[test]
+    fn msc4310_decline_clears_rings_updates_activity_and_synthesizes_call_notices() {
+        use super::CallNotificationType;
+        use crate::domain::CallNoticeKind;
+
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@alice:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "ADEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![RoomItem {
+                id: "!dm:hs".to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: "Bob".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: true,
+                dm_peer_mxid: Some("@bob:hs".to_owned()),
+                is_encrypted: true,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+                last_activity_ts: Some(1_000),
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        let now = 1_733_130_100_000u64;
+        // 1. Incoming ring bumps last_activity_ts
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ring-decline".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: Some("BDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now,
+            sender_ts_ms: Some(now),
+            lifetime_ms: 60_000,
+            now_ms: now,
+        });
+        assert!(state.incoming_call.is_some());
+        assert_eq!(state.rooms[0].last_activity_ts, Some(now));
+
+        // 2. Callee clicks [DECLINE] -> clears incoming_call, emits SendCallDecline, adds Declined notice
+        let dec_out = state.reduce_command(CoreCommand::DeclineIncomingCall {
+            room_id: "!dm:hs".to_owned(),
+            notification_event_id: "$ring-decline".to_owned(),
+        });
+        assert!(state.incoming_call.is_none());
+        assert!(dec_out.effects.contains(&BackendEffect::SendCallDecline {
+            room_id: "!dm:hs".to_owned(),
+            notification_event_id: "$ring-decline".to_owned(),
+        }));
+        let tl = state.timelines.get("!dm:hs").expect("dm timeline");
+        assert!(tl.items.iter().any(|it| matches!(
+            &it.payload,
+            TimelinePayload::SystemCallNotice {
+                kind: CallNoticeKind::Declined,
+                notification_event_id: Some(eid),
+                ..
+            } if eid == "$ring-decline"
+        )));
+
+        // 3. Unanswered ring expiring via ExpireIncomingCall synthesizes Missed,
+        //    then inbound IncomingCallDeclined upgrades it to Declined and emits CallDeclined.
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ring-miss".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: Some("BDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now + 10_000,
+            sender_ts_ms: Some(now + 10_000),
+            lifetime_ms: 60_000,
+            now_ms: now + 10_000,
+        });
+        assert!(state.incoming_call.is_some());
+        state.reduce_command(CoreCommand::ExpireIncomingCall {
+            room_id: "!dm:hs".to_owned(),
+            notification_event_id: "$ring-miss".to_owned(),
+        });
+        assert!(state.incoming_call.is_none());
+        let missed_count = state.timelines["!dm:hs"]
+            .items
+            .iter()
+            .filter(|it| {
+                matches!(
+                    &it.payload,
+                    TimelinePayload::SystemCallNotice {
+                        kind: CallNoticeKind::Missed,
+                        notification_event_id: Some(eid),
+                        ..
+                    } if eid == "$ring-miss"
+                )
+            })
+            .count();
+        assert_eq!(missed_count, 1);
+
+        // Inbound MSC4310 decline upgrades the same notification notice to Declined and emits CoreEvent::CallDeclined
+        let inbound_dec = state.reduce_backend_event(BackendEvent::IncomingCallDeclined {
+            event_id: "$dec-ev".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_display_name: "Bob".to_owned(),
+            notification_event_id: "$ring-miss".to_owned(),
+            origin_ts_ms: now + 80_000,
+        });
+        assert!(inbound_dec.edge_events.iter().any(
+            |e| matches!(e, CoreEvent::CallDeclined { room_id, notification_event_id, .. }
+                if room_id == "!dm:hs" && notification_event_id == "$ring-miss")
+        ));
+        let matching_notices: Vec<&TimelineEventItem> = state.timelines["!dm:hs"]
+            .items
+            .iter()
+            .filter(|it| {
+                matches!(
+                    &it.payload,
+                    TimelinePayload::SystemCallNotice {
+                        notification_event_id: Some(eid),
+                        ..
+                    } if eid == "$ring-miss"
+                )
+            })
+            .collect();
+        assert_eq!(matching_notices.len(), 1);
+        assert!(matches!(
+            matching_notices[0].payload,
+            TimelinePayload::SystemCallNotice {
+                kind: CallNoticeKind::Declined,
+                ..
+            }
+        ));
+
+        // 4. Inbound MSC4310 decline while another device is still ringing dismisses incoming_call
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ring-other-dev".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: Some("BDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now + 90_000,
+            sender_ts_ms: Some(now + 90_000),
+            lifetime_ms: 60_000,
+            now_ms: now + 90_000,
+        });
+        assert!(state.incoming_call.is_some());
+        state.reduce_backend_event(BackendEvent::IncomingCallDeclined {
+            event_id: "$dec-own-other".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@alice:hs".to_owned(),
+            sender_display_name: "Alice".to_owned(),
+            notification_event_id: "$ring-other-dev".to_owned(),
+            origin_ts_ms: now + 91_000,
+        });
+        assert!(state.incoming_call.is_none());
+    }
+
+    #[test]
     fn active_typing_users_at_reads_live_and_expired_without_mutating_state() {
         use crate::state::{Duration, Instant, REMOTE_TYPING_EXPIRY_TTL};
         let mut state = AppState::empty_logged_out();
@@ -15017,6 +15654,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             })
             .collect();
         state.reduce_backend_event(BackendEvent::TopologyUpdated {
@@ -15361,6 +15999,7 @@ mod tests {
                     is_invited: true,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!dm-out:matrix.org".to_owned(),
@@ -15374,6 +16013,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -15427,6 +16067,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -15530,6 +16171,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             }],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
@@ -15598,6 +16240,7 @@ mod tests {
                     is_invited,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 }
             };
 
@@ -16765,6 +17408,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!text-b:hs".to_owned(),
@@ -16778,6 +17422,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!voice-ops:hs".to_owned(),
@@ -16791,6 +17436,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
                 RoomItem {
                     id: "!dm-bob:hs".to_owned(),
@@ -16804,6 +17450,7 @@ mod tests {
                     is_invited: false,
                     unread_count: 0,
                     active_participants: 0,
+                    last_activity_ts: None,
                 },
             ],
             space_topics: BTreeMap::new(),
@@ -16968,6 +17615,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             }]),
             ..AppState::default()
         };

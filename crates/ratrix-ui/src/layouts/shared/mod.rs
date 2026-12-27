@@ -35,12 +35,13 @@ pub use popovers::{
 };
 pub use sidebar::{
     count_direct_pending_invites, dedupe_dm_rooms_by_peer, format_dm_peer_status_notice,
-    should_show_pending_invites,
+    should_show_pending_invites, sort_dm_rooms_three_tier,
 };
 pub(crate) use sidebar::{
     format_room_label, render_pending_invites_section, render_sidebar_active_call_pill,
-    render_sidebar_nested_call_participants, render_sidebar_quick_join_button,
-    render_sidebar_quick_switcher_trigger, render_sidebar_section,
+    render_sidebar_incoming_call_badge, render_sidebar_nested_call_participants,
+    render_sidebar_quick_join_button, render_sidebar_quick_switcher_trigger,
+    render_sidebar_section,
 };
 pub use timeline_row::render_timeline_event_row;
 #[allow(unused_imports)]

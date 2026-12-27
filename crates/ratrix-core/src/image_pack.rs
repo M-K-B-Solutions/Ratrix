@@ -897,6 +897,7 @@ mod tests {
             is_invited: false,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         }];
 
         let mut room_packs = BTreeMap::new();

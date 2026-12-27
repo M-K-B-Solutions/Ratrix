@@ -387,6 +387,7 @@ pub fn classify_row_grouping_with_divider(
             TimelinePayload::Redacted
                 | TimelinePayload::UnableToDecrypt { .. }
                 | TimelinePayload::SystemPinNotice { .. }
+                | TimelinePayload::SystemCallNotice { .. }
         )
     };
 

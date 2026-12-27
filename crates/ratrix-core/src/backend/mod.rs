@@ -958,6 +958,23 @@ pub trait MatrixBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
         async { Ok(()) }
     }
+
+    fn send_call_decline(
+        &self,
+        _room_id: &str,
+        _notification_event_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Ok(()) }
+    }
+
+    fn send_call_summary(
+        &self,
+        _room_id: &str,
+        _duration_secs: u64,
+        _caller_mxid: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// Zero-network backend implementation used for offline UI tests or `--no-default-features` builds.

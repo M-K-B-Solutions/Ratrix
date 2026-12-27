@@ -2004,12 +2004,16 @@ pub fn run_app_with_updater(
                         summary,
                     } => {
                         cx.update(|cx| {
-                            let active_win = cx.global::<ForegroundCoordinator>().active_window;
-                            let window_open_and_active = active_win
-                                .and_then(|h| {
-                                    h.update(cx, |_, window, _| window.is_window_active()).ok()
-                                })
-                                .unwrap_or(false);
+                            let (active_win, in_tray) = {
+                                let coord = cx.global::<ForegroundCoordinator>();
+                                (coord.active_window, coord.in_tray)
+                            };
+                            let window_open_and_active = !in_tray
+                                && active_win
+                                    .and_then(|h| {
+                                        h.update(cx, |_, window, _| window.is_window_active()).ok()
+                                    })
+                                    .unwrap_or(false);
                             let coord = cx.global::<ForegroundCoordinator>();
                             if should_emit_desktop_notification(
                                 coord.latest_state.system.desktop_notifications,
@@ -2028,6 +2032,33 @@ pub fn run_app_with_updater(
                                     room_name: if is_dm { String::new() } else { room_name },
                                     sender,
                                     summary,
+                                });
+                            }
+                        });
+                    }
+                    CoreEvent::CallDeclined {
+                        room_id,
+                        decliner_display_name,
+                        ..
+                    } => {
+                        cx.update(|cx| {
+                            let active_window = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                if coord.outgoing_ringing_room_id.as_deref()
+                                    == Some(room_id.as_str())
+                                {
+                                    coord.outgoing_ringing_room_id = None;
+                                }
+                                sync_coordinator_ringtone(coord);
+                                coord.active_window
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_call_declined(
+                                        room_id,
+                                        decliner_display_name,
+                                        cx,
+                                    );
                                 });
                             }
                         });

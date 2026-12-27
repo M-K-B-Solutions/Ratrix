@@ -4,8 +4,9 @@ use gpui::{
     div, img, prelude::*, px, AnyElement, Context, FontWeight, ImageSource, ObjectFit, SharedString,
 };
 use ratrix_core::{
-    body_contains_room_mention, message_mentions_user, CoreCommand, DeliveryState,
-    LightboxMediaSource, RecoveryState, TimelineEventItem, TimelinePayload,
+    body_contains_room_mention, format_call_duration_mm_ss, format_display_label,
+    message_mentions_user, CallNoticeKind, CoreCommand, DeliveryState, LightboxMediaSource,
+    RecoveryState, TimelineEventItem, TimelinePayload,
 };
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
@@ -203,6 +204,148 @@ pub(super) fn render_timeline_event_row_inner(
         && !msg.event_id.trim().is_empty();
 
     let is_ignored_sender = shell.state().is_user_ignored(&msg.sender);
+    if let TimelinePayload::SystemCallNotice {
+        kind,
+        caller_mxid,
+        caller_display_name,
+        duration_secs,
+        ..
+    } = &msg.payload
+    {
+        let is_dm = shell
+            .state()
+            .rooms
+            .iter()
+            .find(|r| r.id == msg.room_id)
+            .is_some_and(|r| r.is_direct);
+        let call_active = shell.rtc_state().connection.is_active();
+        let caller_label = if caller_mxid.trim().is_empty() {
+            msg.display_sender()
+        } else {
+            format_display_label(caller_display_name.as_deref(), caller_mxid)
+        };
+        let (badge_label, headline, border_color, badge_bg, badge_border, badge_fg, show_call_back) =
+            match kind {
+                CallNoticeKind::Missed => (
+                    "MISSED",
+                    format!("MISSED CALL · {caller_label}"),
+                    semantic_rgb(semantic::WARN_BORDER),
+                    semantic_rgb(semantic::WARN_BG),
+                    semantic_rgb(semantic::WARN_BORDER),
+                    semantic_rgb(semantic::WARN_FG),
+                    is_dm,
+                ),
+                CallNoticeKind::Declined => (
+                    "DECLINED",
+                    format!("CALL DECLINED · {caller_label}"),
+                    semantic_rgb(semantic::DANGER_BORDER),
+                    semantic_rgb(semantic::DANGER_BG),
+                    semantic_rgb(semantic::DANGER_BORDER),
+                    semantic_rgb(semantic::DANGER_FG),
+                    is_dm,
+                ),
+                CallNoticeKind::Ended => {
+                    let text = match duration_secs {
+                        Some(secs) => format!("CALL ENDED · {}", format_call_duration_mm_ss(*secs)),
+                        None => "CALL ENDED".to_owned(),
+                    };
+                    (
+                        "CALL",
+                        text,
+                        mono_rgb(palette::BORDER_SUBTLE),
+                        mono_rgb(palette::BG_ELEVATED),
+                        mono_rgb(palette::BORDER_STRONG),
+                        mono_rgb(palette::TEXT_SECONDARY),
+                        false,
+                    )
+                }
+                CallNoticeKind::Cancelled => (
+                    "CANCELLED",
+                    format!("CALL CANCELLED · {caller_label}"),
+                    semantic_rgb(semantic::WARN_BORDER),
+                    semantic_rgb(semantic::WARN_BG),
+                    semantic_rgb(semantic::WARN_BORDER),
+                    semantic_rgb(semantic::WARN_FG),
+                    is_dm,
+                ),
+            };
+        let callback_room_id = msg.room_id.clone();
+        let ts = msg.formatted_time.clone();
+        return div()
+            .id(SharedString::from(format!("call-notice-{}", msg.event_id)))
+            .w_full()
+            .px(px(spacing::SPACE_4))
+            .py(px(spacing::SPACE_1))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(spacing::SPACE_2))
+            .bg(mono_rgb(palette::BG_BASE))
+            .border_l_2()
+            .border_color(border_color)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(spacing::SPACE_1))
+                            .rounded(px(2.0))
+                            .bg(badge_bg)
+                            .border_1()
+                            .border_color(badge_border)
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(badge_fg)
+                            .child(badge_label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(headline)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_2))
+                    .when(show_call_back && !call_active, |el| {
+                        el.child(
+                            mono_cta_button(
+                                SharedString::from(format!("call-back-btn-{}", msg.event_id)),
+                                "[CALL BACK]",
+                                true,
+                            )
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    this.join_call_in_room(callback_room_id.clone());
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(ts)),
+                    ),
+            )
+            .into_any_element();
+    }
     if let TimelinePayload::SystemPinNotice { target_event_id } = &msg.payload {
         let jump_room = msg.room_id.clone();
         let jump_ev = target_event_id.clone();
@@ -939,7 +1082,9 @@ pub(super) fn render_timeline_event_row_inner(
                     })
                     .into_any_element()
             }
-            TimelinePayload::SystemPinNotice { .. } => div().into_any_element(),
+            TimelinePayload::SystemPinNotice { .. } | TimelinePayload::SystemCallNotice { .. } => {
+                div().into_any_element()
+            }
             TimelinePayload::Redacted => div()
                 .font_family(typography::FONT_TABULAR_MONO)
                 .text_size(px(typography::TEXT_XS))
@@ -2043,7 +2188,7 @@ mod mention_highlight_tests {
         );
 
         // System pin notices never highlight.
-        let mut pin_notice = direct_mxid;
+        let mut pin_notice = direct_mxid.clone();
         pin_notice.payload = TimelinePayload::SystemPinNotice {
             target_event_id: "$target".to_owned(),
         };
@@ -2056,5 +2201,32 @@ mod mention_highlight_tests {
             ),
             MentionRowHighlight::None
         );
+
+        // System call notices (Missed / Declined / Ended) never trigger mention highlights.
+        for (kind, duration_secs) in [
+            (ratrix_core::CallNoticeKind::Missed, None),
+            (ratrix_core::CallNoticeKind::Declined, None),
+            (ratrix_core::CallNoticeKind::Ended, Some(252)),
+        ] {
+            let mut call_notice = direct_mxid.clone();
+            call_notice.payload = TimelinePayload::SystemCallNotice {
+                kind,
+                caller_mxid: "@bob:hs".to_owned(),
+                caller_display_name: Some("Bob".to_owned()),
+                duration_secs,
+                notification_event_id: Some("$ring1".to_owned()),
+            };
+            assert_eq!(
+                classify_timeline_mention_highlight(
+                    &call_notice,
+                    Some("@alice:hs"),
+                    Some("Alice"),
+                    true
+                ),
+                MentionRowHighlight::None
+            );
+        }
+        assert_eq!(ratrix_core::format_call_duration_mm_ss(252), "04:12");
+        assert_eq!(ratrix_core::format_call_duration_mm_ss(5), "00:05");
     }
 }

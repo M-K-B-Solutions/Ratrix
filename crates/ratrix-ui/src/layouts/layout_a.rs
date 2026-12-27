@@ -20,9 +20,10 @@ use crate::{
     layouts::shared::{
         count_direct_pending_invites, dedupe_dm_rooms_by_peer, format_room_label,
         render_bottom_user_bar, render_pending_invites_section, render_room_chat_pane,
-        render_sidebar_active_call_pill, render_sidebar_nested_call_participants,
-        render_sidebar_quick_join_button, render_sidebar_quick_switcher_trigger,
-        render_sidebar_section, CallUiVisibility,
+        render_sidebar_active_call_pill, render_sidebar_incoming_call_badge,
+        render_sidebar_nested_call_participants, render_sidebar_quick_join_button,
+        render_sidebar_quick_switcher_trigger, render_sidebar_section, sort_dm_rooms_three_tier,
+        CallUiVisibility,
     },
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
@@ -244,16 +245,27 @@ pub fn render_layout_a(
         .iter()
         .map(|inv| inv.room_id.as_str())
         .collect();
-    let active_space_rooms = dedupe_dm_rooms_by_peer(
-        ordered_rooms_for_space(
-            &active_space_id,
-            state.active_space(),
-            &state.rooms,
-            is_dm_view,
-        )
-        .into_iter()
-        .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str()))),
-        &state.dm_peer_statuses,
+    let active_space_rooms = sort_dm_rooms_three_tier(
+        dedupe_dm_rooms_by_peer(
+            ordered_rooms_for_space(
+                &active_space_id,
+                state.active_space(),
+                &state.rooms,
+                is_dm_view,
+            )
+            .into_iter()
+            .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str()))),
+            &state.dm_peer_statuses,
+        ),
+        state.incoming_call.as_ref(),
+        |rid| {
+            let live = state.active_call_member_count_at(rid, now_ms);
+            if call_active && active_call_room_id.as_deref() == Some(rid) {
+                live.max(1)
+            } else {
+                live
+            }
+        },
     )
     .into_iter();
 
@@ -327,12 +339,17 @@ pub fn render_layout_a(
                                     cx,
                                 )
                             } else {
+                                let has_incoming_ring = state
+                                    .incoming_call
+                                    .as_ref()
+                                    .is_some_and(|inc| inc.room_id == room.id);
                                 render_text_room_row(
                                     shell,
                                     room,
                                     &active_room_id,
                                     is_muted,
                                     has_draft,
+                                    has_incoming_ring,
                                     call_active,
                                     active_call_room_id.as_deref(),
                                     live_call_count,
@@ -875,6 +892,7 @@ fn render_text_room_row(
     active_room_id: &str,
     is_muted: bool,
     has_draft: bool,
+    has_incoming_ring: bool,
     call_active: bool,
     active_call_room_id: Option<&str>,
     live_call_count: usize,
@@ -997,12 +1015,16 @@ fn render_text_room_row(
                             .child("[DRAFT]"),
                     )
                 })
-                .when(live_call_count > 0, |meta| {
+                .when(has_incoming_ring, |meta| {
+                    meta.child(render_sidebar_incoming_call_badge())
+                })
+                .when(!has_incoming_ring && live_call_count > 0, |meta| {
                     meta.child(render_sidebar_active_call_pill(live_call_count))
                 })
-                .when(live_call_count > 0 && !call_active, |meta| {
-                    meta.child(render_sidebar_quick_join_button("layout-a", &room.id, cx))
-                })
+                .when(
+                    !has_incoming_ring && live_call_count > 0 && !call_active,
+                    |meta| meta.child(render_sidebar_quick_join_button("layout-a", &room.id, cx)),
+                )
                 .when(is_muted, |meta| {
                     meta.child(
                         div()
@@ -1332,6 +1354,7 @@ mod tests {
             is_invited,
             unread_count: 0,
             active_participants: 0,
+            last_activity_ts: None,
         }
     }
 

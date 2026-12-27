@@ -677,6 +677,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "!zeta:hs".to_owned(),
@@ -690,6 +691,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
             RoomItem {
                 id: "!unordered:hs".to_owned(),
@@ -703,6 +705,7 @@ mod tests {
                 is_invited: false,
                 unread_count: 0,
                 active_participants: 0,
+                last_activity_ts: None,
             },
         ];
         let mut orders = BTreeMap::new();
