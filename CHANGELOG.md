@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-27
+
+DM/Room pinned events hydration and clickable notices, permission-gated voice call moderation with mid-call enforcement, and full `@` mention parity with unified fuzzy people search.
+
+### Added
+- **DM/Room Pinned Events & Clickable Notices (`d114e9a`):** Added `m.room.pinned_events` to Sliding Sync `required_state`, added pending/error UX for pin/unpin operations, and rendered clickable `@user pinned a message` timeline notices with scroll/backfill jump.
+- **Permission-Gated Voice Call Moderation (`b2f337d`):** Added Room v12+-aware `[MUTE IN CALL]` / `[UNMUTE IN CALL]` and `[DISCONNECT]` controls in call participant menus (voice-channel kick or power-level drop below `call.member`) plus immediate mid-call `ratrix-rtc` enforcement on Leave/Ban, PL drops, and PL recovery.
+- **Full `@` Mentions & Unified Fuzzy People Search (`4eaa1fd`, `580e8b8`):** Added instant DM peer seeding, thread `@` autocomplete, `@room` power-level gating, outbound HTML `matrix.to` pills and `m.mentions` on sends/edits, clickable monochrome inbound mention pills with self/`@room` row highlights, and a shared debounced local-fuzzy + `/user_directory/search` people picker across Start DM, Space Invite, and Room Create/Invite (with logout debounce cancellation).
+
 ## [0.4.12] - 2026-12-26
 
 Close-to-tray and post-call resource reclamation, in-app Linux standalone & AppImage updater with deferred restart, Space management overhaul, Element-parity moderation and security controls, universal avatar converter and real `mxc://` avatar rendering, and Discord-style active call presence.
