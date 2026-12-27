@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-27
+
+48 kHz harmonic call and UI cue sounds with audio preferences, MSC4075 + MSC4310 DM ringing with top-of-DM promotion and call history cards, and an automated 13-phase performance harness with hardened regression gates.
+
+### Added
+- **48 kHz Harmonic Call & UI Cue Sounds (`2f5e86a`):** Synthesized 48 kHz stereo cues for participant join/leave (with 1.5 s join-burst suppression and deafen-awareness), local mute/unmute and deafen/undeafen feedback, modern harmonic incoming/outgoing ringtones, and a monochrome **Call & UI Sounds** section in Settings → Audio with volume, toggles, and `[TEST]` buttons.
+- **DM Ringing (MSC4075 + MSC4310), Top-of-DM Promotion & Call History Cards (`e7d058d`, `b47504a`):** Added `org.matrix.msc4310.rtc.decline` round-trip (stopping caller ringback and dismissing callee's other devices), OS desktop notifications for incoming rings when unfocused or in tray, hide-to-tray outgoing ringback handoff, 3-tier DM hop-to-top sorting (incoming ring → active call → recency) with `INCOMING CALL` badge, and monochrome `MISSED CALL` / `CALL DECLINED` / `CALL ENDED · MM:SS` timeline cards with `[CALL BACK]`.
+- **Automated 13-Phase Performance Harness & Hardened Regression Gates (`69ea33b`, `24f5493`, `92a3c4d`, `2b43ee0`):** Added opt-in `RATRIX_PERF_CONTROL_FILE` JSONL bridge, `in_tray` telemetry, smoothed synthetic `1920x1080@60` capture (preserving full 1080p60 resolution), hands-free `perf_baseline.py --auto` mode with `closed_to_tray` / `reopened_from_tray` phases, backward-compatible `--compare`, hardened `--fail-on-regression` gates (`pss_mb`, `private_dirty_mb`, `heap_plus_anon_mb`, `closed_to_tray` VRAM teardown, Linux shared-mapping RSS noise downgrade), and codified anti-leak invariants in `AGENTS.md`.
+
 ## [0.4.13] - 2026-12-27
 
 DM/Room pinned events hydration and clickable notices, permission-gated voice call moderation with mid-call enforcement, and full `@` mention parity with unified fuzzy people search.
@@ -509,7 +518,9 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.12...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.14...HEAD
+[0.4.14]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.13...v0.4.14
+[0.4.13]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.12...v0.4.13
 [0.4.12]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.11...v0.4.12
 [0.4.11]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.10...v0.4.11
 [0.4.10]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.9...v0.4.10

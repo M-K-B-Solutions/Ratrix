@@ -4,11 +4,11 @@
 ; all-users override dialog (Program Files). Overridable via iscc /D flags from CI.
 
 #ifndef RatrixVersion
-  #define RatrixVersion "0.4.12"
+  #define RatrixVersion "0.4.14"
 #endif
 
 #ifndef RatrixVersionNumeric
-  #define RatrixVersionNumeric "0.4.12.0"
+  #define RatrixVersionNumeric "0.4.14.0"
 #endif
 
 #ifndef RatrixTag
