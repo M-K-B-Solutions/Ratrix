@@ -109,12 +109,22 @@ DEFAULT_THRESHOLDS: Dict[str, Any] = {
     "private_dirty_abs_warn_mb": 7.5,
     "private_dirty_pct_reg": 15.0,
     "private_dirty_pct_warn": 7.5,
+    "pss_abs_reg_mb": 25.0,
+    "pss_abs_warn_mb": 15.0,
+    "pss_pct_reg": 15.0,
+    "pss_pct_warn": 10.0,
     "heap_abs_reg_mb": 15.0,
     "heap_abs_warn_mb": 7.5,
     "anon_abs_reg_mb": 15.0,
     "anon_abs_warn_mb": 7.5,
+    "heap_plus_anon_abs_reg_mb": 20.0,
+    "heap_plus_anon_abs_warn_mb": 10.0,
+    "heap_plus_anon_pct_reg": 25.0,
+    "heap_plus_anon_pct_warn": 15.0,
     "vram_abs_reg_mb": 20.0,
     "vram_abs_warn_mb": 10.0,
+    "tray_vram_max_reg_mb": 5.0,
+    "shared_mapping_rss_ratio": 0.70,
     "threads_reg": 3,
     "threads_warn": 1,
     "fds_reg": 10,
@@ -2207,6 +2217,28 @@ def _classify_threshold(
     return "PASS"
 
 
+def _classify_and_threshold(
+    delta: float,
+    reg_abs: float,
+    warn_abs: float,
+    base: Optional[float] = None,
+    reg_pct: Optional[float] = None,
+    warn_pct: Optional[float] = None,
+) -> str:
+    if base is not None and base > 0 and reg_pct is not None and warn_pct is not None:
+        pct = (delta / base) * 100.0
+        if delta > reg_abs and pct > reg_pct:
+            return "REGRESSION"
+        if delta > warn_abs and pct > warn_pct:
+            return "WARN"
+        return "PASS"
+    if delta > reg_abs:
+        return "REGRESSION"
+    if delta > warn_abs:
+        return "WARN"
+    return "PASS"
+
+
 def _nested_get(phase: Optional[Dict[str, Any]], metric: str, stat: str) -> Optional[float]:
     if not phase or phase.get("status") != "completed":
         return None
@@ -2278,6 +2310,10 @@ def compare_reports(
         c_pss: Optional[float],
         b_pss_file: Optional[float],
         c_pss_file: Optional[float],
+        b_shared_clean: Optional[float] = None,
+        c_shared_clean: Optional[float] = None,
+        b_file_pmd: Optional[float] = None,
+        c_file_pmd: Optional[float] = None,
     ) -> None:
         # Preserve strict RSS regression behavior whenever either report lacks smaps_rollup
         # PSS / Pss_File fields (e.g., legacy v0.4.2.json baselines).
@@ -2289,10 +2325,46 @@ def compare_reports(
         )
         if non_rss_regressed:
             return
+        pss_row = next(
+            (r for r in section_rows if r["metric"] in ("pss_mb.end", "pss_mb")),
+            None,
+        )
+        pd_row = next(
+            (r for r in section_rows if r["metric"] in ("private_dirty_mb.end", "private_dirty_mb")),
+            None,
+        )
+        pss_is_pass = pss_row is not None and pss_row["status"] == "PASS"
+        pd_is_pass = pd_row is not None and pd_row["status"] == "PASS"
+        shared_clean_delta = (
+            float(c_shared_clean) - float(b_shared_clean)
+            if (b_shared_clean is not None and c_shared_clean is not None)
+            else None
+        )
+        file_pmd_delta = (
+            float(c_file_pmd) - float(b_file_pmd)
+            if (b_file_pmd is not None and c_file_pmd is not None)
+            else None
+        )
+        has_shared_fields = shared_clean_delta is not None or file_pmd_delta is not None
+        shared_mapping_delta = (
+            (shared_clean_delta if shared_clean_delta is not None else 0.0)
+            + (file_pmd_delta if file_pmd_delta is not None else 0.0)
+        )
+        shared_ratio = float(th.get("shared_mapping_rss_ratio", 0.70))
+        if has_shared_fields and pss_is_pass and pd_is_pass and shared_mapping_delta > 0:
+            for r in section_rows:
+                if r["status"] != "REGRESSION" or not r["metric"].startswith("rss_mb"):
+                    continue
+                if r["delta"] is None or float(r["delta"]) <= 0:
+                    continue
+                if shared_mapping_delta >= shared_ratio * float(r["delta"]):
+                    r["status"] = "INFO"
+                    r["note"] = "shared-mapping-noise"
+
         pss_delta = float(c_pss) - float(b_pss)
         pss_pct = ((pss_delta / float(b_pss)) * 100.0) if float(b_pss) > 0 else 0.0
-        pss_reg = pss_delta > float(th["rss_abs_reg_mb"]) and (
-            float(b_pss) <= 0 or pss_pct > float(th["rss_pct_reg"])
+        pss_reg = pss_delta > float(th["pss_abs_reg_mb"]) and (
+            float(b_pss) <= 0 or pss_pct > float(th["pss_pct_reg"])
         )
         if pss_reg:
             return
@@ -2308,6 +2380,16 @@ def compare_reports(
             if pss_file_delta >= excess_rss:
                 r["status"] = "WARN"
                 r["note"] = "file-cache-only"
+
+    gpu_active_before_tray = False
+    for _pre_spec in PHASES:
+        if _pre_spec.name == "closed_to_tray":
+            break
+        _pre_p = cur_phases.get(_pre_spec.name)
+        if isinstance(_pre_p, dict) and _pre_p.get("vram_source"):
+            gpu_active_before_tray = True
+            break
+    tray_vram_max_reg_mb = float(th["tray_vram_max_reg_mb"])
 
     for spec in PHASES:
         bp = base_phases.get(spec.name)
@@ -2334,6 +2416,18 @@ def compare_reports(
                         "N/A",
                         note="missing-in-base",
                     )
+                    if spec.name == "closed_to_tray" and gpu_active_before_tray:
+                        c_vram_max = _nested_get(cp, "vram_mb", "max")
+                        if c_vram_max is not None and float(c_vram_max) > tray_vram_max_reg_mb:
+                            add_row(
+                                spec.name,
+                                "vram_mb.max",
+                                "MB",
+                                None,
+                                c_vram_max,
+                                "REGRESSION",
+                                note="tray-vram-not-released",
+                            )
             continue
         if spec.is_shutdown:
             b_ms = bp.get("shutdown_ms")
@@ -2425,18 +2519,72 @@ def compare_reports(
         for metric_key, stat, unit, classifier in phase_metrics:
             bv = _nested_get(bp, metric_key, stat)
             cv = _nested_get(cp, metric_key, stat)
-            st = "N/A" if (bv is None or cv is None) else classifier(float(bv), float(cv))
-            phase_rows.append(add_row(spec.name, f"{metric_key}.{stat}", unit, bv, cv, st))
+            note: Optional[str] = None
+            if (
+                spec.name == "closed_to_tray"
+                and metric_key == "vram_mb"
+                and stat == "max"
+                and gpu_active_before_tray
+                and cv is not None
+                and float(cv) > tray_vram_max_reg_mb
+            ):
+                st = "REGRESSION"
+                note = "tray-vram-not-released"
+            elif bv is None or cv is None:
+                st = "N/A"
+            else:
+                st = classifier(float(bv), float(cv))
+            phase_rows.append(add_row(spec.name, f"{metric_key}.{stat}", unit, bv, cv, st, note=note))
+
+        # Promoted gated memory metrics (AND semantics for abs + pct).
+        b_pss_end = _nested_get(bp, "pss_mb", "end")
+        c_pss_end = _nested_get(cp, "pss_mb", "end")
+        pss_st = (
+            "N/A"
+            if (b_pss_end is None or c_pss_end is None)
+            else _classify_and_threshold(
+                float(c_pss_end) - float(b_pss_end),
+                float(th["pss_abs_reg_mb"]),
+                float(th["pss_abs_warn_mb"]),
+                base=float(b_pss_end),
+                reg_pct=float(th["pss_pct_reg"]),
+                warn_pct=float(th["pss_pct_warn"]),
+            )
+        )
+        phase_rows.append(add_row(spec.name, "pss_mb.end", "MB", b_pss_end, c_pss_end, pss_st))
+
+        b_hpa = _phase_heap_plus_anon_mb(bp)
+        c_hpa = _phase_heap_plus_anon_mb(cp)
+        hpa_st = (
+            "N/A"
+            if (b_hpa is None or c_hpa is None)
+            else _classify_and_threshold(
+                float(c_hpa) - float(b_hpa),
+                float(th["heap_plus_anon_abs_reg_mb"]),
+                float(th["heap_plus_anon_abs_warn_mb"]),
+                base=float(b_hpa),
+                reg_pct=float(th["heap_plus_anon_pct_reg"]),
+                warn_pct=float(th["heap_plus_anon_pct_warn"]),
+            )
+        )
+        phase_rows.append(add_row(spec.name, "heap_plus_anon_mb", "MB", b_hpa, c_hpa, hpa_st))
+
         _maybe_downgrade_file_cache_rss(
             phase_rows,
-            _nested_get(bp, "pss_mb", "end"),
-            _nested_get(cp, "pss_mb", "end"),
+            b_pss_end,
+            c_pss_end,
             _nested_get(bp, "pss_file_mb", "end"),
             _nested_get(cp, "pss_file_mb", "end"),
+            _nested_get(bp, "shared_clean_mb", "end"),
+            _nested_get(cp, "shared_clean_mb", "end"),
+            _nested_get(bp, "file_pmd_mapped_mb", "end"),
+            _nested_get(cp, "file_pmd_mapped_mb", "end"),
         )
 
-        # Informational smaps_rollup & diagnostic rows (never trigger WARN/REGRESSION).
+        # Informational smaps_rollup diagnostic rows (never trigger WARN/REGRESSION).
         for info_key in SMAPS_ROLLUP_EXTRA_KEYS:
+            if info_key == "pss_mb":
+                continue
             bv = _nested_get(bp, info_key, "end")
             cv = _nested_get(cp, info_key, "end")
             add_row(
@@ -2447,16 +2595,6 @@ def compare_reports(
                 cv,
                 "N/A" if (bv is None or cv is None) else "INFO",
             )
-        b_hpa = _phase_heap_plus_anon_mb(bp)
-        c_hpa = _phase_heap_plus_anon_mb(cp)
-        add_row(
-            spec.name,
-            "heap_plus_anon_mb",
-            "MB",
-            b_hpa,
-            c_hpa,
-            "N/A" if (b_hpa is None or c_hpa is None) else "INFO",
-        )
 
     base_deltas = base.get("recovery_deltas") or {}
     cur_deltas = current.get("recovery_deltas") or {}
@@ -2486,15 +2624,54 @@ def compare_reports(
             else:
                 st = _classify_threshold(float(cv) - float(bv), float(th[reg_k]), float(th[warn_k]))
             delta_rows.append(add_row(f"delta:{delta_name}", key, unit, bv, cv, st))
+        # Promoted gated memory metrics on recovery deltas.
+        b_pss_d = bd.get("pss_mb")
+        c_pss_d = cd.get("pss_mb")
+        pss_d_st = (
+            "N/A"
+            if (b_pss_d is None or c_pss_d is None)
+            else _classify_and_threshold(
+                float(c_pss_d) - float(b_pss_d),
+                float(th["pss_abs_reg_mb"]),
+                float(th["pss_abs_warn_mb"]),
+                base=float(b_pss_d),
+                reg_pct=float(th["pss_pct_reg"]),
+                warn_pct=float(th["pss_pct_warn"]),
+            )
+        )
+        delta_rows.append(add_row(f"delta:{delta_name}", "pss_mb", "MB", b_pss_d, c_pss_d, pss_d_st))
+
+        b_hpa = _sum_opt(bd.get("heap_mb"), bd.get("anon_mb"))
+        c_hpa = _sum_opt(cd.get("heap_mb"), cd.get("anon_mb"))
+        hpa_d_st = (
+            "N/A"
+            if (b_hpa is None or c_hpa is None)
+            else _classify_and_threshold(
+                float(c_hpa) - float(b_hpa),
+                float(th["heap_plus_anon_abs_reg_mb"]),
+                float(th["heap_plus_anon_abs_warn_mb"]),
+                base=float(b_hpa),
+                reg_pct=float(th["heap_plus_anon_pct_reg"]),
+                warn_pct=float(th["heap_plus_anon_pct_warn"]),
+            )
+        )
+        delta_rows.append(add_row(f"delta:{delta_name}", "heap_plus_anon_mb", "MB", b_hpa, c_hpa, hpa_d_st))
+
         _maybe_downgrade_file_cache_rss(
             delta_rows,
-            bd.get("pss_mb"),
-            cd.get("pss_mb"),
+            b_pss_d,
+            c_pss_d,
             bd.get("pss_file_mb"),
             cd.get("pss_file_mb"),
+            bd.get("shared_clean_mb"),
+            cd.get("shared_clean_mb"),
+            bd.get("file_pmd_mapped_mb"),
+            cd.get("file_pmd_mapped_mb"),
         )
 
         for info_key in SMAPS_ROLLUP_EXTRA_KEYS:
+            if info_key == "pss_mb":
+                continue
             bv = bd.get(info_key)
             cv = cd.get(info_key)
             add_row(
@@ -2505,16 +2682,6 @@ def compare_reports(
                 cv,
                 "N/A" if (bv is None or cv is None) else "INFO",
             )
-        b_hpa = _sum_opt(bd.get("heap_mb"), bd.get("anon_mb"))
-        c_hpa = _sum_opt(cd.get("heap_mb"), cd.get("anon_mb"))
-        add_row(
-            f"delta:{delta_name}",
-            "heap_plus_anon_mb",
-            "MB",
-            b_hpa,
-            c_hpa,
-            "N/A" if (b_hpa is None or c_hpa is None) else "INFO",
-        )
 
     regressions = [r for r in rows if r["status"] == "REGRESSION"]
     warnings = [r for r in rows if r["status"] == "WARN"]
@@ -2577,13 +2744,19 @@ def format_comparison_markdown(diff: Dict[str, Any]) -> str:
     lines.extend([
         "",
         "Default regression thresholds: "
-        f"RSS `> +{th['rss_pct_reg']:.0f}%` or `> +{th['rss_abs_reg_mb']:.0f} MB`, "
+        f"RSS `> +{th['rss_pct_reg']:.0f}%` or `> +{th['rss_abs_reg_mb']:.0f} MB` "
+        "(downgraded to `INFO` as `shared-mapping-noise` when `shared_clean_mb` + `file_pmd_mapped_mb` "
+        f"delta >= {th['shared_mapping_rss_ratio'] * 100:.0f}% of RSS delta while `pss_mb` and `private_dirty_mb` are `PASS`), "
+        f"PSS `> +{th['pss_pct_reg']:.0f}%` and `> +{th['pss_abs_reg_mb']:.0f} MB` "
+        f"(WARN `> +{th['pss_pct_warn']:.0f}%` and `> +{th['pss_abs_warn_mb']:.0f} MB`), "
+        f"`heap_plus_anon_mb` `> +{th['heap_plus_anon_pct_reg']:.0f}%` and `> +{th['heap_plus_anon_abs_reg_mb']:.0f} MB` "
+        f"(WARN `> +{th['heap_plus_anon_pct_warn']:.0f}%` and `> +{th['heap_plus_anon_abs_warn_mb']:.0f} MB`), "
         f"Private_Dirty `> +{th['private_dirty_abs_reg_mb']:.0f} MB` (or `> +{th['private_dirty_pct_reg']:.0f}%` on phases), "
-        f"VRAM `> +{th['vram_abs_reg_mb']:.0f} MB`, "
+        f"VRAM `> +{th['vram_abs_reg_mb']:.0f} MB` (tray teardown `closed_to_tray` `vram_mb.max > {th['tray_vram_max_reg_mb']:.1f} MB` -> `REGRESSION`), "
         f"Threads `> +{th['threads_reg']}`, "
         f"Idle CPU `> +{th['cpu_idle_reg_pp']:.1f}%`, "
         f"Shutdown `> {th['shutdown_budget_ms']:.0f} ms`. "
-        "`INFO` rows (`smaps_rollup` breakdown & `heap_plus_anon_mb`) are informational only "
+        "Remaining `INFO` rows (`smaps_rollup` sub-fields) are informational only "
         "and show `N/A` when absent in older baselines.",
     ])
     return "\n".join(lines) + "\n"
@@ -4072,13 +4245,13 @@ def run_self_test() -> int:
         True,
     )
     check(
-        "compat diff vs v0.4.2: heap_plus_anon_mb row is INFO with 65.0 MB",
+        "compat diff vs v0.4.2: heap_plus_anon_mb row is gated PASS with 65.0 MB",
         lambda: next(
             (r["base"], r["current"], r["status"])
             for r in diff_compat["rows"]
             if r["section"] == "logged_in_idle" and r["metric"] == "heap_plus_anon_mb"
         ),
-        (65.0, 65.0, "INFO"),
+        (65.0, 65.0, "PASS"),
     )
     check(
         "compat diff markdown surfaces smaps_rollup and heap_plus_anon_mb",
@@ -4092,7 +4265,7 @@ def run_self_test() -> int:
                 "`file_pmd_mapped_mb.end`",
                 "`anon_huge_pages_mb.end`",
                 "`heap_plus_anon_mb`",
-                "| INFO |",
+                "| PASS |",
                 "| N/A |",
             )
         ),

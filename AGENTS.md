@@ -27,6 +27,16 @@ Full specification reference: `@docs/SPEC.md`
    - Before writing code for a new module, briefly explain why the structs, traits, and channels are designed that way.
    - Every pure-logic module (state reducers, MSC2545 parser, MSC4577 rate limiter, encoder validation, cache policy) must ship with unit tests.
 
+## Performance & Resource-Leak Prevention Invariants
+
+Every future slice and PR MUST enforce:
+1. **Bounded caches only:** Explicit max entries/bytes on every in-memory cache, `cx.drop_image(...)` on every evicted `Arc<RenderImage>`, and a deterministic eviction unit test.
+2. **Single-owner task/timer cancellation:** Store every Tokio task, ringtone loop, or debounce timer in an explicit handle (`JoinHandle` / `AbortHandle` / cancellation token) and cancel it on logout, room switch, call end, and tray hide.
+3. **Zero per-event OS handles:** Never open per-cue PipeWire/WASAPI streams or allocate per-frame GPU resources; wrap all OS media handles in RAII drop guards.
+4. **Day-1 `close_to_tray` teardown hook:** Any new texture, canvas, or audio buffer subsystem must release its resources in the tray-hide teardown path (`closed_to_tray` `vram_mb.max <= 5.0 MB`).
+5. **Mandatory pre-merge hands-free perf gate:** Run `python3 scripts/perf_baseline.py --auto --sample-seconds 5 --settle-seconds 3 --compare <latest-baseline> --fail-on-regression` on `integrate/vX.Y.Z` before fast-forwarding `main`.
+6. **Gate on real memory, not shared-mapping noise:** Raw `rss_mb` spikes driven by kernel shared/file hugepages (`shared_clean_mb` + `file_pmd_mapped_mb` >= 70% of RSS delta with `pss_mb` and `private_dirty_mb` passing) are downgraded to `INFO` (`shared-mapping-noise`); real `pss_mb`, `private_dirty_mb`, `heap_plus_anon_mb`, VRAM, FD, and thread regressions fail hard.
+
 ## Mandatory "Test or Build a Tool" Rule
 
 - **Bug Fixes:** Whenever fixing a bug that is not already covered by an automated check, you MUST add a deterministic regression test that **fails without the fix and passes with it**.

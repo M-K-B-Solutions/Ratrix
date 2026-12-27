@@ -309,6 +309,146 @@ class TestBackwardCompatibleCompare(unittest.TestCase):
                 rc = pb.run_diff(str(bp), str(cp), fail_on_regression=True)
             self.assertEqual(rc, 0)
 
+    def test_shared_mapping_rss_downgrades_to_info_and_passes(self) -> None:
+        base = pb._make_synthetic_report("v0.4.13", idle_rss=200.0)
+        p_base = base["phases"]["logged_in_idle"]
+        p_base["pss_mb"] = {"avg": 130.0, "max": 131.0, "end": 130.0}
+        p_base["private_dirty_mb"] = {"avg": 60.0, "max": 60.0, "end": 60.0}
+        p_base["pss_file_mb"] = {"end": 25.0}
+        p_base["shared_clean_mb"] = {"end": 40.0}
+        p_base["file_pmd_mapped_mb"] = {"end": 8.0}
+
+        cur = pb._make_synthetic_report("v0.4.14", idle_rss=240.0)
+        p_cur = cur["phases"]["logged_in_idle"]
+        p_cur["pss_mb"] = {"avg": 135.0, "max": 136.0, "end": 135.0}
+        p_cur["private_dirty_mb"] = {"avg": 61.0, "max": 61.0, "end": 61.0}
+        p_cur["pss_file_mb"] = {"end": 28.0}
+        p_cur["shared_clean_mb"] = {"end": 62.0}
+        p_cur["file_pmd_mapped_mb"] = {"end": 18.0}
+
+        diff = pb.compare_reports(base, cur)
+        self.assertEqual(diff["overall"], "PASS")
+        self.assertEqual(diff["regression_count"], 0)
+        for stat in ("avg", "max", "end"):
+            row = next(
+                r for r in diff["rows"]
+                if r["section"] == "logged_in_idle" and r["metric"] == f"rss_mb.{stat}"
+            )
+            self.assertEqual(row["status"], "INFO")
+            self.assertEqual(row.get("note"), "shared-mapping-noise")
+
+        with tempfile.TemporaryDirectory(prefix="ratrix-shm-test-") as td:
+            bp = Path(td) / "base.json"
+            cp = Path(td) / "cur.json"
+            bp.write_text(pb.serialize_report(base), encoding="utf-8")
+            cp.write_text(pb.serialize_report(cur), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = pb.run_diff(str(bp), str(cp), fail_on_regression=True)
+            self.assertEqual(rc, 0)
+
+    def test_real_pss_private_dirty_and_heap_plus_anon_fail_gate(self) -> None:
+        base = pb._make_synthetic_report("v0.4.13", idle_rss=200.0)
+        p_base = base["phases"]["logged_in_idle"]
+        p_base["pss_mb"] = {"avg": 130.0, "max": 131.0, "end": 130.0}
+        p_base["private_dirty_mb"] = {"avg": 60.0, "max": 60.0, "end": 60.0}
+        p_base["heap_mb"] = {"avg": 30.0, "max": 30.0, "end": 30.0}
+        p_base["anon_mb"] = {"avg": 35.0, "max": 35.0, "end": 35.0}
+        p_base["shared_clean_mb"] = {"end": 40.0}
+        p_base["file_pmd_mapped_mb"] = {"end": 8.0}
+
+        # 1. Real PSS regression (> +15% AND > +25 MB).
+        cur_pss = pb._make_synthetic_report("v0.4.14-pss", idle_rss=240.0)
+        cur_pss["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 160.0, "max": 161.0, "end": 160.0}
+        cur_pss["phases"]["logged_in_idle"]["shared_clean_mb"] = {"end": 75.0}
+        diff_pss = pb.compare_reports(base, cur_pss)
+        pss_row = next(
+            r for r in diff_pss["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "pss_mb.end"
+        )
+        self.assertEqual(pss_row["status"], "REGRESSION")
+        self.assertEqual(diff_pss["overall"], "REGRESSION")
+
+        # 2. Real private_dirty_mb regression.
+        cur_pd = pb._make_synthetic_report("v0.4.14-pd", idle_rss=240.0)
+        cur_pd["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 135.0, "max": 136.0, "end": 135.0}
+        cur_pd["phases"]["logged_in_idle"]["private_dirty_mb"] = {"avg": 82.0, "max": 82.0, "end": 82.0}
+        cur_pd["phases"]["logged_in_idle"]["shared_clean_mb"] = {"end": 75.0}
+        diff_pd = pb.compare_reports(base, cur_pd)
+        pd_row = next(
+            r for r in diff_pd["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "private_dirty_mb.end"
+        )
+        self.assertEqual(pd_row["status"], "REGRESSION")
+        self.assertEqual(diff_pd["overall"], "REGRESSION")
+
+        # 3. Real heap_plus_anon_mb regression (> +25% AND > +20 MB).
+        cur_hpa = pb._make_synthetic_report("v0.4.14-hpa", idle_rss=240.0)
+        cur_hpa["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 135.0, "max": 136.0, "end": 135.0}
+        cur_hpa["phases"]["logged_in_idle"]["heap_mb"] = {"avg": 42.0, "max": 42.0, "end": 42.0}
+        cur_hpa["phases"]["logged_in_idle"]["anon_mb"] = {"avg": 45.0, "max": 45.0, "end": 45.0}
+        cur_hpa["phases"]["logged_in_idle"]["shared_clean_mb"] = {"end": 75.0}
+        diff_hpa = pb.compare_reports(base, cur_hpa)
+        hpa_row = next(
+            r for r in diff_hpa["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "heap_plus_anon_mb"
+        )
+        self.assertEqual(hpa_row["status"], "REGRESSION")
+        self.assertEqual(diff_hpa["overall"], "REGRESSION")
+
+        # Non-zero exit under --fail-on-regression.
+        with tempfile.TemporaryDirectory(prefix="ratrix-reg-test-") as td:
+            bp = Path(td) / "base.json"
+            bp.write_text(pb.serialize_report(base), encoding="utf-8")
+            for name, rep in (("pss", cur_pss), ("pd", cur_pd), ("hpa", cur_hpa)):
+                cp = Path(td) / f"{name}.json"
+                cp.write_text(pb.serialize_report(rep), encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = pb.run_diff(str(bp), str(cp), fail_on_regression=True)
+                self.assertNotEqual(rc, 0, f"expected non-zero exit for {name}")
+
+    def test_closed_to_tray_vram_teardown_guard(self) -> None:
+        # Older baseline lacking closed_to_tray.
+        base_11 = pb._make_synthetic_report("v0.4.12", idle_rss=195.0)
+        base_11["phases"].pop("closed_to_tray", None)
+        base_11["phases"].pop("reopened_from_tray", None)
+        base_11["recovery_deltas"] = pb.compute_recovery_deltas(base_11["phases"])
+
+        cur_leak = pb._make_synthetic_report("v0.4.14-vram-leak", idle_rss=195.0)
+        cur_leak["phases"]["closed_to_tray"] = pb._make_synthetic_phase(
+            rss_avg=80.0, pd_end=20.0, vram_avg=12.0, threads=14, fds=50, nv_fds=1, cpu_avg=0.1
+        )
+        cur_leak["recovery_deltas"] = pb.compute_recovery_deltas(cur_leak["phases"])
+
+        diff_leak = pb.compare_reports(base_11, cur_leak)
+        self.assertEqual(diff_leak["overall"], "REGRESSION")
+        vram_row = next(
+            r for r in diff_leak["rows"]
+            if r["section"] == "closed_to_tray" and r["metric"] == "vram_mb.max"
+        )
+        self.assertEqual(vram_row["status"], "REGRESSION")
+        self.assertEqual(vram_row.get("note"), "tray-vram-not-released")
+
+        # Baseline WITH closed_to_tray=0.0 MB: leak still triggers REGRESSION; 0.0 MB passes.
+        base_13 = pb._make_synthetic_report("v0.4.13", idle_rss=195.0)
+        base_13["phases"]["closed_to_tray"] = pb._make_synthetic_phase(
+            rss_avg=80.0, pd_end=20.0, vram_avg=0.0, threads=14, fds=50, nv_fds=0, cpu_avg=0.1
+        )
+        base_13["recovery_deltas"] = pb.compute_recovery_deltas(base_13["phases"])
+
+        cur_clean = pb._make_synthetic_report("v0.4.14-clean", idle_rss=195.0)
+        cur_clean["phases"]["closed_to_tray"] = pb._make_synthetic_phase(
+            rss_avg=80.0, pd_end=20.0, vram_avg=0.0, threads=14, fds=50, nv_fds=0, cpu_avg=0.1
+        )
+        cur_clean["recovery_deltas"] = pb.compute_recovery_deltas(cur_clean["phases"])
+
+        diff_clean = pb.compare_reports(base_13, cur_clean)
+        self.assertEqual(diff_clean["overall"], "PASS")
+        clean_row = next(
+            r for r in diff_clean["rows"]
+            if r["section"] == "closed_to_tray" and r["metric"] == "vram_mb.max"
+        )
+        self.assertEqual(clean_row["status"], "PASS")
+
 
 class TestAutoControllerEndToEnd(unittest.TestCase):
     def _run_simulated_auto(
