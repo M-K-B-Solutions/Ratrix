@@ -618,6 +618,11 @@ pub(crate) fn compute_sidebar_cache_fingerprint_with_expiry(
     if call_active {
         inputs.local_speaking.hash(&mut h);
     }
+    rtc.remote_departed_at_ms.len().hash(&mut h);
+    for (uid, ts) in &rtc.remote_departed_at_ms {
+        uid.hash(&mut h);
+        ts.hash(&mut h);
+    }
     rtc.participants.len().hash(&mut h);
     for (key, p) in &rtc.participants {
         key.hash(&mut h);
@@ -1298,10 +1303,17 @@ fn render_layout_a_sidebar_contents(
                             let live_call_count = if call_active
                                 && active_call_room_id.as_deref() == Some(room.id.as_str())
                             {
-                                participants
-                                    .len()
-                                    .max(state.active_call_member_count_at(&room.id, now_ms))
-                                    .max(1)
+                                if matches!(
+                                    rtc.connection,
+                                    crate::rtc_bridge::UiCallConnectionState::Connected
+                                ) {
+                                    participants.len().max(1)
+                                } else {
+                                    participants
+                                        .len()
+                                        .max(state.active_call_member_count_at(&room.id, now_ms))
+                                        .max(1)
+                                }
                             } else {
                                 participants
                                     .len()

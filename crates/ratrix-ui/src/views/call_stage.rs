@@ -592,6 +592,25 @@ pub fn collect_call_participants(
     out
 }
 
+/// Returns `true` when a signaling-only `ActiveCallMember` should be suppressed because
+/// LiveKit already emitted `ParticipantDisconnected` for that user in our currently
+/// connected room at `disconnected_at_ms >= member.created_ts_ms` (`origin_server_ts`).
+#[inline]
+pub fn is_signaling_member_suppressed_by_sfu_departure(
+    room_id: &str,
+    member: &ratrix_core::state::ActiveCallMember,
+    rtc: &UiRtcState,
+) -> bool {
+    if !matches!(rtc.connection, UiCallConnectionState::Connected)
+        || rtc.active_room_id.as_deref() != Some(room_id)
+    {
+        return false;
+    }
+    rtc.remote_departed_at_ms
+        .get(&member.user_id)
+        .is_some_and(|&disconnected_at_ms| member.created_ts_ms <= disconnected_at_ms)
+}
+
 /// Unified call participant projection for any room (voice, text, or DM) across Layouts A, B, and C.
 ///
 /// - When the local user is **not** connected to `room_id`'s call: projects deduplicated,
@@ -599,7 +618,8 @@ pub fn collect_call_participants(
 /// - When the local user **is** connected to `room_id`'s call: starts from live `ratrix-rtc` SFU
 ///   participant state (`is_sfu_connected = true` with speaking, mute/deaf, and `LIVE` badges)
 ///   enriched with cached avatars/display names, and merges any MatrixRTC signaling peers not yet
-///   present in the SFU without creating duplicate rows.
+///   present in the SFU without creating duplicate rows (suppressing stale signaling-only entries
+///   whose `origin_server_ts <= disconnected_at_ms` after LiveKit `ParticipantDisconnected`).
 pub fn collect_room_call_participants(
     room_id: &str,
     state: &AppState,
@@ -611,7 +631,19 @@ pub fn collect_room_call_participants(
         return Vec::new();
     }
     let own_user_id = state.auth.user_id();
-    let signaling_users = state.active_call_users_at(room_id, now_ms);
+    let signaling_users = if let Some(raw_members) = state.active_call_members.get(room_id) {
+        let filtered: Vec<ratrix_core::state::ActiveCallMember> = raw_members
+            .iter()
+            .filter(|m| {
+                m.is_live_at(now_ms)
+                    && !is_signaling_member_suppressed_by_sfu_departure(room_id, m, rtc)
+            })
+            .cloned()
+            .collect();
+        ratrix_core::state::deduplicate_active_call_users_unfiltered(&filtered)
+    } else {
+        Vec::new()
+    };
     let in_this_room_call =
         rtc.connection.is_active() && rtc.active_room_id.as_deref() == Some(room_id);
 
@@ -799,12 +831,19 @@ fn compute_call_participants_fingerprint(
             is_user_server_muted_in_room(state, active_rid, &p.user_id).hash(&mut h);
         }
     }
+    rtc.remote_departed_at_ms.len().hash(&mut h);
+    for (uid, ts) in &rtc.remote_departed_at_ms {
+        uid.hash(&mut h);
+        ts.hash(&mut h);
+    }
     state.active_call_members.len().hash(&mut h);
     for (rid, members) in &state.active_call_members {
         rid.hash(&mut h);
         for m in members {
-            if m.is_live_at(now_ms) {
+            if m.is_live_at(now_ms) && !is_signaling_member_suppressed_by_sfu_departure(rid, m, rtc)
+            {
                 m.user_id.hash(&mut h);
+                m.created_ts_ms.hash(&mut h);
                 m.display_name.hash(&mut h);
                 m.avatar_url.hash(&mut h);
                 state
@@ -1029,6 +1068,11 @@ pub fn effective_room_call_count(
     now_ms: u64,
 ) -> usize {
     let merged = collect_room_call_participants(room_id, state, rtc, false, now_ms);
+    if matches!(rtc.connection, UiCallConnectionState::Connected)
+        && rtc.active_room_id.as_deref() == Some(room_id)
+    {
+        return merged.len().max(1);
+    }
     if !merged.is_empty() {
         return merged.len();
     }
@@ -4521,5 +4565,141 @@ mod tests {
         assert!(badges2
             .iter()
             .any(|b| b.user_id.as_deref() == Some("@bob:hs") && b.is_server_muted));
+    }
+
+    #[test]
+    fn livekit_participant_disconnected_suppresses_stale_call_member_and_unsuppresses_on_newer_or_rejoin(
+    ) {
+        use std::sync::Arc;
+
+        use super::{
+            collect_room_call_participants, effective_room_call_count, RoomCallParticipantsCache,
+        };
+        use crate::rtc_bridge::UiParticipantAudio;
+
+        let now_ms = 200_000;
+        let mut app = ratrix_core::AppState::empty_logged_out();
+        app.auth = ratrix_core::AuthState::LoggedIn(ratrix_core::SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@alice:hs".to_owned(),
+            device_id: "ADEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        app.active_call_members.insert(
+            "!voice:hs".to_owned(),
+            vec![
+                ratrix_core::state::ActiveCallMember {
+                    user_id: "@alice:hs".to_owned(),
+                    device_id: "ADEV".to_owned(),
+                    created_ts_ms: 100_000,
+                    expires_ms: 1_800_000,
+                    display_name: Some("Alice".to_owned()),
+                    avatar_url: None,
+                },
+                ratrix_core::state::ActiveCallMember {
+                    user_id: "@bob:hs".to_owned(),
+                    device_id: "BDEV".to_owned(),
+                    created_ts_ms: 150_000,
+                    expires_ms: 1_800_000,
+                    display_name: Some("Bob".to_owned()),
+                    avatar_url: None,
+                },
+            ],
+        );
+
+        let mut rtc = UiRtcState {
+            connection: UiCallConnectionState::Connected,
+            active_room_id: Some("!voice:hs".to_owned()),
+            local_participant_id: Some("@alice:hs:ADEV".to_owned()),
+            ..Default::default()
+        };
+
+        // Before LiveKit departure: Bob appears as a signaling-only participant (count = 2).
+        let before = collect_room_call_participants("!voice:hs", &app, &rtc, false, now_ms);
+        assert_eq!(before.len(), 2);
+        assert_eq!(
+            effective_room_call_count("!voice:hs", &app, &rtc, now_ms),
+            2
+        );
+
+        // LiveKit emits ParticipantDisconnected for Bob at 180_000 (>= Bob's origin_server_ts 150_000).
+        // Stale signaling-only entry vanishes immediately from both badges and count!
+        rtc.remote_departed_at_ms
+            .insert("@bob:hs".to_owned(), 180_000);
+        let suppressed = collect_room_call_participants("!voice:hs", &app, &rtc, false, now_ms);
+        assert_eq!(suppressed.len(), 1);
+        assert!(suppressed
+            .iter()
+            .all(|b| b.user_id.as_deref() != Some("@bob:hs")));
+        assert_eq!(
+            effective_room_call_count("!voice:hs", &app, &rtc, now_ms),
+            1
+        );
+
+        // Cache invalidates when `remote_departed_at_ms` changes.
+        let mut cache = RoomCallParticipantsCache::new();
+        let app_arc = Arc::new(app.clone());
+        let rtc_suppressed_arc = Arc::new(rtc.clone());
+        let cached_suppressed =
+            cache.get_or_compute_for_arc("!voice:hs", &app_arc, &rtc_suppressed_arc, false, now_ms);
+        assert_eq!(cached_suppressed.len(), 1);
+        let rev_suppressed = cache.revision();
+
+        // Bob publishes a NEWER call.member with `origin_server_ts > 180_000` -> un-suppressed!
+        let mut app_newer = app.clone();
+        app_newer
+            .active_call_members
+            .get_mut("!voice:hs")
+            .unwrap()
+            .push(ratrix_core::state::ActiveCallMember {
+                user_id: "@bob:hs".to_owned(),
+                device_id: "BDEV2".to_owned(),
+                created_ts_ms: 185_000,
+                expires_ms: 1_800_000,
+                display_name: Some("Bob".to_owned()),
+                avatar_url: None,
+            });
+        let unsuppressed_newer =
+            collect_room_call_participants("!voice:hs", &app_newer, &rtc, false, now_ms);
+        assert_eq!(unsuppressed_newer.len(), 2);
+        assert!(unsuppressed_newer
+            .iter()
+            .any(|b| b.user_id.as_deref() == Some("@bob:hs")));
+        assert_eq!(
+            effective_room_call_count("!voice:hs", &app_newer, &rtc, now_ms),
+            2
+        );
+
+        // Alternatively, Bob reconnects to LiveKit -> departure cleared & SFU badge shown immediately.
+        let mut rtc_rejoined = rtc.clone();
+        rtc_rejoined.remote_departed_at_ms.remove("@bob:hs");
+        rtc_rejoined.participants.insert(
+            "@bob:hs:BDEV".to_owned(),
+            UiParticipantState {
+                participant_id: "@bob:hs:BDEV".to_owned(),
+                user_id: "@bob:hs".to_owned(),
+                device_id: "BDEV".to_owned(),
+                display_name: "Bob".to_owned(),
+                audio: UiParticipantAudio::default(),
+                is_speaking: false,
+                mic_muted_remotely: false,
+                has_screenshare_video: false,
+                screenshare_video_track_ids: Vec::new(),
+                screenshare_video_subscribed: false,
+                has_screenshare_audio: false,
+                screenshare_audio_track_ids: Vec::new(),
+                screenshare_audio_subscribed: false,
+                e2ee_key_installed: true,
+                testing_mic: false,
+            },
+        );
+        let rtc_rejoined_arc = Arc::new(rtc_rejoined);
+        let cached_rejoined =
+            cache.get_or_compute_for_arc("!voice:hs", &app_arc, &rtc_rejoined_arc, false, now_ms);
+        assert!(cache.revision() > rev_suppressed);
+        assert_eq!(cached_rejoined.len(), 2);
+        assert!(cached_rejoined
+            .iter()
+            .any(|b| b.user_id.as_deref() == Some("@bob:hs") && b.is_sfu_connected));
     }
 }

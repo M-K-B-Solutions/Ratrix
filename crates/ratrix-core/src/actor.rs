@@ -233,9 +233,12 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
     let mut pack_coord = PackCoordinator::default();
     let mut last_synced_drafts = state.room_drafts.clone();
     let mut last_synced_minimize_to_tray = state.system.minimize_to_tray_on_close;
-    let mut call_expiry_interval = tokio::time::interval(Duration::from_secs(15));
-    call_expiry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    call_expiry_interval.reset();
+    let mut call_expiry_slot: CallExpiryTimerSlot = None;
+    reconcile_call_expiry_timer(
+        &mut call_expiry_slot,
+        &state,
+        crate::state::current_unix_ms(),
+    );
 
     tracing::info!(
         layout = state.layout.code(),
@@ -255,6 +258,7 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
                     }
                     Err(_) => {
                         tracing::info!("UI command sender closed; shutting down ratrix-core actor");
+                        drop(call_expiry_slot.take());
                         drop(pack_msg_rx);
                         drain_shutdown(
                             &mut effect_tasks,
@@ -293,10 +297,12 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
             _ = effect_tasks.join_next(), if !effect_tasks.is_empty() => {
                 continue;
             }
-            _ = call_expiry_interval.tick(), if !state.active_call_members.is_empty() || state.incoming_call.is_some() => {
+            _ = wait_opt_call_expiry(&mut call_expiry_slot), if call_expiry_slot.is_some() => {
+                call_expiry_slot = None;
                 let now_ms = crate::state::current_unix_ms();
                 let pruned_calls = state.prune_expired_call_members(now_ms);
                 let pruned_incoming = state.expire_incoming_call_if_needed(now_ms);
+                reconcile_call_expiry_timer(&mut call_expiry_slot, &state, now_ms);
                 if pruned_calls || pruned_incoming {
                     ReduceOutcome::changed()
                 } else {
@@ -305,6 +311,7 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
             }
             _ = wait_for_shutdown(&mut shutdown_rx) => {
                 tracing::info!("Shutdown signal received; draining ratrix-core actor");
+                drop(call_expiry_slot.take());
                 drop(pack_msg_rx);
                 drain_shutdown(
                     &mut effect_tasks,
@@ -326,6 +333,12 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
             &mut pack_coord,
             &mut suppress_draft_sink,
             call_mod_sink.as_ref(),
+        );
+
+        reconcile_call_expiry_timer(
+            &mut call_expiry_slot,
+            &state,
+            crate::state::current_unix_ms(),
         );
 
         if state.room_drafts != last_synced_drafts {
@@ -370,8 +383,34 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
             break;
         };
         if !keep_running {
+            drop(call_expiry_slot.take());
             break;
         }
+    }
+}
+
+type CallExpiryTimerSlot = Option<(u64, std::pin::Pin<Box<tokio::time::Sleep>>)>;
+
+fn reconcile_call_expiry_timer(slot: &mut CallExpiryTimerSlot, state: &AppState, now_ms: u64) {
+    let Some((deadline_ms, delay)) = crate::state::compute_next_call_expiry_wakeup(state, now_ms)
+    else {
+        *slot = None;
+        return;
+    };
+    if slot
+        .as_ref()
+        .is_some_and(|(armed_deadline, _)| *armed_deadline == deadline_ms)
+    {
+        return;
+    }
+    *slot = Some((deadline_ms, Box::pin(tokio::time::sleep(delay))));
+}
+
+async fn wait_opt_call_expiry(slot: &mut CallExpiryTimerSlot) {
+    if let Some((_, ref mut sleep)) = slot {
+        sleep.as_mut().await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -8540,5 +8579,66 @@ mod tests {
                 call_member_level: -1,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn core_actor_single_shot_expiry_timer_prunes_zombie_and_disarms_without_sync() {
+        let mut initial = AppState::default();
+        let now_ms = crate::state::current_unix_ms();
+        initial.rooms = Arc::new(vec![crate::domain::RoomItem {
+            id: "!voice:hs".to_owned(),
+            space_id: "!sp:hs".to_owned(),
+            name: "Voice".to_owned(),
+            topic: String::new(),
+            kind: crate::domain::RoomKind::Voice,
+            is_direct: false,
+            dm_peer_mxid: None,
+            is_encrypted: false,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 1,
+            last_activity_ts: None,
+        }]);
+        // Member expiring in 50 ms: clamped to 1 s minimum wake-up, then pruned automatically
+        // with zero incoming Matrix sync events.
+        initial.active_call_members.insert(
+            "!voice:hs".to_owned(),
+            vec![crate::state::ActiveCallMember {
+                user_id: "@zombie:hs".to_owned(),
+                device_id: "ZDEV".to_owned(),
+                created_ts_ms: now_ms.saturating_sub(1_000),
+                expires_ms: 1_050,
+                display_name: Some("Zombie".to_owned()),
+                avatar_url: None,
+            }],
+        );
+
+        let (bridge, endpoints) = create_bridge();
+        let backend = Arc::new(crate::backend::NoopMatrixBackend);
+        let handle = tokio::spawn(run_core_actor(initial, backend, endpoints));
+
+        // Wait up to 3 s for the single-shot expiry wake-up to prune `@zombie:hs` and emit
+        // a StateChanged snapshot with empty `active_call_members`.
+        let pruned_state = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(CoreEvent::StateChanged(st)) = bridge.evt_rx.recv_async().await {
+                    if st.active_call_members.is_empty() {
+                        break st;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("single-shot expiry timer must prune zombie without incoming sync");
+
+        assert!(pruned_state.active_call_members.is_empty());
+        assert_eq!(pruned_state.rooms[0].active_participants, 0);
+        assert_eq!(pruned_state.next_call_expiry_deadline_ms(), None);
+
+        bridge.send(CoreCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("core actor exits cleanly")
+            .expect("core actor join");
     }
 }

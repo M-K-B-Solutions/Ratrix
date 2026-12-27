@@ -4,7 +4,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
     MouseMoveEvent, SharedString, Window,
 };
-use ratrix_core::{CallPowerLevelModerationAction, RoomMembersSnapshot};
+use ratrix_core::{AppState, CallPowerLevelModerationAction, RoomMembersSnapshot};
 use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
@@ -88,11 +88,114 @@ pub fn resolve_call_participant_moderation_permissions(
     }
 }
 
-/// Transient state for the floating per-user Volume Mixer popover.
+/// Transient state for the floating per-user Volume Mixer / Call Moderation popover.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParticipantMixerPopoverState {
     pub participant_id: String,
+    /// When `Some`, targets a signaling-only (`call.member`) participant in `signaling_room_id`
+    /// so moderators can open the popover and click `[DISCONNECT]` even when not joined to the
+    /// call or when the peer is not connected to LiveKit.
+    pub signaling_room_id: Option<String>,
+    /// Matrix user ID of the signaling-only target when `signaling_room_id` is `Some`.
+    pub signaling_user_id: Option<String>,
     pub anchor_pos: (f32, f32),
+}
+
+impl ParticipantMixerPopoverState {
+    pub fn sfu(participant_id: String, anchor_pos: (f32, f32)) -> Self {
+        Self {
+            participant_id,
+            signaling_room_id: None,
+            signaling_user_id: None,
+            anchor_pos,
+        }
+    }
+
+    pub fn signaling(
+        key: String,
+        room_id: String,
+        user_id: String,
+        anchor_pos: (f32, f32),
+    ) -> Self {
+        Self {
+            participant_id: key,
+            signaling_room_id: Some(room_id),
+            signaling_user_id: Some(user_id),
+            anchor_pos,
+        }
+    }
+
+    #[inline]
+    pub fn is_signaling_only(&self) -> bool {
+        self.signaling_room_id.is_some() && self.signaling_user_id.is_some()
+    }
+}
+
+/// Returns `true` when the floating moderation popover may be opened on a signaling-only
+/// (non-SFU) call participant row in `room_id`:
+/// - rejects empty IDs, local self, and 1:1 DM rooms (`room.is_direct`),
+/// - when `room_members_for(room_id)` is hydrated, requires at least one permitted call
+///   moderation action (`can_disconnect` / `can_mute_in_call` / `can_unmute_in_call`, respecting
+///   `can_redact`, power-level hierarchy, and Room v12+ creator immunity),
+/// - when `room_members_for(room_id)` is not yet hydrated, returns `true` so right-clicking
+///   triggers a lazy `FetchRoomMembers` and surfaces `[DISCONNECT]` as soon as members arrive.
+pub fn can_open_signaling_participant_moderation_popover(
+    state: &AppState,
+    room_id: &str,
+    target_user_id: &str,
+) -> bool {
+    let local_user_id = state.auth.user_id();
+    let target_uid = target_user_id.trim();
+    if room_id.trim().is_empty() || target_uid.is_empty() || local_user_id == Some(target_uid) {
+        return false;
+    }
+    let is_direct = state
+        .rooms
+        .iter()
+        .find(|r| r.id == room_id)
+        .is_some_and(|r| r.is_direct);
+    if is_direct {
+        return false;
+    }
+    match state.room_members_for(room_id) {
+        Some(snap) => resolve_call_participant_moderation_permissions(
+            Some(snap),
+            local_user_id,
+            target_uid,
+            false,
+        )
+        .has_any(),
+        None => true,
+    }
+}
+
+/// Returns `true` when `room_members_for(room_id)` is already hydrated and confirms the local
+/// user has at least one call moderation action (e.g. `[DISCONNECT]`) against `target_user_id`.
+pub fn can_moderate_signaling_participant_now(
+    state: &AppState,
+    room_id: &str,
+    target_user_id: &str,
+) -> bool {
+    let local_user_id = state.auth.user_id();
+    let target_uid = target_user_id.trim();
+    if room_id.trim().is_empty() || target_uid.is_empty() || local_user_id == Some(target_uid) {
+        return false;
+    }
+    let is_direct = state
+        .rooms
+        .iter()
+        .find(|r| r.id == room_id)
+        .is_some_and(|r| r.is_direct);
+    if is_direct {
+        return false;
+    }
+    resolve_call_participant_moderation_permissions(
+        state.room_members_for(room_id),
+        local_user_id,
+        target_uid,
+        false,
+    )
+    .has_any()
 }
 
 /// Returns `true` when `participant` represents the local self participant.
@@ -161,7 +264,7 @@ pub fn visible_mixer_streams_for_participant(
     streams
 }
 
-/// Closes `popover` if the call is inactive or the target participant is missing or local.
+/// Closes `popover` if an SFU target's call is inactive or the target participant is missing or local.
 pub fn reconcile_participant_mixer_popover(
     popover: &mut Option<ParticipantMixerPopoverState>,
     rtc: &UiRtcState,
@@ -170,6 +273,9 @@ pub fn reconcile_participant_mixer_popover(
     let Some(active) = popover.as_ref() else {
         return false;
     };
+    if active.is_signaling_only() {
+        return false;
+    }
     let keep = rtc.connection.is_active()
         && rtc
             .participants
@@ -180,6 +286,38 @@ pub fn reconcile_participant_mixer_popover(
         return true;
     }
     false
+}
+
+/// Reconciles both SFU volume mixer popovers and signaling-only zombie moderation popovers
+/// against live `AppState` and `UiRtcState`, auto-closing when the target leaves/expires or
+/// lacks moderation permissions.
+pub fn reconcile_participant_mixer_popover_with_state(
+    popover: &mut Option<ParticipantMixerPopoverState>,
+    state: &AppState,
+    rtc: &UiRtcState,
+    local_user_id: Option<&str>,
+    now_ms: u64,
+) -> bool {
+    let Some(active) = popover.as_ref() else {
+        return false;
+    };
+    if let (Some(rid), Some(uid)) = (
+        active.signaling_room_id.as_deref(),
+        active.signaling_user_id.as_deref(),
+    ) {
+        let still_signaling = state
+            .active_call_users_at(rid, now_ms)
+            .iter()
+            .any(|m| m.user_id == uid);
+        let allowed =
+            still_signaling && can_open_signaling_participant_moderation_popover(state, rid, uid);
+        if !allowed {
+            *popover = None;
+            return true;
+        }
+        return false;
+    }
+    reconcile_participant_mixer_popover(popover, rtc, local_user_id)
 }
 
 /// Clamps a participant gain scalar into `MIN_PARTICIPANT_VOL..=MAX_PARTICIPANT_VOL`,
@@ -562,13 +700,31 @@ pub fn render_participant_stream_control_row(
         .into_any_element()
 }
 
-/// Renders the root-level floating per-user Volume Mixer popover for a remote participant.
+/// Renders the root-level floating per-user Volume Mixer / Call Moderation popover.
+///
+/// Supports both:
+/// - Live SFU participants (per-stream volume mixer + moderation controls), and
+/// - Signaling-only `call.member` participants (moderation-only `[DISCONNECT]` / `[MUTE IN CALL]`
+///   popover usable even when not joined to the call or when the peer is not in LiveKit).
 pub fn render_participant_volume_mixer_popover(
     shell: &RatrixShell,
     window: &Window,
     cx: &mut Context<RatrixShell>,
 ) -> Option<AnyElement> {
     let popover = shell.participant_mixer_popover.as_ref()?;
+    if let (Some(sig_room_id), Some(sig_user_id)) = (
+        popover.signaling_room_id.as_deref(),
+        popover.signaling_user_id.as_deref(),
+    ) {
+        return render_signaling_participant_moderation_popover(
+            shell,
+            sig_room_id,
+            sig_user_id,
+            popover.anchor_pos,
+            window,
+            cx,
+        );
+    }
     let rtc = shell.rtc_state();
     if !rtc.connection.is_active() {
         return None;
@@ -922,6 +1078,299 @@ pub fn render_participant_volume_mixer_popover(
     )
 }
 
+fn render_signaling_participant_moderation_popover(
+    shell: &RatrixShell,
+    room_id: &str,
+    target_user_id: &str,
+    anchor_pos: (f32, f32),
+    window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    let state = shell.state();
+    if !can_open_signaling_participant_moderation_popover(state, room_id, target_user_id) {
+        return None;
+    }
+    let own_user_id = state.auth.user_id();
+    let is_direct = state
+        .rooms
+        .iter()
+        .find(|r| r.id == room_id)
+        .is_some_and(|r| r.is_direct);
+    let room_members_snap = state.room_members_for(room_id);
+    let is_server_muted = room_members_snap.is_some_and(|snap| {
+        snap.members
+            .iter()
+            .find(|m| m.user_id == target_user_id)
+            .is_some_and(|m| snap.is_member_muted(m))
+    });
+    let mod_perms = resolve_call_participant_moderation_permissions(
+        room_members_snap,
+        own_user_id,
+        target_user_id,
+        is_direct,
+    );
+    let display_name = state
+        .known_display_name_for_sender(room_id, target_user_id)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| target_user_id.to_owned());
+    let show_mxid = target_user_id.trim() != display_name;
+
+    let popover_h = 132.0;
+    let (raw_x, raw_y) = anchor_pos;
+    let viewport = window.viewport_size();
+    let (x, y) = clamp_context_menu_position(
+        raw_x,
+        raw_y,
+        PARTICIPANT_MIXER_WIDTH,
+        popover_h,
+        f32::from(viewport.width),
+        f32::from(viewport.height),
+    );
+    let room_owned = room_id.to_owned();
+    let uid_owned = target_user_id.to_owned();
+
+    Some(
+        div()
+            .id("participant-mixer-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_participant_volume_mixer(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_participant_volume_mixer(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("participant-mixer-popover")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(PARTICIPANT_MIXER_WIDTH))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px(px(spacing::SPACE_3))
+                            .py(px(spacing::SPACE_2))
+                            .bg(mono_rgb(palette::BG_VOID))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_1))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                                    .child(SharedString::from(display_name)),
+                                            )
+                                            .when(is_server_muted, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .px(px(4.0))
+                                                        .py(px(1.0))
+                                                        .bg(semantic_rgb(semantic::DANGER_BG))
+                                                        .border_1()
+                                                        .border_color(semantic_rgb(
+                                                            semantic::DANGER_BORDER,
+                                                        ))
+                                                        .font_family(typography::FONT_TABULAR_MONO)
+                                                        .text_size(px(typography::TEXT_2XS))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(semantic_rgb(
+                                                            semantic::DANGER_FG,
+                                                        ))
+                                                        .child("SERVER MUTED"),
+                                                )
+                                            }),
+                                    )
+                                    .when(show_mxid, |col| {
+                                        col.child(
+                                            div()
+                                                .truncate()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                                .child(SharedString::from(
+                                                    target_user_id.to_owned(),
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                mono_ghost_button("pop-mix-close-btn", "×")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_participant_volume_mixer(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(spacing::SPACE_3))
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child("SIGNALLING ONLY — NOT CONNECTED TO SFU"),
+                            )
+                            .when(room_members_snap.is_none(), |body| {
+                                body.child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        .child("Checking call moderation permissions..."),
+                                )
+                            })
+                            .when(mod_perms.has_any(), |body| {
+                                let room_for_mute = room_owned.clone();
+                                let room_for_disc = room_owned.clone();
+                                let uid_for_mute = uid_owned.clone();
+                                let uid_for_disc = uid_owned.clone();
+                                body.child(mono_hairline_h()).child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(spacing::SPACE_1))
+                                        .child(
+                                            div()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                                .child("CALL MODERATION"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .when(mod_perms.can_mute_in_call, |row| {
+                                                    let rid = room_for_mute.clone();
+                                                    let uid = uid_for_mute.clone();
+                                                    row.child(
+                                                        mono_ghost_button(
+                                                            "pop-mix-mod-mute-btn",
+                                                            "[MUTE IN CALL]",
+                                                        )
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .text_color(semantic_rgb(semantic::WARN_FG))
+                                                        .border_1()
+                                                        .border_color(semantic_rgb(
+                                                            semantic::WARN_BORDER,
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.mute_call_participant(
+                                                                    rid.clone(),
+                                                                    uid.clone(),
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(mod_perms.can_unmute_in_call, |row| {
+                                                    let rid = room_for_mute.clone();
+                                                    let uid = uid_for_mute.clone();
+                                                    row.child(
+                                                        mono_ghost_button(
+                                                            "pop-mix-mod-unmute-btn",
+                                                            "[UNMUTE IN CALL]",
+                                                        )
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.mute_call_participant(
+                                                                    rid.clone(),
+                                                                    uid.clone(),
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(mod_perms.can_disconnect, |row| {
+                                                    let rid = room_for_disc.clone();
+                                                    let uid = uid_for_disc.clone();
+                                                    row.child(
+                                                        semantic_danger_button(
+                                                            "pop-mix-mod-disconnect-btn",
+                                                            "[DISCONNECT]",
+                                                            true,
+                                                        )
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.disconnect_call_participant(
+                                                                    rid.clone(),
+                                                                    uid.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
 /// Status/mixer badges rendered on the second line of a sidebar voice participant row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SidebarParticipantStatusBadges {
@@ -1017,6 +1466,16 @@ pub fn render_sidebar_voice_participant_row(
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let can_mix = badge.is_sfu_connected && !badge.is_local;
+    let signaling_mod_uid = (!badge.is_sfu_connected && !badge.is_local)
+        .then_some(badge.user_id.as_deref())
+        .flatten()
+        .filter(|uid| {
+            can_open_signaling_participant_moderation_popover(shell.state(), room_id, uid)
+        })
+        .map(str::to_owned);
+    let show_signaling_mod_btn = signaling_mod_uid
+        .as_deref()
+        .is_some_and(|uid| can_moderate_signaling_participant_now(shell.state(), room_id, uid));
     let presence_filled = !badge.is_sfu_connected || badge.is_speaking;
     let text_col = if badge.is_speaking {
         palette::PURE_WHITE
@@ -1037,6 +1496,10 @@ pub fn render_sidebar_voice_participant_row(
     let pid_audio = badge.key.clone();
     let pid_vol = badge.key.clone();
     let pid_watch = badge.key.clone();
+    let sig_key_ctx = badge.key.clone();
+    let sig_key_btn = badge.key.clone();
+    let sig_room_ctx = room_id.to_owned();
+    let sig_room_btn = room_id.to_owned();
     let watch_action = if !can_mix {
         RemoteVideoWatchAction::None
     } else {
@@ -1069,11 +1532,28 @@ pub fn render_sidebar_voice_participant_row(
                     }),
                 )
         })
+        .when_some(signaling_mod_uid.clone(), |row, uid_ctx| {
+            row.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_signaling_participant_moderation_popover(
+                            sig_key_ctx.clone(),
+                            sig_room_ctx.clone(),
+                            uid_ctx.clone(),
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            cx,
+                        );
+                    }),
+                )
+        })
         .flex()
         .flex_col()
         .gap(px(spacing::SPACE_MICRO))
         .child(
-            // Line 1: fixed geometric presence indicator + avatar + username + optional [VOL].
+            // Line 1: fixed geometric presence indicator + avatar + username + optional [VOL]/[MOD].
             div()
                 .w_full()
                 .min_w_0()
@@ -1138,7 +1618,42 @@ pub fn render_sidebar_voice_participant_row(
                             ),
                         ),
                     )
-                }),
+                })
+                .when_some(
+                    show_signaling_mod_btn
+                        .then_some(signaling_mod_uid)
+                        .flatten(),
+                    |row, uid_btn| {
+                        row.child(
+                            div().flex_shrink_0().child(
+                                mono_toggle_button(
+                                    SharedString::from(format!(
+                                        "{id_prefix}-voice-mod-{room_id}-{}",
+                                        badge.key
+                                    )),
+                                    "[MOD]",
+                                    mixer_open_for_peer,
+                                )
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_signaling_participant_moderation_popover(
+                                            sig_key_btn.clone(),
+                                            sig_room_btn.clone(),
+                                            uid_btn.clone(),
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            ),
+                        )
+                    },
+                ),
         )
         .when(status_badges.needs_second_line(), |row| {
             // Line 2: status/mixer badges wrap cleanly under the username at 196px/240px widths.
@@ -1462,10 +1977,10 @@ mod tests {
         assert_eq!(remote_ids, vec!["p-bob", "p-carol", "p-dave"]);
 
         // Reconciliation closes popover if peer leaves or call disconnects.
-        let mut pop = Some(ParticipantMixerPopoverState {
-            participant_id: "p-bob".to_owned(),
-            anchor_pos: (100.0, 200.0),
-        });
+        let mut pop = Some(ParticipantMixerPopoverState::sfu(
+            "p-bob".to_owned(),
+            (100.0, 200.0),
+        ));
         assert!(!reconcile_participant_mixer_popover(
             &mut pop,
             &rtc,
@@ -1825,5 +2340,224 @@ mod tests {
             false
         )
         .has_any());
+    }
+
+    #[test]
+    fn signaling_only_zombie_moderator_disconnect_respects_permissions_hierarchy_creator_and_dm() {
+        use ratrix_core::{
+            AuthState, RoomItem, RoomKind, RoomMemberItem, RoomMemberMembership, RoomMemberRole,
+            SessionMeta, PRIVILEGED_CREATOR_POWER_LEVEL,
+        };
+        use std::sync::Arc;
+
+        let now_ms = 500_000;
+        let zombie = RoomMemberItem {
+            user_id: "@zombie:hs".to_owned(),
+            display_name: "Zombie".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 0,
+            role: RoomMemberRole::Member,
+        };
+        let peer_mod = RoomMemberItem {
+            user_id: "@other_mod:hs".to_owned(),
+            display_name: "Other Mod".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 50,
+            role: RoomMemberRole::Moderator,
+        };
+        let creator = RoomMemberItem {
+            user_id: "@creator:hs".to_owned(),
+            display_name: "Creator".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+            role: RoomMemberRole::Admin,
+        };
+
+        let mut app = AppState::empty_logged_out();
+        app.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@mod:hs".to_owned(),
+            device_id: "MDEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        app.rooms = Arc::new(vec![
+            RoomItem {
+                id: "!voice:hs".to_owned(),
+                space_id: "!sp:hs".to_owned(),
+                name: "Voice".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Voice,
+                is_direct: false,
+                dm_peer_mxid: None,
+                is_encrypted: false,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 1,
+                last_activity_ts: None,
+            },
+            RoomItem {
+                id: "!dm:hs".to_owned(),
+                space_id: "!sp:hs".to_owned(),
+                name: "DM".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: true,
+                dm_peer_mxid: Some("@zombie:hs".to_owned()),
+                is_encrypted: false,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 1,
+                last_activity_ts: None,
+            },
+        ]);
+        app.active_call_members.insert(
+            "!voice:hs".to_owned(),
+            vec![ratrix_core::state::ActiveCallMember {
+                user_id: "@zombie:hs".to_owned(),
+                device_id: "ZDEV".to_owned(),
+                created_ts_ms: 490_000,
+                expires_ms: 120_000,
+                display_name: Some("Zombie".to_owned()),
+                avatar_url: None,
+            }],
+        );
+        app.active_call_members.insert(
+            "!dm:hs".to_owned(),
+            vec![ratrix_core::state::ActiveCallMember {
+                user_id: "@zombie:hs".to_owned(),
+                device_id: "ZDEV".to_owned(),
+                created_ts_ms: 490_000,
+                expires_ms: 120_000,
+                display_name: Some("Zombie".to_owned()),
+                avatar_url: None,
+            }],
+        );
+
+        // Local user is NOT joined to the call (`UiRtcState::default()` is Idle).
+        let idle_rtc = UiRtcState::default();
+
+        // 1. Before RoomMembersSnapshot is hydrated: non-DM allows opening (lazy FetchRoomMembers);
+        //    DM and self are always denied.
+        assert!(can_open_signaling_participant_moderation_popover(
+            &app,
+            "!voice:hs",
+            "@zombie:hs"
+        ));
+        assert!(!can_moderate_signaling_participant_now(
+            &app,
+            "!voice:hs",
+            "@zombie:hs"
+        ));
+        assert!(!can_open_signaling_participant_moderation_popover(
+            &app,
+            "!dm:hs",
+            "@zombie:hs"
+        ));
+        assert!(!can_open_signaling_participant_moderation_popover(
+            &app,
+            "!voice:hs",
+            "@mod:hs"
+        ));
+
+        // 2. Hydrate moderator snapshot (`can_redact`: PL 50 >= redact 50, outranks PL 0 zombie).
+        let mod_snap = Arc::new(RoomMembersSnapshot {
+            members: vec![zombie.clone(), peer_mod.clone(), creator.clone()],
+            local_power_level: 50,
+            kick_level: 50,
+            redact_level: 50,
+            power_levels_event_level: 100,
+            call_member_level: 0,
+            call_member_explicit: true,
+            ..Default::default()
+        });
+        Arc::make_mut(&mut app.room_members).insert("!voice:hs".to_owned(), Arc::clone(&mod_snap));
+        Arc::make_mut(&mut app.room_members).insert("!dm:hs".to_owned(), Arc::clone(&mod_snap));
+
+        // Moderator CAN open popover & click [DISCONNECT] on signaling-only zombie while Idle.
+        assert!(can_open_signaling_participant_moderation_popover(
+            &app,
+            "!voice:hs",
+            "@zombie:hs"
+        ));
+        assert!(can_moderate_signaling_participant_now(
+            &app,
+            "!voice:hs",
+            "@zombie:hs"
+        ));
+        let perms = resolve_call_participant_moderation_permissions(
+            app.room_members_for("!voice:hs"),
+            Some("@mod:hs"),
+            "@zombie:hs",
+            false,
+        );
+        assert!(perms.can_disconnect);
+
+        // Hierarchy respected: equal-PL moderator cannot be disconnected.
+        assert!(!can_open_signaling_participant_moderation_popover(
+            &app,
+            "!voice:hs",
+            "@other_mod:hs"
+        ));
+        // Creator immunity respected: Room v12+ creator cannot be disconnected.
+        assert!(!can_open_signaling_participant_moderation_popover(
+            &app,
+            "!voice:hs",
+            "@creator:hs"
+        ));
+        // !room.is_direct respected: 1:1 DM is always blocked even with moderator PL.
+        assert!(!can_open_signaling_participant_moderation_popover(
+            &app,
+            "!dm:hs",
+            "@zombie:hs"
+        ));
+
+        // 3. Popover reconciliation keeps signaling popover open while Idle & zombie is present,
+        //    and auto-closes immediately once zombie's call.member is redacted/removed.
+        let mut pop = Some(ParticipantMixerPopoverState::signaling(
+            "sig-@zombie:hs".to_owned(),
+            "!voice:hs".to_owned(),
+            "@zombie:hs".to_owned(),
+            (120.0, 240.0),
+        ));
+        assert!(!reconcile_participant_mixer_popover_with_state(
+            &mut pop,
+            &app,
+            &idle_rtc,
+            Some("@mod:hs"),
+            now_ms,
+        ));
+        assert!(pop.is_some());
+
+        // Redacting / removing zombie from active_call_members closes the popover cleanly.
+        app.active_call_members.remove("!voice:hs");
+        assert!(reconcile_participant_mixer_popover_with_state(
+            &mut pop,
+            &app,
+            &idle_rtc,
+            Some("@mod:hs"),
+            now_ms,
+        ));
+        assert!(pop.is_none());
+
+        // 4. Regular user lacking `can_redact` (PL 0 < redact 50) is denied.
+        let regular_snap = Arc::new(RoomMembersSnapshot {
+            members: vec![zombie, peer_mod, creator],
+            local_power_level: 0,
+            kick_level: 50,
+            redact_level: 50,
+            power_levels_event_level: 100,
+            call_member_level: 0,
+            call_member_explicit: true,
+            ..Default::default()
+        });
+        Arc::make_mut(&mut app.room_members).insert("!voice:hs".to_owned(), regular_snap);
+        assert!(!can_open_signaling_participant_moderation_popover(
+            &app,
+            "!voice:hs",
+            "@zombie:hs"
+        ));
     }
 }

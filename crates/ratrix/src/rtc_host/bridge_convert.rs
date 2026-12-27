@@ -60,6 +60,7 @@ pub(super) fn merge_core_rtc_state(
         .iter()
         .map(|(k, v)| (k.clone(), from_participant_state(v)))
         .collect::<BTreeMap<_, _>>();
+    ui.remote_departed_at_ms = core.remote_departed_at_ms.clone();
     ui.telemetry = from_call_telemetry(&core.telemetry);
     ui.hardware = from_hardware_caps(host_caps);
     ui.graphics_prefs = from_graphics_prefs(prefs, active_startup_gpu_id.clone());

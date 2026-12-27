@@ -34,8 +34,8 @@ use crate::{
         },
         encoder_rack::{should_refresh_targets_on_encoder_rack_action, EncoderRackTab},
         participant_mixer::{
-            can_open_participant_mixer, reconcile_participant_mixer_popover,
-            ParticipantMixerPopoverState,
+            can_open_participant_mixer, can_open_signaling_participant_moderation_popover,
+            reconcile_participant_mixer_popover_with_state, ParticipantMixerPopoverState,
         },
         soundboard_panel::{sanitize_stem_to_shortcode, ActivePadFlash, StagedSoundboardAudio},
     },
@@ -1082,11 +1082,63 @@ impl RatrixShell {
                 });
             }
         }
-        self.participant_mixer_popover = Some(ParticipantMixerPopoverState {
-            participant_id,
-            anchor_pos: (x, y),
-        });
+        self.participant_mixer_popover =
+            Some(ParticipantMixerPopoverState::sfu(participant_id, (x, y)));
         cx.notify();
+    }
+
+    pub fn open_signaling_participant_moderation_popover(
+        &mut self,
+        key: String,
+        room_id: String,
+        user_id: String,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !can_open_signaling_participant_moderation_popover(&self.state, &room_id, &user_id) {
+            return;
+        }
+        self.sidebar_room_context_menu = None;
+        self.room_header_actions_menu = None;
+        self.space_header_actions_menu = None;
+        self.voice_details_popover = None;
+        self.pinned_popover = None;
+        self.member_action_popover = None;
+        self.local_preview.close_context_menu();
+        if self.state.room_members_for(&room_id).is_none() {
+            self.dispatch(CoreCommand::FetchRoomMembers {
+                room_id: room_id.clone(),
+            });
+        }
+        self.participant_mixer_popover = Some(ParticipantMixerPopoverState::signaling(
+            key,
+            room_id,
+            user_id,
+            (x, y),
+        ));
+        cx.notify();
+    }
+
+    pub fn toggle_signaling_participant_moderation_popover(
+        &mut self,
+        key: String,
+        room_id: String,
+        user_id: String,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .participant_mixer_popover
+            .as_ref()
+            .is_some_and(|p| p.participant_id == key)
+        {
+            self.participant_mixer_popover = None;
+            cx.notify();
+            return;
+        }
+        self.open_signaling_participant_moderation_popover(key, room_id, user_id, x, y, cx);
     }
 
     pub fn disconnect_call_participant(
@@ -1658,10 +1710,12 @@ impl RatrixShell {
         } else if (was_drawer_collapsed && !now_drawer_collapsed) || (was_active && !is_active) {
             self.schedule_auto_mark_room_read(cx);
         }
-        reconcile_participant_mixer_popover(
+        reconcile_participant_mixer_popover_with_state(
             &mut self.participant_mixer_popover,
+            &self.state,
             &self.rtc_state,
             self.state.auth.user_id(),
+            ratrix_core::state::current_unix_ms(),
         );
         self.sync_ringtone_state(cx);
         if is_active {

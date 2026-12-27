@@ -348,10 +348,17 @@ fn render_layout_b_sidebar_contents(
                 std::sync::Arc::from([])
             };
             let live_call_count = if is_live_call_room {
-                participants
-                    .len()
-                    .max(state.active_call_member_count_at(&room.id, now_ms))
-                    .max(1)
+                if matches!(
+                    rtc.connection,
+                    crate::rtc_bridge::UiCallConnectionState::Connected
+                ) {
+                    participants.len().max(1)
+                } else {
+                    participants
+                        .len()
+                        .max(state.active_call_member_count_at(&room.id, now_ms))
+                        .max(1)
+                }
             } else if !is_invited {
                 participants
                     .len()

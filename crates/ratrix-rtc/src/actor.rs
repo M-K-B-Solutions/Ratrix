@@ -54,10 +54,17 @@ use crate::{
     },
 };
 
-const DELAYED_LEAVE_TIMEOUT_MS: u64 = 8_000;
-const DELAYED_LEAVE_HEARTBEAT_SECS: u64 = 4;
-const DEFAULT_MEMBERSHIP_EXPIRES_MS: u64 = 14_400_000; // 4 hours
-const MEMBERSHIP_RENEWAL_INTERVAL_SECS: u64 = DEFAULT_MEMBERSHIP_EXPIRES_MS / 2 / 1_000; // 2 hours
+const DELAYED_LEAVE_TIMEOUT_MS: u64 = 15_000;
+const DELAYED_LEAVE_HEARTBEAT_SECS: u64 = 5;
+/// Active `call.member` TTL when MSC4140 delayed leave is active (30 min: crashes clear in 15 s
+/// via MSC4140 with zero state-DAG bloat).
+const MSC4140_MEMBERSHIP_EXPIRES_MS: u64 = 1_800_000; // 30 minutes
+const MSC4140_MEMBERSHIP_RENEWAL_SECS: u64 = MSC4140_MEMBERSHIP_EXPIRES_MS / 2 / 1_000; // 15 minutes
+/// Short fallback `call.member` TTL when the homeserver does not support MSC4140 delayed events.
+const FALLBACK_MEMBERSHIP_EXPIRES_MS: u64 = 120_000; // 2 minutes
+const FALLBACK_MEMBERSHIP_RENEWAL_SECS: u64 = 60; // 60 seconds
+/// Bounded timeout for flushing `call.member` `{}` retraction + MSC4140 cancel on leave/shutdown.
+const CALL_RETRACTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(1_500);
 const TELEMETRY_INTERVAL_SECS: u64 = 1;
 /// Bounded retry cadence (ticks at the 1 Hz telemetry rate) for pending local E2EE key delivery.
 const LOCAL_KEY_RETRY_INTERVAL_SECS: u64 = 3;
@@ -556,7 +563,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 RtcEffect::ShutdownActor => {
                                     mic_testing_active.store(false, Ordering::Release);
                                     audio_device.set_mic_testing_active(false);
-                                    teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
+                                    teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg, true).await;
                                     telemetry_tick = None;
                                     soundboard_limiter.clear();
                                     stop_ptt(&mut ptt_session).await;
@@ -575,7 +582,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                             new_room_id = %room_id,
                                             "Tearing down lingering call runtime before JoinRoomCall"
                                         );
-                                        teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
+                                        teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg, false).await;
                                         let _ = telemetry_tick.take();
                                     }
                                     telemetry_log_tick = 0;
@@ -617,7 +624,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                                 fatal: true,
                                             });
                                             let _ = emit_state_and_errors(&endpoints.evt_tx, &state, out.state_changed, &out.edge_events).await;
-                                            teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
+                                            teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg, false).await;
                                             let _ = telemetry_tick.take();
                                         }
                                         Ok(StartCallOutcome::TakeoverConfirmationRequired {
@@ -673,7 +680,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                         room_id = ?active.as_ref().map(|r| r.room_id.as_str()),
                                         "LeaveRoomCall requested"
                                     );
-                                    teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
+                                    teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg, false).await;
                                     telemetry_tick = None;
                                     telemetry_log_tick = 0;
                                     soundboard_limiter.clear();
@@ -686,7 +693,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                         notice = %notice,
                                         "ForceDisconnectCall triggered by room moderation"
                                     );
-                                    teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
+                                    teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg, false).await;
                                     telemetry_tick = None;
                                     telemetry_log_tick = 0;
                                     soundboard_limiter.clear();
@@ -1316,7 +1323,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                         }
                     }
                     Err(_) => {
-                        teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
+                        teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg, true).await;
                         stop_ptt(&mut ptt_session).await;
                         break;
                     }
@@ -1388,7 +1395,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                     );
                     let disconnected = handle_transport_event(tr_ev, &mut state, &mut active, &signalling, &shared_mixer, &mut soundboard_limiter, &endpoints.evt_tx, tray_video_paused).await;
                     if disconnected {
-                        teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
+                        teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg, false).await;
                         telemetry_tick = None;
                         soundboard_limiter.clear();
                         stop_ptt(&mut ptt_session).await;
@@ -1556,7 +1563,15 @@ async fn execute_call_takeover_yield<S: MatrixRtcSignalling>(
         new_device_id = %new_device_id,
         "call_takeover_yield: Call moved to another device"
     );
-    teardown_active_call(active, signalling, shared_mixer, evt_tx, telemetry_agg).await;
+    teardown_active_call(
+        active,
+        signalling,
+        shared_mixer,
+        evt_tx,
+        telemetry_agg,
+        false,
+    )
+    .await;
     *telemetry_tick = None;
     *telemetry_log_tick = 0;
     soundboard_limiter.clear();
@@ -1692,33 +1707,71 @@ where
     let signalling_sub = signalling.subscribe_signalling_events(room_id).await?;
     let mut key_ring = ParticipantKeyRing::new(local_user_id.clone(), local_device_id.clone())?;
 
+    let msc4140_supported = signalling.supports_delayed_leave().await;
+
     // Cancel any stale MSC4140 delayed leave left behind by a hard-crashed previous process
-    // before scheduling the fresh delayed leave for this membership.
+    // before publishing active membership and registering a fresh delayed leave.
     let own_state_key = format_call_member_state_key(&local_user_id, &local_device_id);
-    if let Err(err) = signalling
-        .cancel_stale_delayed_leaves(room_id, &own_state_key)
-        .await
-    {
-        tracing::debug!(
-            ?err,
-            room_id,
-            state_key = %own_state_key,
-            "Failed cancelling stale MSC4140 delayed leaves; continuing join"
-        );
+    if msc4140_supported {
+        if let Err(err) = signalling
+            .cancel_stale_delayed_leaves(room_id, &own_state_key)
+            .await
+        {
+            tracing::debug!(
+                ?err,
+                room_id,
+                state_key = %own_state_key,
+                "Failed cancelling stale MSC4140 delayed leaves; continuing join"
+            );
+        }
     }
 
-    let delayed_leave_id = signalling
-        .schedule_delayed_leave(room_id, DELAYED_LEAVE_TIMEOUT_MS)
-        .await?;
-
+    let initial_expires_ms = resolve_membership_ttl_and_renewal(msc4140_supported).0;
     signalling
         .publish_membership(
             room_id,
             vec![focus.clone()],
             Some(publish_ts_ms),
-            DEFAULT_MEMBERSHIP_EXPIRES_MS,
+            initial_expires_ms,
         )
         .await?;
+
+    // Immediately after publishing our active `call.member` state event, register the MSC4140
+    // delayed empty `{}` state event (15 s). If the homeserver rejects registration (e.g., 404 /
+    // M_UNRECOGNIZED / M_UNSUPPORTED_ROOM_VERSION), gracefully fall back to the short 120 s TTL
+    // + 60 s renewal cadence without failing the call or spamming errors.
+    let delayed_leave_id = if msc4140_supported {
+        match signalling
+            .schedule_delayed_leave(room_id, DELAYED_LEAVE_TIMEOUT_MS)
+            .await
+        {
+            Ok(Some(delay_id)) => Some(delay_id),
+            Ok(None) => None,
+            Err(err) => {
+                tracing::debug!(
+                    ?err,
+                    room_id = %room_id,
+                    "MSC4140 delayed leave registration unavailable; falling back to 120 s TTL renewal"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (active_expires_ms, renewal_period) =
+        resolve_membership_ttl_and_renewal(delayed_leave_id.is_some());
+    if msc4140_supported && delayed_leave_id.is_none() {
+        let _ = signalling
+            .publish_membership(
+                room_id,
+                vec![focus.clone()],
+                Some(publish_ts_ms),
+                active_expires_ms,
+            )
+            .await;
+    }
 
     let heartbeat_task = spawn_membership_heartbeat_task(
         Arc::clone(signalling),
@@ -1726,8 +1779,9 @@ where
         focus.clone(),
         delayed_leave_id.clone(),
         publish_ts_ms,
+        active_expires_ms,
         Duration::from_secs(DELAYED_LEAVE_HEARTBEAT_SECS),
-        Duration::from_secs(MEMBERSHIP_RENEWAL_INTERVAL_SECS),
+        renewal_period,
     );
 
     let mut cleanup_heartbeat = Some(heartbeat_task);
@@ -1982,21 +2036,12 @@ where
             if let Some(mut pb) = cleanup_playback.take() {
                 pb.stop().await;
             }
+            flush_call_retraction(signalling, room_id, cleanup_delayed_leave.take()).await;
             if let Some(mut session) = cleanup_session.take() {
                 let _ = tokio::time::timeout(RTC_TEARDOWN_TIMEOUT, session.disconnect()).await;
                 drop(session);
                 let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
             }
-            if let Some(delay_id) = cleanup_delayed_leave.take() {
-                let _ = tokio::time::timeout(
-                    RTC_TEARDOWN_TIMEOUT,
-                    signalling.cancel_delayed_leave(&delay_id),
-                )
-                .await;
-            }
-            let _ =
-                tokio::time::timeout(RTC_TEARDOWN_TIMEOUT, signalling.clear_membership(room_id))
-                    .await;
             drop(cleanup_sub.take());
             return Err(err);
         }
@@ -2282,6 +2327,15 @@ async fn handle_signalling_event<S: MatrixRtcSignalling>(
                 return Some((room_id, new_device_id));
             }
             rt.members = members.clone();
+            let member_out = state
+                .reduce_internal_event(RtcInternalEvent::MatrixMembersUpdated(members.clone()));
+            let _ = emit_state_and_errors(
+                evt_tx,
+                state,
+                member_out.state_changed,
+                &member_out.edge_events,
+            )
+            .await;
             if !rt.room_encrypted {
                 refresh_e2ee_status(state, rt, evt_tx).await;
                 return None;
@@ -2776,9 +2830,20 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             let was_present_remote = state.local_participant_id.as_deref()
                 != Some(participant_id.as_str())
                 && state.participants.contains_key(&participant_id);
+            let departed_user_id = if !user_id.is_empty() {
+                Some(user_id)
+            } else {
+                state
+                    .participants
+                    .get(&participant_id)
+                    .map(|p| p.user_id.clone())
+                    .filter(|u| !u.trim().is_empty())
+            };
             let out =
                 state.reduce_internal_event(RtcInternalEvent::RemoteParticipantDisconnected {
                     participant_id: participant_id.clone(),
+                    user_id: departed_user_id,
+                    disconnected_at_ms: now_ms(),
                 });
             sync_mixer_gains(state, shared_mixer);
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
@@ -3453,19 +3518,40 @@ fn compute_e2ee_status(
     }
 }
 
-fn next_membership_renewal_params(initial_created_ts_ms: u64, renewal_now_ms: u64) -> (u64, u64) {
-    (
-        renewal_now_ms.max(initial_created_ts_ms),
-        DEFAULT_MEMBERSHIP_EXPIRES_MS,
-    )
+/// Resolves the `(expires_ms, renewal_period)` policy for active `call.member` state events:
+/// - MSC4140 active: 30 min TTL + 15 min renewal (crashes clear in 15 s with zero state-DAG bloat).
+/// - Fallback (no MSC4140): 120 s TTL + 60 s renewal.
+#[inline]
+const fn resolve_membership_ttl_and_renewal(msc4140_active: bool) -> (u64, Duration) {
+    if msc4140_active {
+        (
+            MSC4140_MEMBERSHIP_EXPIRES_MS,
+            Duration::from_secs(MSC4140_MEMBERSHIP_RENEWAL_SECS),
+        )
+    } else {
+        (
+            FALLBACK_MEMBERSHIP_EXPIRES_MS,
+            Duration::from_secs(FALLBACK_MEMBERSHIP_RENEWAL_SECS),
+        )
+    }
 }
 
+fn next_membership_renewal_params(
+    initial_created_ts_ms: u64,
+    renewal_now_ms: u64,
+    expires_ms: u64,
+) -> (u64, u64) {
+    (renewal_now_ms.max(initial_created_ts_ms), expires_ms)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_membership_heartbeat_task<S: MatrixRtcSignalling>(
     signalling: Arc<S>,
     room_id: String,
     focus: LivekitFocusSpec,
     delayed_leave_id: Option<String>,
     initial_ts_ms: u64,
+    expires_ms: u64,
     delayed_leave_period: Duration,
     renewal_period: Duration,
 ) -> JoinHandle<()> {
@@ -3475,7 +3561,10 @@ fn spawn_membership_heartbeat_task<S: MatrixRtcSignalling>(
         renewal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         if let Some(delay_id) = delayed_leave_id {
-            let mut delayed_interval = tokio::time::interval(delayed_leave_period);
+            let mut delayed_interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + delayed_leave_period,
+                delayed_leave_period,
+            );
             delayed_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
@@ -3483,14 +3572,14 @@ fn spawn_membership_heartbeat_task<S: MatrixRtcSignalling>(
                         let _ = signalling.restart_delayed_leave(&delay_id).await;
                     }
                     _ = renewal_interval.tick() => {
-                        let (refreshed_ts_ms, expires_ms) =
-                            next_membership_renewal_params(initial_ts_ms, now_ms());
+                        let (refreshed_ts_ms, renewed_expires_ms) =
+                            next_membership_renewal_params(initial_ts_ms, now_ms(), expires_ms);
                         if let Err(err) = signalling
                             .publish_membership(
                                 &room_id,
                                 vec![focus.clone()],
                                 Some(refreshed_ts_ms),
-                                expires_ms,
+                                renewed_expires_ms,
                             )
                             .await
                         {
@@ -3502,14 +3591,14 @@ fn spawn_membership_heartbeat_task<S: MatrixRtcSignalling>(
         } else {
             loop {
                 renewal_interval.tick().await;
-                let (refreshed_ts_ms, expires_ms) =
-                    next_membership_renewal_params(initial_ts_ms, now_ms());
+                let (refreshed_ts_ms, renewed_expires_ms) =
+                    next_membership_renewal_params(initial_ts_ms, now_ms(), expires_ms);
                 if let Err(err) = signalling
                     .publish_membership(
                         &room_id,
                         vec![focus.clone()],
                         Some(refreshed_ts_ms),
-                        expires_ms,
+                        renewed_expires_ms,
                     )
                     .await
                 {
@@ -4010,12 +4099,34 @@ pub(crate) fn trim_idle_process_memory() {
     ratrix_media::reclaim_idle_process_memory();
 }
 
+/// Flushes our `call.member` `{}` retraction and MSC4140 delayed-leave cancellation concurrently
+/// under a single bounded `1.5 s` timeout so clean leave, forced disconnect, and shutdown never
+/// leave zombie memberships or stall teardown.
+async fn flush_call_retraction<S: MatrixRtcSignalling>(
+    signalling: &Arc<S>,
+    room_id: &str,
+    delayed_leave_id: Option<String>,
+) {
+    let _ = tokio::time::timeout(CALL_RETRACTION_FLUSH_TIMEOUT, async {
+        if let Some(delay_id) = delayed_leave_id {
+            let (_, _) = tokio::join!(
+                signalling.cancel_delayed_leave(&delay_id),
+                signalling.clear_membership(room_id),
+            );
+        } else {
+            let _ = signalling.clear_membership(room_id).await;
+        }
+    })
+    .await;
+}
+
 async fn teardown_active_call<S: MatrixRtcSignalling>(
     active: &mut Option<ActiveCallRuntime>,
     signalling: &Arc<S>,
     shared_mixer: &Arc<SharedMixerGains>,
     evt_tx: &flume::Sender<RtcEvent>,
     telemetry_agg: &mut TelemetryAggregator,
+    is_shutdown: bool,
 ) {
     let Some(mut rt) = active.take() else {
         return;
@@ -4025,6 +4136,9 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
         t.abort();
         let _ = tokio::time::timeout(TASK_JOIN_TIMEOUT, t).await;
     }
+    // Flush our `call.member` `{}` retraction and MSC4140 cancel immediately (bounded to 1.5 s)
+    // BEFORE LiveKit/media teardown so a slow WebRTC disconnect or app shutdown never drops it.
+    flush_call_retraction(signalling, &rt.room_id, rt.delayed_leave_id.take()).await;
     if let Some(t) = rt.mic_pump_task.take() {
         t.abort();
         let _ = tokio::time::timeout(TASK_JOIN_TIMEOUT, t).await;
@@ -4062,24 +4176,19 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
         cleanup();
     }
     if let Some(mut session) = rt.session.take() {
-        let _ = tokio::time::timeout(RTC_TEARDOWN_TIMEOUT, session.disconnect()).await;
+        let disconnect_timeout = if is_shutdown {
+            CALL_RETRACTION_FLUSH_TIMEOUT
+        } else {
+            RTC_TEARDOWN_TIMEOUT
+        };
+        let _ = tokio::time::timeout(disconnect_timeout, session.disconnect()).await;
         // Drop the LiveKit session (releasing `LkRuntime`/`PeerConnectionFactory`) before
         // trimming the glibc arena so the large C++/Rust buffers are actually free.
         drop(session);
-        let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
+        if !is_shutdown {
+            let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
+        }
     }
-    if let Some(delay_id) = rt.delayed_leave_id.take() {
-        let _ = tokio::time::timeout(
-            RTC_TEARDOWN_TIMEOUT,
-            signalling.cancel_delayed_leave(&delay_id),
-        )
-        .await;
-    }
-    let _ = tokio::time::timeout(
-        RTC_TEARDOWN_TIMEOUT,
-        signalling.clear_membership(&rt.room_id),
-    )
-    .await;
     drop(rt.signalling_sub.take());
 
     shared_mixer.clear_slots();
@@ -4092,8 +4201,10 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
         rt.created_ts_ms,
     );
     drop(rt);
-    let _ = tokio::task::spawn_blocking(trim_idle_process_memory).await;
-    tracing::info!(room_id = %room_id, "LeaveCall teardown completed");
+    if !is_shutdown {
+        let _ = tokio::task::spawn_blocking(trim_idle_process_memory).await;
+    }
+    tracing::info!(room_id = %room_id, is_shutdown, "LeaveCall teardown completed");
 }
 
 #[derive(Debug, Default)]
@@ -9220,13 +9331,16 @@ mod tests {
             }
         }
 
-        // Pure renewal timestamp helper keeps membership valid past the 4-hour mark.
+        // Pure renewal timestamp helper keeps membership valid past the MSC4140 30-minute TTL.
         let initial_ts = 1_700_000_000_000u64;
-        let two_hours_later = initial_ts + (DEFAULT_MEMBERSHIP_EXPIRES_MS / 2);
-        let (renewed_ts, renewed_expires) =
-            next_membership_renewal_params(initial_ts, two_hours_later);
-        assert_eq!(renewed_ts, two_hours_later);
-        assert_eq!(renewed_expires, DEFAULT_MEMBERSHIP_EXPIRES_MS);
+        let fifteen_mins_later = initial_ts + (MSC4140_MEMBERSHIP_EXPIRES_MS / 2);
+        let (renewed_ts, renewed_expires) = next_membership_renewal_params(
+            initial_ts,
+            fifteen_mins_later,
+            MSC4140_MEMBERSHIP_EXPIRES_MS,
+        );
+        assert_eq!(renewed_ts, fifteen_mins_later);
+        assert_eq!(renewed_expires, MSC4140_MEMBERSHIP_EXPIRES_MS);
 
         let record = CallMemberRecord {
             user_id: "@alice:hs".to_owned(),
@@ -9236,9 +9350,9 @@ mod tests {
             expires_ms: renewed_expires,
             foci_preferred: vec![],
         };
-        // 5 hours after initial join (> 4h initial expiry), renewed membership is still active.
-        let five_hours_after_join = initial_ts + DEFAULT_MEMBERSHIP_EXPIRES_MS + 3_600_000;
-        assert!(!record.is_expired(five_hours_after_join));
+        // 40 min after initial join (> 30 min initial expiry), renewed membership is still active.
+        let forty_mins_after_join = initial_ts + MSC4140_MEMBERSHIP_EXPIRES_MS + 600_000;
+        assert!(!record.is_expired(forty_mins_after_join));
 
         // Heartbeat task renews m.call.member both when delayed_leave_id is Some and None.
         let sig = Arc::new(RecordingSignalling::default());
@@ -9252,6 +9366,7 @@ mod tests {
             focus,
             Some("delay-1".to_owned()),
             1_000,
+            MSC4140_MEMBERSHIP_EXPIRES_MS,
             Duration::from_millis(10),
             Duration::from_millis(20),
         );
@@ -9274,7 +9389,7 @@ mod tests {
         let publishes = sig.publishes.lock().unwrap();
         assert_eq!(publishes[0].0, "!r:hs");
         assert!(publishes[0].1.unwrap() > 1_000);
-        assert_eq!(publishes[0].2, DEFAULT_MEMBERSHIP_EXPIRES_MS);
+        assert_eq!(publishes[0].2, MSC4140_MEMBERSHIP_EXPIRES_MS);
     }
 
     #[tokio::test]
@@ -13988,5 +14103,235 @@ mod tests {
         let (third_sleep, third_scope) = slot.as_ref().expect("slot extended");
         assert!(third_sleep.deadline() > first_deadline);
         assert_eq!(*third_scope, HeapTrimScope::IdleOrTray);
+    }
+
+    #[tokio::test]
+    async fn msc4140_delayed_leave_cadence_cancel_on_leave_and_fallback_to_120s_ttl() {
+        // 1. Verify exact Layer 1 & Layer 2 timing invariants.
+        assert_eq!(DELAYED_LEAVE_TIMEOUT_MS, 15_000);
+        assert_eq!(DELAYED_LEAVE_HEARTBEAT_SECS, 5);
+        assert_eq!(
+            resolve_membership_ttl_and_renewal(true),
+            (1_800_000, Duration::from_secs(900))
+        );
+        assert_eq!(
+            resolve_membership_ttl_and_renewal(false),
+            (120_000, Duration::from_secs(60))
+        );
+        assert_eq!(CALL_RETRACTION_FLUSH_TIMEOUT, Duration::from_millis(1_500));
+
+        #[derive(Clone)]
+        struct SequenceSignalling {
+            supports_msc4140: bool,
+            schedule_returns: Option<String>,
+            events: Arc<StdMutex<Vec<String>>>,
+            published_expires: Arc<StdMutex<Vec<u64>>>,
+        }
+
+        impl SequenceSignalling {
+            fn new(supports_msc4140: bool, schedule_returns: Option<&str>) -> Self {
+                Self {
+                    supports_msc4140,
+                    schedule_returns: schedule_returns.map(str::to_owned),
+                    events: Arc::new(StdMutex::new(Vec::new())),
+                    published_expires: Arc::new(StdMutex::new(Vec::new())),
+                }
+            }
+        }
+
+        impl MatrixRtcSignalling for SequenceSignalling {
+            async fn local_identity(&self) -> Result<(String, String), RtcError> {
+                Ok(("@alice:hs".to_owned(), "ADEV".to_owned()))
+            }
+            async fn discover_livekit_foci(&self) -> Result<Vec<LivekitFocusSpec>, RtcError> {
+                Ok(vec![LivekitFocusSpec {
+                    alias: "!voice:hs".to_owned(),
+                    service_url: "https://lk.example.org".to_owned(),
+                }])
+            }
+            async fn fetch_room_members(
+                &self,
+                _room_id: &str,
+            ) -> Result<Vec<CallMemberRecord>, RtcError> {
+                Ok(vec![])
+            }
+            async fn publish_membership(
+                &self,
+                _room_id: &str,
+                _foci_preferred: Vec<LivekitFocusSpec>,
+                _created_ts_ms: Option<u64>,
+                expires_ms: u64,
+            ) -> Result<(), RtcError> {
+                self.published_expires.lock().unwrap().push(expires_ms);
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("publish:{expires_ms}"));
+                Ok(())
+            }
+            async fn clear_membership(&self, room_id: &str) -> Result<(), RtcError> {
+                self.events.lock().unwrap().push(format!("clear:{room_id}"));
+                Ok(())
+            }
+            async fn supports_delayed_leave(&self) -> bool {
+                self.supports_msc4140
+            }
+            async fn schedule_delayed_leave(
+                &self,
+                _room_id: &str,
+                delay_ms: u64,
+            ) -> Result<Option<String>, RtcError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("schedule:{delay_ms}"));
+                Ok(self.schedule_returns.clone())
+            }
+            async fn restart_delayed_leave(&self, delay_id: &str) -> Result<(), RtcError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("restart:{delay_id}"));
+                Ok(())
+            }
+            async fn cancel_delayed_leave(&self, delay_id: &str) -> Result<(), RtcError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("cancel:{delay_id}"));
+                Ok(())
+            }
+            async fn request_openid_token(&self) -> Result<OpenIdTokenPayload, RtcError> {
+                Ok(OpenIdTokenPayload {
+                    access_token: "tok".to_owned(),
+                    token_type: "Bearer".to_owned(),
+                    matrix_server_name: "hs".to_owned(),
+                    expires_in: 3600,
+                })
+            }
+            async fn send_encrypted_call_keys(
+                &self,
+                _room_id: &str,
+                _recipients: &[(String, String)],
+                _payload: &EncryptionKeysPayload,
+            ) -> Result<Vec<(String, String)>, RtcError> {
+                Ok(vec![])
+            }
+            async fn subscribe_signalling_events(
+                &self,
+                _room_id: &str,
+            ) -> Result<SignallingSubscription, RtcError> {
+                let (_tx, rx) = flume::bounded(4);
+                Ok(SignallingSubscription::new(rx, None))
+            }
+        }
+
+        let spawn_test_actor = |sig: Arc<SequenceSignalling>| {
+            let (bridge, endpoints) = create_rtc_bridge();
+            let (_vtx, vrx) = frame_channel(1);
+            let share_provider = Arc::new(ChannelScreenshareProvider::new(vrx, None));
+            let task = tokio::spawn(run_rtc_actor(
+                endpoints,
+                sig,
+                Arc::new(MockJwt),
+                Arc::new(MockTransport::default()),
+                Arc::new(crate::traits::NullAudioDevice),
+                Arc::new(StaticHardwareProbe(HardwareCapabilities::default())),
+                RtcActorOptions::with_screenshare(share_provider),
+            ));
+            (bridge, task)
+        };
+
+        // 2. Supported MSC4140: publishes 30-min call.member FIRST, schedules 15s delayed leave
+        //    immediately AFTER, and cancels + clears on LeaveCall.
+        let sig_ok = Arc::new(SequenceSignalling::new(true, Some("delay-42")));
+        let (bridge, actor_task) = spawn_test_actor(Arc::clone(&sig_ok));
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!voice:hs".to_owned(),
+        });
+        wait_for_rtc_state(&bridge.evt_rx, "MSC4140 call connected", |st| {
+            st.connection == CallConnectionState::Connected
+        })
+        .await;
+        {
+            let evs = sig_ok.events.lock().unwrap();
+            assert_eq!(evs[0], "publish:1800000");
+            assert_eq!(evs[1], "schedule:15000");
+        }
+        bridge.send(RtcCommand::LeaveCall);
+        wait_for_rtc_state(&bridge.evt_rx, "MSC4140 call left", |st| {
+            st.connection == CallConnectionState::Idle
+        })
+        .await;
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor_task).await;
+        {
+            let evs = sig_ok.events.lock().unwrap();
+            assert!(evs.iter().any(|e| e == "cancel:delay-42"));
+            assert!(evs.iter().any(|e| e == "clear:!voice:hs"));
+        }
+
+        // 3. Unsupported MSC4140 (`/versions` false): publishes 120 s fallback TTL directly,
+        //    skips schedule_delayed_leave completely, and flushes clear on Shutdown while in-call.
+        let sig_no = Arc::new(SequenceSignalling::new(false, None));
+        let (bridge2, actor_task2) = spawn_test_actor(Arc::clone(&sig_no));
+        bridge2.send(RtcCommand::JoinCall {
+            room_id: "!voice:hs".to_owned(),
+        });
+        wait_for_rtc_state(&bridge2.evt_rx, "fallback call connected", |st| {
+            st.connection == CallConnectionState::Connected
+        })
+        .await;
+        assert_eq!(*sig_no.published_expires.lock().unwrap(), vec![120_000]);
+        assert!(
+            !sig_no
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("schedule:")),
+            "must not probe schedule_delayed_leave when /versions reports unsupported"
+        );
+        // Shutdown directly while in-call MUST flush clear_membership!
+        bridge2.send(RtcCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), actor_task2)
+            .await
+            .expect("shutdown while in-call finishes within budget")
+            .expect("actor join");
+        assert!(sig_no
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "clear:!voice:hs"));
+
+        // 4. Runtime fallback: `/versions` advertised true, but schedule_delayed_leave returns
+        //    Ok(None) (404 / M_UNRECOGNIZED / M_UNSUPPORTED_ROOM_VERSION). Call MUST succeed and
+        //    tighten published TTL from 1_800_000 down to 120_000 ms!
+        let sig_fb = Arc::new(SequenceSignalling::new(true, None));
+        let (bridge3, actor_task3) = spawn_test_actor(Arc::clone(&sig_fb));
+        bridge3.send(RtcCommand::JoinCall {
+            room_id: "!voice:hs".to_owned(),
+        });
+        wait_for_rtc_state(&bridge3.evt_rx, "runtime fallback connected", |st| {
+            st.connection == CallConnectionState::Connected
+        })
+        .await;
+        assert_eq!(
+            *sig_fb.published_expires.lock().unwrap(),
+            vec![1_800_000, 120_000]
+        );
+        bridge3.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor_task3).await;
+
+        // 5. Idle shutdown triggers ZERO retraction network calls (0 ms idle shutdown overhead).
+        let sig_idle = Arc::new(SequenceSignalling::new(true, Some("unused")));
+        let (bridge4, actor_task4) = spawn_test_actor(Arc::clone(&sig_idle));
+        bridge4.send(RtcCommand::Shutdown);
+        tokio::time::timeout(Duration::from_millis(500), actor_task4)
+            .await
+            .expect("idle shutdown must be immediate")
+            .expect("idle actor join");
+        assert!(sig_idle.events.lock().unwrap().is_empty());
     }
 }

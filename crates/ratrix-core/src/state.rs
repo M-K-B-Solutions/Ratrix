@@ -134,6 +134,65 @@ pub enum CallNotificationType {
     Notify,
 }
 
+/// Maximum stale self `call.member` retractions performed during a single startup/reconnect sweep.
+pub const MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS: usize = 16;
+
+/// Minimum single-shot wake-up delay (ms) for call-member / incoming-call expiry pruning so
+/// already-due entries never spin in a busy loop.
+pub const MIN_CALL_EXPIRY_WAKEUP_DELAY_MS: u64 = 1_000;
+
+/// Selects joined room IDs containing a live/hydrated `call.member` record belonging to our own
+/// `(local_user_id, local_device_id)` when no local RTC call is active (`active_local_call_room_id`
+/// is `None`).
+///
+/// Bounded to [`MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS`], never selects other users or other devices,
+/// and returns empty whenever a local call is already active.
+pub fn select_stale_self_call_member_rooms(
+    active_call_members: &BTreeMap<String, Vec<ActiveCallMember>>,
+    local_user_id: &str,
+    local_device_id: &str,
+    active_local_call_room_id: Option<&str>,
+) -> Vec<String> {
+    if active_local_call_room_id.is_some() {
+        return Vec::new();
+    }
+    let uid = local_user_id.trim();
+    let did = local_device_id.trim();
+    if uid.is_empty() || did.is_empty() {
+        return Vec::new();
+    }
+    let mut rooms = Vec::new();
+    for (room_id, members) in active_call_members {
+        if members
+            .iter()
+            .any(|m| m.user_id == uid && m.device_id == did)
+        {
+            rooms.push(room_id.clone());
+            if rooms.len() >= MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS {
+                break;
+            }
+        }
+    }
+    rooms
+}
+
+/// Computes the single-shot sleep deadline `(deadline_ms, sleep_duration)` targeting the earliest
+/// expiring call member or incoming call in `state` relative to `now_ms`.
+///
+/// Returns `None` when no active call members or incoming calls exist so the actor disarms its
+/// timer completely (`0` idle wake-ups). Clamps the sleep duration to at least
+/// [`MIN_CALL_EXPIRY_WAKEUP_DELAY_MS`] (`1 s`).
+pub fn compute_next_call_expiry_wakeup(
+    state: &AppState,
+    now_ms: u64,
+) -> Option<(u64, std::time::Duration)> {
+    let deadline_ms = state.next_call_expiry_deadline_ms()?;
+    let delay_ms = deadline_ms
+        .saturating_sub(now_ms)
+        .max(MIN_CALL_EXPIRY_WAKEUP_DELAY_MS);
+    Some((deadline_ms, std::time::Duration::from_millis(delay_ms)))
+}
+
 /// Active deduplicated `m.call.member` / `org.matrix.msc3401.call.member` / `m.rtc.member` participant record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveCallMember {
@@ -1751,6 +1810,36 @@ impl AppState {
     #[inline]
     pub fn space_has_active_call(&self, space_id: &str) -> bool {
         self.space_has_active_call_at(space_id, current_unix_ms())
+    }
+
+    /// Computes the earliest Unix-ms deadline at which any tracked `active_call_members` entry
+    /// or `incoming_call` expires, or `None` when both are empty (so callers disarm timers).
+    pub fn next_call_expiry_deadline_ms(&self) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        for members in self.active_call_members.values() {
+            for m in members {
+                // `is_live_at(now)` returns false strictly when `now > created_ts_ms + expires_ms`
+                // (or immediately when `expires_ms == 0`).
+                let exp_ts = if m.expires_ms == 0 {
+                    0
+                } else {
+                    m.created_ts_ms
+                        .saturating_add(m.expires_ms)
+                        .saturating_add(1)
+                };
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(exp_ts),
+                    None => exp_ts,
+                });
+            }
+        }
+        if let Some(ref inc) = self.incoming_call {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(inc.expires_at_ms),
+                None => inc.expires_at_ms,
+            });
+        }
+        earliest
     }
 
     /// Prunes expired `ActiveCallMember` entries (e.g., from peers that crashed without sending
@@ -8985,7 +9074,10 @@ mod tests {
         },
         protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent},
         soundboard_pack::{SoundboardClipEntry, SoundboardPack},
-        state::AppState,
+        state::{
+            compute_next_call_expiry_wakeup, select_stale_self_call_member_rooms, ActiveCallMember,
+            AppState, MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS, MIN_CALL_EXPIRY_WAKEUP_DELAY_MS,
+        },
     };
 
     #[test]
@@ -17946,5 +18038,189 @@ mod tests {
             caller_mxid: "@mod:hs".to_owned(),
         });
         assert!(revoked_summary.effects.is_empty());
+    }
+
+    #[test]
+    fn single_shot_call_expiry_wakeup_computes_earliest_deadline_prunes_and_disarms() {
+        let mut state = AppState::default();
+        // Empty state disarms timer completely (0 wakeups).
+        assert_eq!(state.next_call_expiry_deadline_ms(), None);
+        assert_eq!(compute_next_call_expiry_wakeup(&state, 10_000), None);
+
+        let r1 = RoomItem {
+            id: "!r1:hs".to_owned(),
+            space_id: "!sp:hs".to_owned(),
+            name: "Voice 1".to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Voice,
+            is_direct: false,
+            dm_peer_mxid: None,
+            is_encrypted: false,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 2,
+            last_activity_ts: None,
+        };
+        let r2 = RoomItem {
+            id: "!r2:hs".to_owned(),
+            active_participants: 1,
+            ..r1.clone()
+        };
+        state.rooms = Arc::new(vec![r1, r2]);
+        state.active_call_members.insert(
+            "!r1:hs".to_owned(),
+            vec![
+                ActiveCallMember {
+                    user_id: "@bob:hs".to_owned(),
+                    device_id: "BDEV".to_owned(),
+                    created_ts_ms: 100_000,
+                    expires_ms: 120_000, // expires at 220_001
+                    display_name: None,
+                    avatar_url: None,
+                },
+                ActiveCallMember {
+                    user_id: "@carol:hs".to_owned(),
+                    device_id: "CDEV".to_owned(),
+                    created_ts_ms: 100_000,
+                    expires_ms: 60_000, // earliest: expires at 160_001
+                    display_name: None,
+                    avatar_url: None,
+                },
+            ],
+        );
+        state.active_call_members.insert(
+            "!r2:hs".to_owned(),
+            vec![ActiveCallMember {
+                user_id: "@dave:hs".to_owned(),
+                device_id: "DDEV".to_owned(),
+                created_ts_ms: 150_000,
+                expires_ms: 120_000, // expires at 270_001
+                display_name: None,
+                avatar_url: None,
+            }],
+        );
+
+        let (deadline1, sleep1) =
+            compute_next_call_expiry_wakeup(&state, 120_000).expect("armed for earliest member");
+        assert_eq!(deadline1, 160_001);
+        assert_eq!(sleep1, std::time::Duration::from_millis(40_001));
+
+        // Already-due deadline clamps to minimum 1 s so timer never busy-loops.
+        let (deadline_past, sleep_past) =
+            compute_next_call_expiry_wakeup(&state, 160_500).expect("armed for past deadline");
+        assert_eq!(deadline_past, 160_001);
+        assert_eq!(
+            sleep_past,
+            std::time::Duration::from_millis(MIN_CALL_EXPIRY_WAKEUP_DELAY_MS)
+        );
+
+        // Pruning at deadline1 removes Carol only and advances next deadline to Bob (220_001).
+        assert!(state.prune_expired_call_members(deadline1));
+        assert_eq!(state.active_call_members["!r1:hs"].len(), 1);
+        assert_eq!(state.active_call_members["!r1:hs"][0].user_id, "@bob:hs");
+        assert_eq!(state.rooms[0].active_participants, 1);
+        let (deadline2, sleep2) =
+            compute_next_call_expiry_wakeup(&state, deadline1).expect("armed for Bob");
+        assert_eq!(deadline2, 220_001);
+        assert_eq!(sleep2, std::time::Duration::from_millis(60_000));
+
+        // Pruning past Dave's expiry empties active_call_members and disarms timer completely.
+        assert!(state.prune_expired_call_members(270_001));
+        assert!(state.active_call_members.is_empty());
+        assert_eq!(state.rooms[0].active_participants, 0);
+        assert_eq!(state.rooms[1].active_participants, 0);
+        assert_eq!(compute_next_call_expiry_wakeup(&state, 270_001), None);
+    }
+
+    #[test]
+    fn startup_self_zombie_room_selector_isolates_local_device_and_respects_active_call() {
+        let mut by_room: BTreeMap<String, Vec<ActiveCallMember>> = BTreeMap::new();
+        by_room.insert(
+            "!stale-self:hs".to_owned(),
+            vec![
+                ActiveCallMember {
+                    user_id: "@alice:hs".to_owned(),
+                    device_id: "DEV_LOCAL".to_owned(),
+                    created_ts_ms: 1_000,
+                    expires_ms: 120_000,
+                    display_name: None,
+                    avatar_url: None,
+                },
+                ActiveCallMember {
+                    user_id: "@bob:hs".to_owned(),
+                    device_id: "DEV_BOB".to_owned(),
+                    created_ts_ms: 1_000,
+                    expires_ms: 120_000,
+                    display_name: None,
+                    avatar_url: None,
+                },
+            ],
+        );
+        // Same user on a DIFFERENT device must NEVER be touched.
+        by_room.insert(
+            "!other-device:hs".to_owned(),
+            vec![ActiveCallMember {
+                user_id: "@alice:hs".to_owned(),
+                device_id: "DEV_PHONE".to_owned(),
+                created_ts_ms: 2_000,
+                expires_ms: 120_000,
+                display_name: None,
+                avatar_url: None,
+            }],
+        );
+        // Another user only must NEVER be touched.
+        by_room.insert(
+            "!other-user:hs".to_owned(),
+            vec![ActiveCallMember {
+                user_id: "@bob:hs".to_owned(),
+                device_id: "DEV_LOCAL".to_owned(),
+                created_ts_ms: 3_000,
+                expires_ms: 120_000,
+                display_name: None,
+                avatar_url: None,
+            }],
+        );
+
+        // When RTC is idle (`None`), selects ONLY `!stale-self:hs`.
+        assert_eq!(
+            select_stale_self_call_member_rooms(&by_room, "@alice:hs", "DEV_LOCAL", None),
+            vec!["!stale-self:hs".to_owned()]
+        );
+
+        // When a local call is already active, returns empty (never risks retracting active call).
+        assert!(select_stale_self_call_member_rooms(
+            &by_room,
+            "@alice:hs",
+            "DEV_LOCAL",
+            Some("!stale-self:hs")
+        )
+        .is_empty());
+        assert!(select_stale_self_call_member_rooms(
+            &by_room,
+            "@alice:hs",
+            "DEV_LOCAL",
+            Some("!another-call:hs")
+        )
+        .is_empty());
+
+        // Enforces bounded MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS cap.
+        let mut many: BTreeMap<String, Vec<ActiveCallMember>> = BTreeMap::new();
+        for idx in 0..(MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS + 8) {
+            many.insert(
+                format!("!r{idx:02}:hs"),
+                vec![ActiveCallMember {
+                    user_id: "@alice:hs".to_owned(),
+                    device_id: "DEV_LOCAL".to_owned(),
+                    created_ts_ms: 1_000,
+                    expires_ms: 120_000,
+                    display_name: None,
+                    avatar_url: None,
+                }],
+            );
+        }
+        assert_eq!(
+            select_stale_self_call_member_rooms(&many, "@alice:hs", "DEV_LOCAL", None).len(),
+            MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS
+        );
     }
 }

@@ -1259,6 +1259,8 @@ struct ActiveSdkSession {
     sync_join: Option<JoinHandle<()>>,
     evt_tx: flume::Sender<BackendEvent>,
     maps: Arc<StdMutex<SdkRuntimeMaps>>,
+    /// Cached once per session from `/_matrix/client/versions` (`unstable_features["org.matrix.msc4140"]`).
+    msc4140_supported: Arc<StdMutex<Option<bool>>>,
 }
 
 impl ActiveSdkSession {
@@ -1311,6 +1313,9 @@ pub struct MatrixSdkBackend {
     in_flight_fetch_room_members: InFlightRoomSingleflight<RoomMembersSnapshot>,
     in_flight_fetch_pinned_messages: InFlightRoomSingleflight<RoomPinnedSnapshot>,
     in_flight_fetch_space_settings: InFlightRoomSingleflight<SpaceSettingsSnapshot>,
+    /// Currently active local RTC call room (updated by `rtc_host` / `MatrixSdkSignalling`) so
+    /// startup/reconnect self-zombie sweeps never touch a call we just joined.
+    active_local_call_room: Arc<StdMutex<Option<String>>>,
 }
 
 impl MatrixSdkBackend {
@@ -2144,12 +2149,15 @@ impl MatrixSdkBackend {
             guard.watcher_aborts.push(room_keys_abort);
         }
 
+        let msc4140_supported = Arc::new(StdMutex::new(None));
         let sync_join = spawn_background_sync(
             client.clone(),
             Arc::clone(&maps),
             evt_tx.clone(),
             e2ee_init_rx.clone(),
             sync_shutdown_rx,
+            Arc::clone(&msc4140_supported),
+            Arc::clone(&self.active_local_call_room),
         );
 
         let meta = SessionMeta {
@@ -2170,6 +2178,7 @@ impl MatrixSdkBackend {
             sync_join: Some(sync_join),
             evt_tx,
             maps,
+            msc4140_supported,
         });
 
         Ok(meta)
@@ -2199,6 +2208,64 @@ impl MatrixSdkBackend {
     pub async fn sdk_client(&self) -> Option<Client> {
         let guard = self.active.read().await;
         guard.as_ref().map(|active| active.client.clone())
+    }
+
+    /// Updates the currently active local RTC call room (`Some(room_id)` while joining/connected,
+    /// `None` when idle) so startup/reconnect self-zombie sweeps never touch an active local call.
+    pub fn set_local_call_room(&self, room_id: Option<String>) {
+        *self
+            .active_local_call_room
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = room_id.filter(|r| !r.trim().is_empty());
+    }
+
+    /// Returns the currently active local RTC call room, if any.
+    pub fn active_local_call_room(&self) -> Option<String> {
+        self.active_local_call_room
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Returns whether the active session's homeserver advertises
+    /// `unstable_features["org.matrix.msc4140"] == true` in `/_matrix/client/versions`.
+    ///
+    /// Queries `/_matrix/client/versions` at most once per session (cached on `ActiveSdkSession`,
+    /// reusing the initial sync version discovery with zero repeated polling).
+    pub async fn supports_msc4140_delayed_events(&self) -> bool {
+        let (client, cache) = {
+            let guard = self.active.read().await;
+            let Some(active) = guard.as_ref() else {
+                return false;
+            };
+            if let Some(cached) = *active
+                .msc4140_supported
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+            {
+                return cached;
+            }
+            (active.client.clone(), Arc::clone(&active.msc4140_supported))
+        };
+
+        match client.supported_versions().await {
+            Ok(supported) => {
+                let enabled = supports_msc4140_from_versions(&supported);
+                *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(enabled);
+                tracing::debug!(
+                    msc4140_supported = enabled,
+                    "Cached homeserver MSC4140 support from /_matrix/client/versions"
+                );
+                enabled
+            }
+            Err(err) => {
+                tracing::debug!(
+                    ?err,
+                    "Failed querying /_matrix/client/versions for MSC4140 capability; falling back to short TTL"
+                );
+                false
+            }
+        }
     }
 
     /// Reads the local user's authoritative call power-level tuple
@@ -9092,6 +9159,15 @@ enum SlidingSyncErrorAction {
     BackoffAndReconnect,
 }
 
+/// Returns `true` when `/_matrix/client/versions` advertises
+/// `unstable_features["org.matrix.msc4140"] == true`.
+pub(crate) fn supports_msc4140_from_versions(supported: &SupportedVersions) -> bool {
+    supported
+        .features
+        .iter()
+        .any(|f| f.as_str() == "org.matrix.msc4140")
+}
+
 fn select_sync_transport_mode(supported: &SupportedVersions) -> SyncTransportMode {
     match SlidingSyncVersionBuilder::Discover.build(Some(supported)) {
         Ok(SlidingSyncVersion::Stable | SlidingSyncVersion::Unstable) => {
@@ -9226,6 +9302,8 @@ fn spawn_background_sync(
     evt_tx: flume::Sender<BackendEvent>,
     mut e2ee_init_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    msc4140_supported: Arc<StdMutex<Option<bool>>>,
+    active_local_call_room: Arc<StdMutex<Option<String>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if *shutdown_rx.borrow() {
@@ -9247,7 +9325,9 @@ fn spawn_background_sync(
 
         emit_encryption_status(&client, &evt_tx).await;
 
-        let Some(mode) = discover_sync_transport_mode(&client, &evt_tx, &mut shutdown_rx).await
+        let Some(mode) =
+            discover_sync_transport_mode(&client, &evt_tx, &mut shutdown_rx, &msc4140_supported)
+                .await
         else {
             return;
         };
@@ -9258,13 +9338,27 @@ fn spawn_background_sync(
         match mode {
             SyncTransportMode::NativeSlidingSync => {
                 tracing::info!("Homeserver advertises MSC4186; starting native Sliding Sync");
-                run_native_sliding_sync_loop(&client, &maps, &evt_tx, &mut shutdown_rx).await;
+                run_native_sliding_sync_loop(
+                    &client,
+                    &maps,
+                    &evt_tx,
+                    &mut shutdown_rx,
+                    &active_local_call_room,
+                )
+                .await;
             }
             SyncTransportMode::LegacySyncV2 => {
                 tracing::info!(
                     "Homeserver does not advertise MSC4186; falling back to /sync v2 exclusively"
                 );
-                run_legacy_sync_v2_loop(&client, &maps, &evt_tx, &mut shutdown_rx).await;
+                run_legacy_sync_v2_loop(
+                    &client,
+                    &maps,
+                    &evt_tx,
+                    &mut shutdown_rx,
+                    &active_local_call_room,
+                )
+                .await;
             }
         }
     })
@@ -9274,6 +9368,7 @@ async fn discover_sync_transport_mode(
     client: &Client,
     evt_tx: &flume::Sender<BackendEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    msc4140_supported: &Arc<StdMutex<Option<bool>>>,
 ) -> Option<SyncTransportMode> {
     let mut consecutive_errors: u32 = 0;
     loop {
@@ -9291,7 +9386,15 @@ async fn discover_sync_transport_mode(
             res = client.supported_versions() => res,
         };
         match versions_res {
-            Ok(supported) => return Some(select_sync_transport_mode(&supported)),
+            Ok(supported) => {
+                let msc4140 = supports_msc4140_from_versions(&supported);
+                *msc4140_supported.lock().unwrap_or_else(|p| p.into_inner()) = Some(msc4140);
+                tracing::debug!(
+                    msc4140_supported = msc4140,
+                    "Discovered homeserver capabilities from /_matrix/client/versions"
+                );
+                return Some(select_sync_transport_mode(&supported));
+            }
             Err(err) => {
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 let backoff = compute_transient_sync_backoff(consecutive_errors);
@@ -9323,6 +9426,7 @@ async fn run_native_sliding_sync_loop(
     maps: &Arc<StdMutex<SdkRuntimeMaps>>,
     evt_tx: &flume::Sender<BackendEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    active_local_call_room: &Arc<StdMutex<Option<String>>>,
 ) {
     let mut build_errors: u32 = 0;
     let sliding_sync = loop {
@@ -9373,6 +9477,7 @@ async fn run_native_sliding_sync_loop(
     let topology_notify = Arc::clone(&lock_maps(maps).topology_notify);
     let mut lifecycle_gate = SyncLifecycleGate::default();
     let mut initial_snapshots_emitted = false;
+    let mut self_zombie_sweep_pending = true;
 
     loop {
         if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
@@ -9438,8 +9543,25 @@ async fn run_native_sliding_sync_loop(
                         }
                         // Topology has no dedicated SDK room-list/space watcher in
                         // `install_session`, so it stays on the throttled scan path.
-                        if topology_throttle.should_emit(Instant::now()) {
-                            emit_topology_snapshot(client, maps, evt_tx).await;
+                        let hydrated_call_members = if topology_throttle.should_emit(Instant::now())
+                        {
+                            Some(emit_topology_snapshot(client, maps, evt_tx).await)
+                        } else {
+                            None
+                        };
+                        if self_zombie_sweep_pending {
+                            if let Some(hydrated) = hydrated_call_members.as_ref() {
+                                self_zombie_sweep_pending = false;
+                                sweep_stale_self_call_members(
+                                    client,
+                                    maps,
+                                    evt_tx,
+                                    hydrated,
+                                    active_local_call_room,
+                                    shutdown_rx,
+                                )
+                                .await;
+                            }
                         }
                         if !first_sync_logged {
                             first_sync_logged = true;
@@ -9481,6 +9603,7 @@ async fn run_native_sliding_sync_loop(
                     );
                     sliding_sync.expire_session().await;
                     lifecycle_gate.on_reconnecting();
+                    self_zombie_sweep_pending = true;
                     if evt_tx
                         .send_async(BackendEvent::SyncLifecycleChanged(
                             SyncLifecycle::Reconnecting,
@@ -9505,6 +9628,7 @@ async fn run_native_sliding_sync_loop(
                         "Transient Sliding Sync error; backing off before reconnect"
                     );
                     lifecycle_gate.on_reconnecting();
+                    self_zombie_sweep_pending = true;
                     if evt_tx
                         .send_async(BackendEvent::SyncLifecycleChanged(
                             SyncLifecycle::Reconnecting,
@@ -9567,6 +9691,7 @@ async fn run_legacy_sync_v2_loop(
     maps: &Arc<StdMutex<SdkRuntimeMaps>>,
     evt_tx: &flume::Sender<BackendEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    active_local_call_room: &Arc<StdMutex<Option<String>>>,
 ) {
     let mut settings = SyncSettings::default().timeout(Duration::from_secs(15));
     let mut consecutive_errors: u32 = 0;
@@ -9575,6 +9700,7 @@ async fn run_legacy_sync_v2_loop(
     let topology_notify = Arc::clone(&lock_maps(maps).topology_notify);
     let mut lifecycle_gate = SyncLifecycleGate::default();
     let mut initial_snapshots_emitted = false;
+    let mut self_zombie_sweep_pending = true;
     loop {
         if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
             return;
@@ -9622,8 +9748,24 @@ async fn run_legacy_sync_v2_loop(
                 }
                 // Topology has no dedicated SDK room-list/space watcher in
                 // `install_session`, so it stays on the throttled sync-driven path.
-                if topology_throttle.should_emit(Instant::now()) {
-                    emit_topology_snapshot(client, maps, evt_tx).await;
+                let hydrated_call_members = if topology_throttle.should_emit(Instant::now()) {
+                    Some(emit_topology_snapshot(client, maps, evt_tx).await)
+                } else {
+                    None
+                };
+                if self_zombie_sweep_pending {
+                    if let Some(hydrated) = hydrated_call_members.as_ref() {
+                        self_zombie_sweep_pending = false;
+                        sweep_stale_self_call_members(
+                            client,
+                            maps,
+                            evt_tx,
+                            hydrated,
+                            active_local_call_room,
+                            shutdown_rx,
+                        )
+                        .await;
+                    }
                 }
                 if !first_sync_logged {
                     first_sync_logged = true;
@@ -9648,6 +9790,7 @@ async fn run_legacy_sync_v2_loop(
                     "Legacy /sync v2 iteration failed; backing off"
                 );
                 lifecycle_gate.on_reconnecting();
+                self_zombie_sweep_pending = true;
                 if evt_tx
                     .send_async(BackendEvent::SyncLifecycleChanged(
                         SyncLifecycle::Reconnecting,
@@ -10229,7 +10372,7 @@ async fn emit_topology_snapshot(
     client: &Client,
     maps: &Arc<StdMutex<SdkRuntimeMaps>>,
     evt_tx: &flume::Sender<BackendEvent>,
-) {
+) -> BTreeMap<String, Vec<ActiveCallMember>> {
     let now = Instant::now();
     let all_rooms = client.rooms();
     let mut spaces = Vec::new();
@@ -10581,7 +10724,7 @@ async fn emit_topology_snapshot(
         .await;
     let _ = evt_tx
         .send_async(BackendEvent::ActiveCallMembersHydrated {
-            by_room: active_call_members_by_room,
+            by_room: active_call_members_by_room.clone(),
         })
         .await;
     emit_pending_invites_snapshot(client, evt_tx).await;
@@ -10595,6 +10738,7 @@ async fn emit_topology_snapshot(
             room_ids: knocked_room_ids,
         })
         .await;
+    active_call_members_by_room
 }
 
 async fn emit_pending_invites_snapshot(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
@@ -10721,6 +10865,222 @@ fn is_empty_call_member_content(content: &serde_json::Value) -> bool {
         }
     }
     false
+}
+
+/// Retraction target `(event_type, state_key)` for a stale self `call.member` state event
+/// owned exclusively by `(local_user_id, local_device_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StaleSelfCallMemberTarget {
+    event_type: String,
+    state_key: String,
+}
+
+/// Pure selector identifying non-empty per-device MatrixRTC `call.member` state events owned
+/// exclusively by `(local_user_id, local_device_id)` so startup/reconnect self-zombie sweeps
+/// never touch other users, other devices, or shared legacy `memberships` state keys.
+fn collect_stale_self_call_member_targets(
+    raw_events: &[serde_json::Value],
+    local_user_id: &str,
+    local_device_id: &str,
+) -> Vec<StaleSelfCallMemberTarget> {
+    let uid = local_user_id.trim();
+    let did = local_device_id.trim();
+    if uid.is_empty() || did.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: BTreeSet<StaleSelfCallMemberTarget> = BTreeSet::new();
+    for val in raw_events {
+        let Some(ev_type) = val
+            .get("type")
+            .and_then(|v| v.as_str())
+            .filter(|t| is_call_member_state_event_type(t))
+        else {
+            continue;
+        };
+        let Some(sender) = val.get("sender").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if sender != uid {
+            continue;
+        }
+        let state_key = val.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(content) = val.get("content") else {
+            continue;
+        };
+        if is_empty_call_member_content(content) {
+            continue;
+        }
+        // Never overwrite a legacy shared-across-devices `memberships` array state event.
+        if content.get("memberships").is_some() {
+            continue;
+        }
+        let matches_device = parse_call_member_state_key_device_id(uid, state_key).as_deref()
+            == Some(did)
+            && content
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .is_none_or(|d| d == did);
+        if !matches_device {
+            continue;
+        }
+        seen.insert(StaleSelfCallMemberTarget {
+            event_type: ev_type.to_owned(),
+            state_key: state_key.to_owned(),
+        });
+        if seen.len() >= crate::state::MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS {
+            break;
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// Startup & reconnect self-zombie sweep (Layer 3):
+/// Scans hydrated `active_call_members` while no local RTC call is active (`rtc` idle) and
+/// publishes empty `{}` state-event retractions for any stale `(local_user_id, local_device_id)`
+/// `call.member` state events left behind by a crashed or abruptly disconnected prior session.
+async fn sweep_stale_self_call_members(
+    client: &Client,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+    hydrated_call_members: &BTreeMap<String, Vec<ActiveCallMember>>,
+    active_local_call_room: &Arc<StdMutex<Option<String>>>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    let active_room = active_local_call_room
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if active_room.is_some() {
+        return;
+    }
+    let (Some(user_id), Some(device_id)) = (client.user_id(), client.device_id()) else {
+        return;
+    };
+    let candidate_rooms = crate::state::select_stale_self_call_member_rooms(
+        hydrated_call_members,
+        user_id.as_str(),
+        device_id.as_str(),
+        active_room.as_deref(),
+    );
+    if candidate_rooms.is_empty() {
+        return;
+    }
+
+    let Ok(empty_raw) = serde_json::value::to_raw_value(&serde_json::json!({})) else {
+        return;
+    };
+    let mut remaining_budget = crate::state::MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS;
+
+    for room_id_str in candidate_rooms {
+        if remaining_budget == 0 || *shutdown_rx.borrow() {
+            break;
+        }
+        // Re-check before touching each room so an active join started mid-sweep is never touched.
+        if active_local_call_room
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            break;
+        }
+        let Ok(parsed_room) = RoomId::parse(&room_id_str) else {
+            continue;
+        };
+        let Some(room) = client
+            .get_room(&parsed_room)
+            .filter(|r| r.state() == RoomState::Joined && !r.is_space())
+        else {
+            continue;
+        };
+
+        let mut raw_vals = Vec::new();
+        for ev_type in [
+            CALL_MEMBER_MSC3401_EVENT_TYPE,
+            CALL_MEMBER_STABLE_EVENT_TYPE,
+            RTC_MEMBER_EVENT_TYPE,
+            MSC4143_RTC_MEMBER_EVENT_TYPE,
+        ] {
+            let Ok(raw_events) = room.get_state_events(StateEventType::from(ev_type)).await else {
+                continue;
+            };
+            for raw_ev in raw_events {
+                let RawAnySyncOrStrippedState::Sync(raw) = raw_ev else {
+                    continue;
+                };
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.json().get()) {
+                    raw_vals.push(val);
+                }
+            }
+        }
+
+        let targets =
+            collect_stale_self_call_member_targets(&raw_vals, user_id.as_str(), device_id.as_str());
+        if targets.is_empty() {
+            continue;
+        }
+
+        let mut retracted_any = false;
+        for target in targets {
+            if remaining_budget == 0 || *shutdown_rx.borrow() {
+                break;
+            }
+            if active_local_call_room
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+            {
+                break;
+            }
+            remaining_budget -= 1;
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                room.send_state_event_raw(&target.event_type, &target.state_key, empty_raw.clone()),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    retracted_any = true;
+                    tracing::info!(
+                        room_id = %room_id_str,
+                        event_type = %target.event_type,
+                        state_key = %target.state_key,
+                        "Retracted stale self call.member zombie on startup/reconnect sweep"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        ?err,
+                        room_id = %room_id_str,
+                        event_type = %target.event_type,
+                        state_key = %target.state_key,
+                        "Failed retracting stale self call.member zombie; skipping"
+                    );
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        room_id = %room_id_str,
+                        event_type = %target.event_type,
+                        "Timed out retracting stale self call.member zombie; skipping"
+                    );
+                }
+            }
+        }
+
+        if retracted_any {
+            let mut refreshed = collect_active_call_members(&room, maps).await;
+            refreshed
+                .retain(|m| !(m.user_id == user_id.as_str() && m.device_id == device_id.as_str()));
+            let _ = evt_tx
+                .send_async(BackendEvent::RoomCallMembersUpdated {
+                    room_id: room_id_str,
+                    members: refreshed,
+                })
+                .await;
+        }
+    }
 }
 
 /// Collects deduplicated `event_id`s of active (non-empty) MatrixRTC `call.member` state events
@@ -16749,6 +17109,108 @@ mod tests {
         assert_eq!(
             detect_external_call_member_removal(&external_redaction, "@alice:hs"),
             None
+        );
+    }
+
+    #[test]
+    fn versions_msc4140_feature_detection_handles_enabled_disabled_and_absent() {
+        let mut resp_enabled = get_supported_versions::Response::new(vec![]);
+        resp_enabled.unstable_features = [("org.matrix.msc4140".to_owned(), true)].into();
+        assert!(supports_msc4140_from_versions(
+            &resp_enabled.as_supported_versions()
+        ));
+
+        let mut resp_disabled = get_supported_versions::Response::new(vec![]);
+        resp_disabled.unstable_features = [("org.matrix.msc4140".to_owned(), false)].into();
+        assert!(!supports_msc4140_from_versions(
+            &resp_disabled.as_supported_versions()
+        ));
+
+        let resp_absent = get_supported_versions::Response::new(vec![]);
+        assert!(!supports_msc4140_from_versions(
+            &resp_absent.as_supported_versions()
+        ));
+    }
+
+    #[test]
+    fn collect_stale_self_call_member_targets_isolates_local_device_and_skips_legacy_shared_state()
+    {
+        let raw_events = vec![
+            // 1. Stale MSC3401 per-device event for our own (alice, DEV1) -> MUST retract.
+            serde_json::json!({
+                "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+                "sender": "@alice:hs",
+                "state_key": "_@alice:hs_DEV1_m.call",
+                "content": {
+                    "application": "m.call",
+                    "device_id": "DEV1",
+                    "expires": 120000
+                }
+            }),
+            // 2. Stale stable m.call.member per-device event for our own (alice, DEV1) -> MUST retract.
+            serde_json::json!({
+                "type": CALL_MEMBER_STABLE_EVENT_TYPE,
+                "sender": "@alice:hs",
+                "state_key": "_@alice:hs_DEV1",
+                "content": {
+                    "application": "m.call",
+                    "device_id": "DEV1"
+                }
+            }),
+            // 3. Already-empty {} retraction -> MUST ignore.
+            serde_json::json!({
+                "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+                "sender": "@alice:hs",
+                "state_key": "_@alice:hs_DEV1_m.call",
+                "content": {}
+            }),
+            // 4. Same user on a DIFFERENT device (DEV_PHONE) -> MUST ignore.
+            serde_json::json!({
+                "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+                "sender": "@alice:hs",
+                "state_key": "_@alice:hs_DEV_PHONE_m.call",
+                "content": {
+                    "application": "m.call",
+                    "device_id": "DEV_PHONE"
+                }
+            }),
+            // 5. Another user (@bob:hs) -> MUST ignore.
+            serde_json::json!({
+                "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+                "sender": "@bob:hs",
+                "state_key": "_@bob:hs_DEV1_m.call",
+                "content": {
+                    "application": "m.call",
+                    "device_id": "DEV1"
+                }
+            }),
+            // 6. Legacy shared `memberships` array state event -> MUST NOT overwrite (may contain other devices).
+            serde_json::json!({
+                "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+                "sender": "@alice:hs",
+                "state_key": "@alice:hs",
+                "content": {
+                    "memberships": [
+                        { "application": "m.call", "device_id": "DEV1" },
+                        { "application": "m.call", "device_id": "DEV_PHONE" }
+                    ]
+                }
+            }),
+        ];
+
+        let targets = collect_stale_self_call_member_targets(&raw_events, "@alice:hs", "DEV1");
+        assert_eq!(
+            targets,
+            vec![
+                StaleSelfCallMemberTarget {
+                    event_type: CALL_MEMBER_STABLE_EVENT_TYPE.to_owned(),
+                    state_key: "_@alice:hs_DEV1".to_owned(),
+                },
+                StaleSelfCallMemberTarget {
+                    event_type: CALL_MEMBER_MSC3401_EVENT_TYPE.to_owned(),
+                    state_key: "_@alice:hs_DEV1_m.call".to_owned(),
+                },
+            ]
         );
     }
 }

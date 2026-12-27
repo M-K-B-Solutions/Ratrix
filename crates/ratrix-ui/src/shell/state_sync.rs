@@ -764,6 +764,13 @@ impl RatrixShell {
                 .shortcode_input
                 .update(cx, |inp, cx| inp.set_text(String::new(), cx));
         }
+        crate::views::participant_mixer::reconcile_participant_mixer_popover_with_state(
+            &mut self.participant_mixer_popover,
+            &self.state,
+            &self.rtc_state,
+            self.state.auth.user_id(),
+            ratrix_core::state::current_unix_ms(),
+        );
 
         // 5. Auth transition focus management & secret scrubbing
         if !matches!(self.state.auth, AuthState::AwaitingOAuthBrowser { .. }) {

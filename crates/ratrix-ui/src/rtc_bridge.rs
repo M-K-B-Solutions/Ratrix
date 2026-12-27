@@ -1098,6 +1098,10 @@ pub struct UiRtcState {
     pub local_testing_mic: bool,
     pub mic_test_loopback: bool,
     pub participants: BTreeMap<String, UiParticipantState>,
+    /// Bounded map of remote `user_id -> disconnected_at_ms` recorded when LiveKit emits
+    /// `ParticipantDisconnected` during the active room's call, suppressing stale signaling-only
+    /// `call.member` entries whose `created_ts_ms <= disconnected_at_ms`.
+    pub remote_departed_at_ms: BTreeMap<String, u64>,
     pub telemetry: UiCallTelemetry,
     pub hardware: UiHardwareCapabilities,
     pub graphics_prefs: UiGraphicsPrefs,
@@ -1142,6 +1146,7 @@ impl Default for UiRtcState {
             local_testing_mic: false,
             mic_test_loopback: false,
             participants: BTreeMap::new(),
+            remote_departed_at_ms: BTreeMap::new(),
             telemetry: UiCallTelemetry::default(),
             hardware: UiHardwareCapabilities::default(),
             graphics_prefs: UiGraphicsPrefs::default(),

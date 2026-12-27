@@ -416,6 +416,8 @@ pub enum RtcInternalEvent {
     },
     RemoteParticipantDisconnected {
         participant_id: String,
+        user_id: Option<String>,
+        disconnected_at_ms: u64,
     },
     RemoteScreenshareVideoState {
         participant_id: String,

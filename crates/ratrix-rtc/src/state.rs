@@ -119,6 +119,9 @@ impl ParticipantState {
     }
 }
 
+/// Maximum per-room remote departure timestamps retained in [`RtcState::remote_departed_at_ms`].
+pub const MAX_REMOTE_DEPARTED_USERS: usize = 256;
+
 /// Deterministic RTC call state owned by `RtcActor` and mirrored to `ratrix-ui` over `RtcEvent`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RtcState {
@@ -142,6 +145,11 @@ pub struct RtcState {
     pub auto_watch_screenshares: bool,
     pub local_testing_mic: bool,
     pub participants: BTreeMap<String, ParticipantState>,
+    /// Bounded map of `user_id -> disconnected_at_ms` recorded when LiveKit emits
+    /// `ParticipantDisconnected` in the active call room so stale signaling-only
+    /// `call.member` entries (`origin_server_ts <= disconnected_at_ms`) are suppressed.
+    /// Cleared on call leave/room switch, LiveKit reconnect, or newer `call.member` event.
+    pub remote_departed_at_ms: BTreeMap<String, u64>,
     pub participant_volume_overrides: BTreeMap<String, ParticipantVolumeOverride>,
     pub soundboard_master_volume: f32,
     pub soundboard_muted_users: BTreeSet<String>,
@@ -174,6 +182,7 @@ impl RtcState {
             auto_watch_screenshares: true,
             local_testing_mic: false,
             participants: BTreeMap::new(),
+            remote_departed_at_ms: BTreeMap::new(),
             participant_volume_overrides: BTreeMap::new(),
             soundboard_master_volume: DEFAULT_SOUNDBOARD_MASTER_VOLUME,
             soundboard_muted_users: BTreeSet::new(),
@@ -706,13 +715,34 @@ impl RtcState {
                 }
                 RtcReduceOutcome::changed()
             }
-            RtcInternalEvent::MatrixMembersUpdated(_members) => RtcReduceOutcome::noop(),
+            RtcInternalEvent::MatrixMembersUpdated(members) => {
+                if self.remote_departed_at_ms.is_empty() {
+                    return RtcReduceOutcome::noop();
+                }
+                let mut cleared = false;
+                for m in &members {
+                    if let Some(&dep_ts) = self.remote_departed_at_ms.get(&m.user_id) {
+                        if m.created_ts_ms > dep_ts {
+                            self.remote_departed_at_ms.remove(&m.user_id);
+                            cleared = true;
+                        }
+                    }
+                }
+                if cleared {
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
             RtcInternalEvent::RemoteParticipantConnected {
                 participant_id,
                 user_id,
                 device_id,
                 display_name,
             } => {
+                if !user_id.trim().is_empty() {
+                    self.remote_departed_at_ms.remove(&user_id);
+                }
                 let soundboard_muted = self.soundboard_muted_users.contains(&user_id)
                     || self.soundboard_muted_users.contains(&participant_id);
                 let vol_key = if !user_id.trim().is_empty() {
@@ -755,9 +785,46 @@ impl RtcState {
                 entry.apply_volume_override(ov);
                 RtcReduceOutcome::with_effect(true, RtcEffect::SyncPlaybackMixerState)
             }
-            RtcInternalEvent::RemoteParticipantDisconnected { participant_id } => {
-                if self.participants.remove(&participant_id).is_some() {
+            RtcInternalEvent::RemoteParticipantDisconnected {
+                participant_id,
+                user_id,
+                disconnected_at_ms,
+            } => {
+                let removed = self.participants.remove(&participant_id);
+                let effective_uid = removed
+                    .as_ref()
+                    .map(|p| p.user_id.as_str())
+                    .filter(|u| !u.trim().is_empty())
+                    .or_else(|| user_id.as_deref().filter(|u| !u.trim().is_empty()))
+                    .map(str::to_owned);
+                let is_local =
+                    self.local_participant_id.as_deref() == Some(participant_id.as_str());
+                let mut departed_changed = false;
+                if !is_local {
+                    if let Some(uid) = effective_uid {
+                        let still_present = self.participants.values().any(|p| p.user_id == uid);
+                        if !still_present {
+                            if self.remote_departed_at_ms.len() >= MAX_REMOTE_DEPARTED_USERS
+                                && !self.remote_departed_at_ms.contains_key(&uid)
+                            {
+                                if let Some(oldest_key) = self
+                                    .remote_departed_at_ms
+                                    .iter()
+                                    .min_by_key(|(_, &ts)| ts)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    self.remote_departed_at_ms.remove(&oldest_key);
+                                }
+                            }
+                            let prev = self.remote_departed_at_ms.insert(uid, disconnected_at_ms);
+                            departed_changed = prev != Some(disconnected_at_ms);
+                        }
+                    }
+                }
+                if removed.is_some() {
                     RtcReduceOutcome::with_effect(true, RtcEffect::SyncPlaybackMixerState)
+                } else if departed_changed {
+                    RtcReduceOutcome::changed()
                 } else {
                     RtcReduceOutcome::noop()
                 }
@@ -1464,6 +1531,7 @@ impl RtcState {
         self.local_testing_mic = false;
         self.mic_unavailable_warning = None;
         self.participants.clear();
+        self.remote_departed_at_ms.clear();
         self.telemetry = CallTelemetry::default();
     }
 }
@@ -2440,5 +2508,100 @@ mod tests {
         });
         assert!(!s.mic_force_muted_by_room);
         assert!(s.call_notice.is_none());
+    }
+
+    #[test]
+    fn remote_participant_disconnected_tracks_departure_and_clears_on_rejoin_newer_member_or_leave()
+    {
+        let mut s = RtcState::new(HardwareCapabilities::default());
+        s.connection = CallConnectionState::Connected;
+        s.active_room_id = Some("!voice:hs".to_owned());
+        s.local_participant_id = Some("@alice:hs:ADEV".to_owned());
+
+        // Bob connects on two devices; disconnecting one device does NOT mark @bob:hs departed.
+        let _ = s.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@bob:hs:BDEV1".to_owned(),
+            user_id: "@bob:hs".to_owned(),
+            device_id: "BDEV1".to_owned(),
+            display_name: Some("Bob".to_owned()),
+        });
+        let _ = s.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@bob:hs:BDEV2".to_owned(),
+            user_id: "@bob:hs".to_owned(),
+            device_id: "BDEV2".to_owned(),
+            display_name: Some("Bob".to_owned()),
+        });
+        let _ = s.reduce_internal_event(RtcInternalEvent::RemoteParticipantDisconnected {
+            participant_id: "@bob:hs:BDEV1".to_owned(),
+            user_id: Some("@bob:hs".to_owned()),
+            disconnected_at_ms: 50_000,
+        });
+        assert!(!s.remote_departed_at_ms.contains_key("@bob:hs"));
+
+        // Disconnecting Bob's last device records departure timestamp.
+        let _ = s.reduce_internal_event(RtcInternalEvent::RemoteParticipantDisconnected {
+            participant_id: "@bob:hs:BDEV2".to_owned(),
+            user_id: Some("@bob:hs".to_owned()),
+            disconnected_at_ms: 55_000,
+        });
+        assert_eq!(s.remote_departed_at_ms.get("@bob:hs"), Some(&55_000));
+
+        // Stale Matrix call.member (`created_ts_ms <= 55_000`) does NOT clear suppression.
+        let stale_out = s.reduce_internal_event(RtcInternalEvent::MatrixMembersUpdated(vec![
+            crate::signalling::CallMemberRecord {
+                user_id: "@bob:hs".to_owned(),
+                device_id: "BDEV2".to_owned(),
+                state_key: "_@bob:hs_BDEV2_m.call".to_owned(),
+                created_ts_ms: 55_000,
+                expires_ms: 120_000,
+                foci_preferred: vec![],
+            },
+        ]));
+        assert!(!stale_out.state_changed);
+        assert_eq!(s.remote_departed_at_ms.get("@bob:hs"), Some(&55_000));
+
+        // Newer Matrix call.member (`created_ts_ms > 55_000`) clears suppression immediately.
+        let newer_out = s.reduce_internal_event(RtcInternalEvent::MatrixMembersUpdated(vec![
+            crate::signalling::CallMemberRecord {
+                user_id: "@bob:hs".to_owned(),
+                device_id: "BDEV3".to_owned(),
+                state_key: "_@bob:hs_BDEV3_m.call".to_owned(),
+                created_ts_ms: 55_001,
+                expires_ms: 120_000,
+                foci_preferred: vec![],
+            },
+        ]));
+        assert!(newer_out.state_changed);
+        assert!(!s.remote_departed_at_ms.contains_key("@bob:hs"));
+
+        // Re-record departure, then LiveKit rejoin clears it immediately.
+        let _ = s.reduce_internal_event(RtcInternalEvent::RemoteParticipantDisconnected {
+            participant_id: "@carol:hs:CDEV".to_owned(),
+            user_id: Some("@carol:hs".to_owned()),
+            disconnected_at_ms: 60_000,
+        });
+        assert_eq!(s.remote_departed_at_ms.get("@carol:hs"), Some(&60_000));
+        let _ = s.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@carol:hs:CDEV".to_owned(),
+            user_id: "@carol:hs".to_owned(),
+            device_id: "CDEV".to_owned(),
+            display_name: Some("Carol".to_owned()),
+        });
+        assert!(!s.remote_departed_at_ms.contains_key("@carol:hs"));
+
+        // Capacity bound evicts oldest departure rather than growing unboundedly.
+        for idx in 0..(MAX_REMOTE_DEPARTED_USERS + 10) {
+            let _ = s.reduce_internal_event(RtcInternalEvent::RemoteParticipantDisconnected {
+                participant_id: format!("@u{idx}:hs:DEV"),
+                user_id: Some(format!("@u{idx}:hs")),
+                disconnected_at_ms: 100_000 + idx as u64,
+            });
+        }
+        assert_eq!(s.remote_departed_at_ms.len(), MAX_REMOTE_DEPARTED_USERS);
+        assert!(!s.remote_departed_at_ms.contains_key("@u0:hs"));
+
+        // Leaving the call clears all departure records.
+        let _ = s.reduce_command(RtcCommand::LeaveCall);
+        assert!(s.remote_departed_at_ms.is_empty());
     }
 }

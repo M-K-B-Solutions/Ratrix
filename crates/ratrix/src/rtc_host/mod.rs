@@ -476,6 +476,7 @@ async fn run_rtc_host_loop(
                                 },
                             ));
                         }
+                        matrix_backend.set_local_call_room(Some(room_id.clone()));
                         rtc_bridge.send(RtcCommand::JoinCall { room_id });
                         sync_host_ptt_session(
                             prefs.voice_input_mode,
@@ -520,6 +521,7 @@ async fn run_rtc_host_loop(
                                 },
                             ));
                         }
+                        matrix_backend.set_local_call_room(Some(room_id.clone()));
                         rtc_bridge.send(RtcCommand::ForceJoinCall { room_id });
                         sync_host_ptt_session(
                             prefs.voice_input_mode,
@@ -1298,6 +1300,11 @@ async fn run_rtc_host_loop(
                             &prefs,
                             &active_startup_gpu_id,
                         );
+                        matrix_backend.set_local_call_room(if ui_state.connection.is_active() {
+                            ui_state.active_room_id.clone()
+                        } else {
+                            None
+                        });
                         let is_connected =
                             matches!(ui_state.connection, UiCallConnectionState::Connected);
                         let cue_settings = cue_settings_from_prefs(&prefs);

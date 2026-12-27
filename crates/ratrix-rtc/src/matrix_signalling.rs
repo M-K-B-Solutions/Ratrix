@@ -64,6 +64,17 @@ fn is_call_member_state_event_type(ev_type: &str) -> bool {
 
 type MembershipCreatedTsCache = Arc<StdMutex<HashMap<(String, String, String), u64>>>;
 
+/// Wire dialect used by a homeserver implementing MSC4140 delayed events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Msc4140Dialect {
+    /// Latest MSC4140 (`PUT /_matrix/client/unstable/org.matrix.msc4140/rooms/{roomId}/delayed_event/{eventType}/{txnId}`
+    /// + `POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delayId}/{action}`).
+    V2DelayedEventEndpoint,
+    /// Synapse / MSC4140 v1 (`PUT /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}?org.matrix.msc4140.delay={ms}`
+    /// + `POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delayId}` with `{"action": "..."}`).
+    V1QueryDelayActionBody,
+}
+
 /// Production [`MatrixRtcSignalling`] backed by the shared [`MatrixSdkBackend`] session.
 #[derive(Clone)]
 pub struct MatrixSdkSignalling {
@@ -71,6 +82,7 @@ pub struct MatrixSdkSignalling {
     http: reqwest::Client,
     cached_foci_by_homeserver: Arc<StdMutex<HashMap<String, Vec<LivekitFocusSpec>>>>,
     msc4140_unavailable_homeservers: Arc<StdMutex<HashSet<String>>>,
+    msc4140_dialect_by_homeserver: Arc<StdMutex<HashMap<String, Msc4140Dialect>>>,
     active_membership_created_ts: MembershipCreatedTsCache,
 }
 
@@ -86,6 +98,7 @@ impl MatrixSdkSignalling {
             http,
             cached_foci_by_homeserver: Arc::new(StdMutex::new(HashMap::new())),
             msc4140_unavailable_homeservers: Arc::new(StdMutex::new(HashSet::new())),
+            msc4140_dialect_by_homeserver: Arc::new(StdMutex::new(HashMap::new())),
             active_membership_created_ts: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
@@ -122,6 +135,21 @@ impl MatrixSdkSignalling {
         }
     }
 
+    fn cached_msc4140_dialect(&self, homeserver_key: &str) -> Option<Msc4140Dialect> {
+        self.msc4140_dialect_by_homeserver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(homeserver_key)
+            .copied()
+    }
+
+    fn record_msc4140_dialect(&self, homeserver_key: &str, dialect: Msc4140Dialect) {
+        self.msc4140_dialect_by_homeserver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(homeserver_key.to_owned(), dialect);
+    }
+
     async fn update_delayed_leave(&self, delay_id: &str, action: &str) -> Result<(), RtcError> {
         let client = self.client().await?;
         let hs_key = client
@@ -135,12 +163,27 @@ impl MatrixSdkSignalling {
         let Some(access_token) = client.access_token() else {
             return Ok(());
         };
-        let url = build_msc4140_update_url(client.homeserver().as_str(), delay_id, action)?;
+        let dialect = self
+            .cached_msc4140_dialect(&hs_key)
+            .unwrap_or(Msc4140Dialect::V2DelayedEventEndpoint);
+        let (url, payload) = match dialect {
+            Msc4140Dialect::V2DelayedEventEndpoint => (
+                build_msc4140_update_url(client.homeserver().as_str(), delay_id, action)?,
+                serde_json::json!({}),
+            ),
+            Msc4140Dialect::V1QueryDelayActionBody => (
+                build_msc4140_v1_update_url(client.homeserver().as_str(), delay_id)?,
+                serde_json::to_value(Msc4140UpdateBody {
+                    action: action.to_owned(),
+                })
+                .unwrap_or_else(|_| serde_json::json!({ "action": action })),
+            ),
+        };
         match self
             .http
             .post(url)
             .bearer_auth(&access_token)
-            .json(&serde_json::json!({}))
+            .json(&payload)
             .send()
             .await
         {
@@ -182,6 +225,12 @@ struct Msc4140DelayedEventBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     state_key: Option<String>,
     content: serde_json::Value,
+}
+
+/// Request body for Synapse / MSC4140 v1 `POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delayId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Msc4140UpdateBody {
+    action: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -354,6 +403,49 @@ fn build_msc4140_list_url(homeserver: &str) -> Result<reqwest::Url, RtcError> {
             "unstable",
             "org.matrix.msc4140",
             "delayed_events",
+        ]);
+    }
+    Ok(url)
+}
+
+fn build_msc4140_v1_schedule_url(
+    homeserver: &str,
+    room_id: &str,
+    event_type: &str,
+    state_key: &str,
+    delay_ms: u64,
+) -> Result<reqwest::Url, RtcError> {
+    let mut url = reqwest::Url::parse(homeserver)
+        .map_err(|e| RtcError::Signalling(format!("invalid homeserver URL `{homeserver}`: {e}")))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| RtcError::Signalling("homeserver URL cannot be a base".to_owned()))?;
+        segs.pop_if_empty();
+        segs.extend([
+            "_matrix", "client", "v3", "rooms", room_id, "state", event_type, state_key,
+        ]);
+    }
+    url.query_pairs_mut()
+        .append_pair("org.matrix.msc4140.delay", &delay_ms.max(1).to_string());
+    Ok(url)
+}
+
+fn build_msc4140_v1_update_url(homeserver: &str, delay_id: &str) -> Result<reqwest::Url, RtcError> {
+    let mut url = reqwest::Url::parse(homeserver)
+        .map_err(|e| RtcError::Signalling(format!("invalid homeserver URL `{homeserver}`: {e}")))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| RtcError::Signalling("homeserver URL cannot be a base".to_owned()))?;
+        segs.pop_if_empty();
+        segs.extend([
+            "_matrix",
+            "client",
+            "unstable",
+            "org.matrix.msc4140",
+            "delayed_events",
+            delay_id,
         ]);
     }
     Ok(url)
@@ -571,6 +663,7 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
         let raw_json = serde_json::value::to_raw_value(&content)
             .map_err(|e| RtcError::Signalling(format!("serialize call.member failed: {e}")))?;
 
+        self.backend.set_local_call_room(Some(room_id.to_owned()));
         room.send_state_event_raw(CALL_MEMBER_EVENT_TYPE, &state_key, raw_json)
             .await
             .map_err(|e| RtcError::Signalling(format!("send call.member failed: {e}")))?;
@@ -579,6 +672,9 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
     }
 
     async fn clear_membership(&self, room_id: &str) -> Result<(), RtcError> {
+        if self.backend.active_local_call_room().as_deref() == Some(room_id) {
+            self.backend.set_local_call_room(None);
+        }
         let client = self.client().await?;
         let parsed_room = RoomId::parse(room_id)
             .map_err(|e| RtcError::Signalling(format!("invalid room_id `{room_id}`: {e}")))?;
@@ -614,11 +710,29 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
         Ok(())
     }
 
+    async fn supports_delayed_leave(&self) -> bool {
+        if !self.backend.supports_msc4140_delayed_events().await {
+            return false;
+        }
+        let Ok(client) = self.client().await else {
+            return false;
+        };
+        let hs_key = client
+            .homeserver()
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        !self.is_msc4140_unavailable(&hs_key)
+    }
+
     async fn schedule_delayed_leave(
         &self,
         room_id: &str,
         delay_ms: u64,
     ) -> Result<Option<String>, RtcError> {
+        if !self.backend.supports_msc4140_delayed_events().await {
+            return Ok(None);
+        }
         let client = self.client().await?;
         let hs_key = client
             .homeserver()
@@ -644,63 +758,148 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
         let empty = CallMemberEventContent::new_empty(None);
         let content = serde_json::to_value(&empty)
             .map_err(|e| RtcError::Signalling(format!("serialize delayed leave failed: {e}")))?;
+        let delay_clamped = delay_ms.max(1);
+        let cached_dialect = self.cached_msc4140_dialect(&hs_key);
 
-        let txn_id = TransactionId::new();
-        let url = build_msc4140_schedule_url(
-            client.homeserver().as_str(),
-            room_id,
-            CALL_MEMBER_EVENT_TYPE,
-            txn_id.as_str(),
-        )?;
-        let body = Msc4140DelayedEventBody {
-            delay_ms: delay_ms.max(1),
-            state_key: Some(state_key),
-            content,
-        };
+        let mut try_v1_fallback = cached_dialect == Some(Msc4140Dialect::V1QueryDelayActionBody);
 
-        let resp = match self
-            .http
-            .put(url)
-            .bearer_auth(&access_token)
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                tracing::warn!(?err, "MSC4140 delayed_event HTTP request failed");
-                return Ok(None);
-            }
-        };
+        if cached_dialect != Some(Msc4140Dialect::V1QueryDelayActionBody) {
+            let txn_id = TransactionId::new();
+            let url = build_msc4140_schedule_url(
+                client.homeserver().as_str(),
+                room_id,
+                CALL_MEMBER_EVENT_TYPE,
+                txn_id.as_str(),
+            )?;
+            let body = Msc4140DelayedEventBody {
+                delay_ms: delay_clamped,
+                state_key: Some(state_key.clone()),
+                content: content.clone(),
+            };
 
-        let status = resp.status();
-        if status.is_success() {
-            let parsed = resp
-                .json::<Msc4140DelayedEventResponse>()
+            match self
+                .http
+                .put(url)
+                .bearer_auth(&access_token)
+                .json(&body)
+                .send()
                 .await
-                .map_err(|e| {
-                    RtcError::Signalling(format!("invalid MSC4140 delay_id response: {e}"))
-                })?;
-            return Ok(Some(parsed.delay_id));
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(parsed) = resp.json::<Msc4140DelayedEventResponse>().await {
+                        if !parsed.delay_id.trim().is_empty() {
+                            self.record_msc4140_dialect(
+                                &hs_key,
+                                Msc4140Dialect::V2DelayedEventEndpoint,
+                            );
+                            return Ok(Some(parsed.delay_id));
+                        }
+                    }
+                    return Ok(None);
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    let errcode = extract_safe_matrix_errcode(&err_body);
+                    if errcode.as_deref() == Some("M_UNSUPPORTED_ROOM_VERSION") {
+                        tracing::debug!(
+                            room_id = %room_id,
+                            status = %status,
+                            "MSC4140 delayed leave unsupported for room version; falling back to short TTL"
+                        );
+                        return Ok(None);
+                    }
+                    if cached_dialect.is_none()
+                        && (status.as_u16() == 404 || errcode.as_deref() == Some("M_UNRECOGNIZED"))
+                    {
+                        try_v1_fallback = true;
+                    } else if is_msc4140_unsupported_response(status.as_u16(), &err_body) {
+                        self.mark_msc4140_unavailable(&hs_key, status.as_u16(), &err_body);
+                        return Ok(None);
+                    } else {
+                        tracing::debug!(
+                            status = %status,
+                            errcode = ?errcode,
+                            body_len = err_body.len(),
+                            "MSC4140 delayed_event rejected; falling back to short TTL"
+                        );
+                        return Ok(None);
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        ?err,
+                        "MSC4140 delayed_event HTTP request failed; falling back to short TTL"
+                    );
+                    return Ok(None);
+                }
+            }
         }
 
-        let err_body = resp.text().await.unwrap_or_default();
-        if is_msc4140_unsupported_response(status.as_u16(), &err_body) {
-            self.mark_msc4140_unavailable(&hs_key, status.as_u16(), &err_body);
-            return Ok(None);
+        if try_v1_fallback {
+            let v1_url = build_msc4140_v1_schedule_url(
+                client.homeserver().as_str(),
+                room_id,
+                CALL_MEMBER_EVENT_TYPE,
+                &state_key,
+                delay_clamped,
+            )?;
+            match self
+                .http
+                .put(v1_url)
+                .bearer_auth(&access_token)
+                .json(&content)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(parsed) = resp.json::<Msc4140DelayedEventResponse>().await {
+                        if !parsed.delay_id.trim().is_empty() {
+                            self.record_msc4140_dialect(
+                                &hs_key,
+                                Msc4140Dialect::V1QueryDelayActionBody,
+                            );
+                            return Ok(Some(parsed.delay_id));
+                        }
+                    }
+                    self.mark_msc4140_unavailable(&hs_key, 200, "missing delay_id");
+                    return Ok(None);
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    let errcode = extract_safe_matrix_errcode(&err_body);
+                    if errcode.as_deref() == Some("M_UNSUPPORTED_ROOM_VERSION") {
+                        tracing::debug!(
+                            room_id = %room_id,
+                            status = %status,
+                            "MSC4140 v1 delayed leave unsupported for room version; falling back to short TTL"
+                        );
+                        return Ok(None);
+                    }
+                    if is_msc4140_unsupported_response(status.as_u16(), &err_body) {
+                        self.mark_msc4140_unavailable(&hs_key, status.as_u16(), &err_body);
+                    } else {
+                        tracing::debug!(
+                            status = %status,
+                            errcode = ?errcode,
+                            body_len = err_body.len(),
+                            "MSC4140 v1 delayed leave rejected; falling back to short TTL"
+                        );
+                    }
+                    return Ok(None);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        ?err,
+                        "MSC4140 v1 delayed leave HTTP request failed; falling back to short TTL"
+                    );
+                    return Ok(None);
+                }
+            }
         }
 
-        let errcode = extract_safe_matrix_errcode(&err_body);
-        tracing::warn!(
-            status = %status,
-            errcode = ?errcode,
-            body_len = err_body.len(),
-            "MSC4140 delayed_event rejected by homeserver"
-        );
-        let err_detail = errcode.map(|c| format!(" ({c})")).unwrap_or_default();
-        Err(RtcError::Signalling(format!(
-            "MSC4140 delayed_event returned HTTP {status}{err_detail}"
-        )))
+        Ok(None)
     }
 
     async fn restart_delayed_leave(&self, delay_id: &str) -> Result<(), RtcError> {
@@ -716,6 +915,9 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
         room_id: &str,
         state_key: &str,
     ) -> Result<usize, RtcError> {
+        if !self.backend.supports_msc4140_delayed_events().await {
+            return Ok(0);
+        }
         let client = self.client().await?;
         let hs_key = client
             .homeserver()
@@ -1544,6 +1746,47 @@ mod tests {
             list.as_str(),
             "http://localhost:8008/_matrix/client/unstable/org.matrix.msc4140/delayed_events"
         );
+
+        let v1_sched = build_msc4140_v1_schedule_url(
+            "https://matrix.example.org/",
+            "!room:example.org",
+            CALL_MEMBER_EVENT_TYPE,
+            "_@alice:example.org_DEV1_m.call",
+            15_000,
+        )
+        .expect("v1 schedule url");
+        assert_eq!(
+            v1_sched.as_str(),
+            "https://matrix.example.org/_matrix/client/v3/rooms/!room:example.org/state/org.matrix.msc3401.call.member/_@alice:example.org_DEV1_m.call?org.matrix.msc4140.delay=15000"
+        );
+
+        let v1_update = build_msc4140_v1_update_url("https://matrix.example.org", "delay/id+1")
+            .expect("v1 update url");
+        assert_eq!(
+            v1_update.as_str(),
+            "https://matrix.example.org/_matrix/client/unstable/org.matrix.msc4140/delayed_events/delay%2Fid+1"
+        );
+
+        let restart_body = serde_json::to_value(Msc4140UpdateBody {
+            action: "restart".to_owned(),
+        })
+        .expect("serialize restart body");
+        assert_eq!(restart_body, serde_json::json!({ "action": "restart" }));
+
+        let cancel_body = serde_json::to_value(Msc4140UpdateBody {
+            action: "cancel".to_owned(),
+        })
+        .expect("serialize cancel body");
+        assert_eq!(cancel_body, serde_json::json!({ "action": "cancel" }));
+
+        assert!(is_msc4140_unsupported_response(
+            404,
+            r#"{"errcode":"M_UNRECOGNIZED"}"#
+        ));
+        assert!(is_msc4140_unsupported_response(
+            400,
+            r#"{"errcode":"M_UNSUPPORTED_ROOM_VERSION"}"#
+        ));
     }
 
     #[test]
