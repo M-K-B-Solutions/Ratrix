@@ -1879,3 +1879,30 @@ fn main_window_options_sets_desktop_app_id() {
     )));
     assert_eq!(opts.app_id.as_deref(), Some("dev.ratrix.Ratrix"));
 }
+
+#[test]
+fn hide_to_tray_ringtone_handoff_preserves_outgoing_ringback_for_coordinator_stop_on_decline() {
+    use super::coordinator::handoff_shell_ringtone_to_coordinator;
+    use super::resolve_desired_ringtone;
+    use crate::desktop_bridge::RingtoneKind;
+
+    let mut coord_outgoing: Option<String> = None;
+    let mut coord_active: Option<RingtoneKind> = None;
+
+    // Shell started outgoing DM ringback and hid to tray before the next RtcEvent::StateChanged.
+    handoff_shell_ringtone_to_coordinator(
+        &mut coord_outgoing,
+        &mut coord_active,
+        Some("!dm:hs".to_owned()),
+        Some(RingtoneKind::OutgoingRingback),
+    );
+    assert_eq!(coord_outgoing.as_deref(), Some("!dm:hs"));
+    assert_eq!(coord_active, Some(RingtoneKind::OutgoingRingback));
+
+    // When MSC4310 decline arrives in tray, coordinator clears outgoing_ringing_room_id and
+    // sees desired (None) != coord_active (Some(OutgoingRingback)), dispatching StopRingtone.
+    coord_outgoing = None;
+    let desired = resolve_desired_ringtone(None, true, coord_outgoing.is_some(), 0);
+    assert_eq!(desired, None);
+    assert_ne!(desired, coord_active);
+}

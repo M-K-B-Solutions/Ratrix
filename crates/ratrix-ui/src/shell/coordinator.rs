@@ -456,6 +456,16 @@ impl ForegroundCoordinator {
 
 impl Global for ForegroundCoordinator {}
 
+pub(super) fn handoff_shell_ringtone_to_coordinator(
+    coord_outgoing_ringing_room_id: &mut Option<String>,
+    coord_active_ringtone: &mut Option<RingtoneKind>,
+    shell_outgoing_ringing_room_id: Option<String>,
+    shell_active_ringtone: Option<RingtoneKind>,
+) {
+    *coord_outgoing_ringing_room_id = shell_outgoing_ringing_room_id;
+    *coord_active_ringtone = shell_active_ringtone;
+}
+
 pub(super) fn sync_coordinator_ringtone(coord: &mut ForegroundCoordinator) {
     let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
     if !logged_in {
@@ -706,6 +716,12 @@ pub(super) fn prepare_main_window_hide_to_tray(
         coord.saved_window_geometry =
             SavedMainWindowGeometry::capture(captured_bounds, coord.saved_window_geometry.size);
         coord.stage_fullscreen = false;
+        handoff_shell_ringtone_to_coordinator(
+            &mut coord.outgoing_ringing_room_id,
+            &mut coord.active_ringtone,
+            shell.outgoing_ringing_room_id.clone(),
+            shell.active_ringtone,
+        );
     }
     shell.flush_main_room_draft();
     // Clears ONLY main-window GPU resources (`media_assets`, `private_image_assets`, and main
