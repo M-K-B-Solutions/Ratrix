@@ -6,9 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.15] - 2026-12-27
+
+Crashed-client call zombie elimination with 5-layer MSC4140 delayed-leave, fallback TTL, and startup sweep cleanup; and one-shot cue hardware drain, extended chime release tails, and deafen/loopback cue race fixes.
+
+### Fixed
+- **Crashed-Client Call Zombie Elimination (`cb1e9d3`):** Implemented 5-layer zombie cleanup: MSC4140 delayed-leave (`15 s` delay, `5 s` single-owner heartbeat), `120 s` fallback TTL + `60 s` renewal on non-MSC4140 servers with a single-shot earliest-expiry wake-up timer (replacing the 15 s polling loop), startup/reconnect self-zombie sweep for stale `(local_user_id, local_device_id)` events, `1.5 s` bounded in-call leave/shutdown retraction flush (`0 ms` idle overhead), LiveKit `ParticipantDisconnected` ground-truth suppression, and 1-click moderator `[DISCONNECT]` on signaling-only sidebar zombie rows.
+- **One-Shot Cue Hardware Drain, Chime Tails & Deafen/Loopback Cue Races (`220c523`):** Routed one-shot cues through a reusable `OneShotCueController` + `LocalCueMixer` with wait-free `callback_count` / `has_active_cues` telemetry (`300 ms` sink warm-up, `250 ms` Linux / `200 ms` Windows post-consumption hardware drain, `300 ms` idle close), bumped chat audio clip `TAIL_DRAIN_DURATION` (`60 -> 250 ms`), extended chime release tails (`UserJoin` 290 ms, `UserLeave` 280 ms, `DeafenOn`/`DeafenOff` 230 ms, `MicMute` 115 ms, `MicUnmute` 130 ms) with `>= 24 ms` digital silence pads, fixed `SetDeafened` to emit a single cue (no duplicate `MicMute`/`MicUnmute`), and unregistered `mic_loopback_session` to prevent `LocalCueProducerSlot` hijack on output device rebinds.
+
 ## [0.4.14] - 2026-12-27
 
-48 kHz harmonic call and UI cue sounds with wait-free in-call mixing, proper hardware drain, and audio preferences; MSC4075 + MSC4310 DM ringing with top-of-DM promotion and call history cards; automated 13-phase performance harness with hardened regression gates; GPU/video/UI/runtime performance optimizations; call-only redaction disconnect and crashed-client zombie cleanup; distinct server-mute indicators; sidebar avatar clipping fix; and cross-platform pop-out/fullscreen chrome auto-hide.
+48 kHz harmonic call and UI cue sounds with wait-free in-call mixing and audio preferences, MSC4075 + MSC4310 DM ringing with top-of-DM promotion and call history cards, automated 13-phase performance harness with hardened regression gates, major video/GPU/UI/runtime performance optimizations, call-only redaction disconnect and moderation safety fixes, distinct server-mute indicators, sidebar avatar clipping fix, and cross-platform pop-out/fullscreen auto-hide chrome.
 
 ### Added
 - **48 kHz Harmonic Call & UI Cue Sounds (`2f5e86a`):** Synthesized 48 kHz stereo cues for participant join/leave (with 1.5 s burst suppression and deafen-aware routing), local mute/unmute and deafen/undeafen feedback, modern harmonic incoming/outgoing ringtones, RAII one-shot out-of-call playback, and a monochrome Settings → Audio **Call & UI Sounds** section (`[TEST]` previews, volume, toggles).
@@ -22,10 +30,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Wait-Free In-Call Cue Mixing (`96443f9`):** Added a wait-free RT-safe `LocalCueMixer` inside `PlaybackRingReader::fill_output` to mix in-call cues directly into the active call playback stream, eliminating the extra PipeWire/WASAPI stream during calls while keeping out-of-call cues on RAII one-shot playback.
-- **One-Shot Cue Hardware Drain, Chime Tails & Deafen/Loopback Races (`220c523`):** Routed one-shot cues through a reusable `OneShotCueController` + `LocalCueMixer` with wait-free `callback_count`/`has_active_cues` telemetry (`300 ms` sink warm-up, `250 ms` Linux / `200 ms` Windows post-consumption hardware drain, `300 ms` idle close), bumped chat clip `TAIL_DRAIN_DURATION` (`60 -> 250 ms`), extended chime release tails with `>= 24 ms` digital silence pads, fixed `SetDeafened` firing a duplicate `MicMute`/`MicUnmute` cue, and stopped `mic_loopback_session` from hijacking `LocalCueProducerSlot` on output device rebinds.
 - **Hide-to-Tray Outgoing Ringback Sync (`b47504a`):** Synced shell ringtone state to the coordinator on hide-to-tray so outgoing ringback hands off cleanly.
 - **Call-Only `[DISCONNECT]` & Moderation Safety (`161603c`):** Replaced room `kick_user` / permanent power-level demotion on `[DISCONNECT]` with MatrixRTC `call.member` state-event redaction (preserving private/invite-only channel membership, allowing clean rejoin, clearing 4-hour ghost sidebar participants, and hiding call moderation in 1:1 DMs); pre-hydrated room power levels before `JoinCall` to close cold-join/restart server-mute bypasses; cleared Wayland portal restore tokens on `ForceDisconnectCall`; gated `SendCallSummary` to DMs with active membership and send permission.
-- **Crashed-Client Call Zombies (`cb1e9d3`):** Implemented 5-layer zombie cleanup: MSC4140 delayed-leave (`15 s` delay, `5 s` single-owner heartbeat), `120 s` fallback TTL + `60 s` renewal on non-MSC4140 servers with a single-shot earliest-expiry wake-up timer (replacing the 15 s polling loop), startup/reconnect self-zombie sweep for stale `(local_user_id, local_device_id)` events, `1.5 s` bounded in-call leave/shutdown retraction flush (`0 ms` idle overhead), LiveKit `ParticipantDisconnected` ground-truth suppression, and 1-click moderator `[DISCONNECT]` on signaling-only sidebar zombie rows.
 - **Sidebar Avatar Left-Edge Clipping (`c20043c`):** Replaced unconstrained Unicode `"●"`/`"○"` glyphs with a fixed 6×6 geometric indicator, added `.overflow_hidden()` and tuned small-tile font sizing to `mono_avatar_tile`, added flex/horizontal overflow guards, and aligned compact/regular badge indents (`28 px` / `32 px`).
 - **Cross-Platform Pop-Out `[DOCK BACK]` & Fullscreen Chrome Auto-Hide (`c20043c`):** Switched pop-out and fullscreen stream overlays to `window.is_window_hovered()`, throttled mouse-move idle timers (`~2.25 s`, pinned while hovering `[DOCK BACK]`), and `u16` bitmask hover region tracking so controls reliably auto-hide on pointer-leave and inactivity across Wayland, X11, and Windows.
 
@@ -532,7 +538,8 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.14...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.15...HEAD
+[0.4.15]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.14...v0.4.15
 [0.4.14]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.13...v0.4.14
 [0.4.13]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.12...v0.4.13
 [0.4.12]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.11...v0.4.12
