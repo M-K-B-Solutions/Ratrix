@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+const INITIAL_INSTANCE_BUFFER_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
@@ -218,6 +219,9 @@ struct WgpuRendererCore {
     instance_data_capacity: u64,
     max_instance_data_size: u64,
     instance_data_alignment: u64,
+    instance_grew_this_frame: bool,
+    #[cfg(not(target_family = "wasm"))]
+    instance_shrink_tracker: crate::atlas_reclaim::InstanceBufferShrinkTracker,
     uses_texture_instance_data: bool,
     rendering_params: RenderingParameters,
     is_bgr: bool,
@@ -1213,7 +1217,7 @@ impl WgpuRendererCore {
             let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
                 * INSTANCE_TEXTURE_TEXEL_SIZE)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_instance_data_size);
+            let initial_capacity = INITIAL_INSTANCE_BUFFER_SIZE.min(max_instance_data_size);
             let (instance_data, capacity) =
                 Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
             (
@@ -1228,7 +1232,7 @@ impl WgpuRendererCore {
                 .max_buffer_size
                 .min(device.limits().max_storage_buffer_binding_size)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
+            let initial_capacity = INITIAL_INSTANCE_BUFFER_SIZE.min(max_buffer_size);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instance_buffer"),
                 size: initial_capacity,
@@ -1283,6 +1287,11 @@ impl WgpuRendererCore {
             instance_data_capacity,
             max_instance_data_size,
             instance_data_alignment,
+            instance_grew_this_frame: false,
+            #[cfg(not(target_family = "wasm"))]
+            instance_shrink_tracker: crate::atlas_reclaim::InstanceBufferShrinkTracker::new(
+                instance_data_capacity,
+            ),
             uses_texture_instance_data,
             rendering_params,
             is_bgr: false,
@@ -1561,6 +1570,8 @@ impl WgpuRendererCore {
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        #[cfg(not(target_family = "wasm"))]
+        self.maybe_shrink_instance_data(instance_offset);
         Ok(())
     }
 
@@ -1605,6 +1616,7 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
+        self.instance_grew_this_frame = false;
         Ok(InstanceBindings {
             quads: self.write_instance_binding(
                 "quads_bind_group",
@@ -1698,8 +1710,16 @@ impl WgpuRendererCore {
                 continue;
             }
 
-            let bind_group =
-                self.create_texture_bind_group("atlas_texture_bind_group", &texture_info.view);
+            // RATRIX PATCH (v0.4.14): reuse cached BindGroup attached to recycled dedicated video
+            // textures so 60 Hz video playback skips `device.create_bind_group(...)`, while still
+            // retaining only active scene textures in `atlas_texture_bind_groups` (zero idle leak).
+            let bind_group = texture_info.cached_bind_group.unwrap_or_else(|| {
+                let bg =
+                    self.create_texture_bind_group("atlas_texture_bind_group", &texture_info.view);
+                self.atlas
+                    .set_cached_bind_group(texture_id, texture_info.generation, bg.clone());
+                bg
+            });
             self.resources_mut().atlas_texture_bind_groups.insert(
                 texture_id,
                 CachedTextureBindGroup {
@@ -2053,6 +2073,7 @@ impl WgpuRendererCore {
         // Bind groups created earlier in the frame keep the previous buffer or
         // texture alive, so allocations written before the grow remain valid;
         // only subsequent writes land in the new allocation.
+        self.instance_grew_this_frame = true;
         let uses_texture_instance_data = self.uses_texture_instance_data;
         let resources = self.resources_mut();
         if uses_texture_instance_data {
@@ -2073,6 +2094,49 @@ impl WgpuRendererCore {
         }
         Ok(())
     }
+
+    /// RATRIX PATCH (v0.4.14): shrinks an oversized `instance_data` buffer/texture back to its
+    /// 2 MiB baseline after sustained low-usage frames so post-peak idle VRAM does not stay
+    /// pinned at high-water mark.
+    #[cfg(not(target_family = "wasm"))]
+    fn maybe_shrink_instance_data(&mut self, used_bytes: u64) {
+        if !self.instance_shrink_tracker.record_frame(
+            self.instance_data_capacity,
+            used_bytes,
+            self.instance_grew_this_frame,
+            std::time::Instant::now(),
+        ) {
+            return;
+        }
+
+        let target_capacity = self.instance_shrink_tracker.baseline_capacity();
+        log::debug!(
+            "instance data shrunk from {} to {target_capacity}",
+            self.instance_data_capacity
+        );
+        let uses_texture_instance_data = self.uses_texture_instance_data;
+        let resources = self.resources_mut();
+        if uses_texture_instance_data {
+            let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
+            let (instance_data, actual_capacity) = Self::create_instance_texture(
+                &resources.device,
+                target_capacity,
+                max_texture_dimension,
+            );
+            resources.instance_data = instance_data;
+            self.instance_data_capacity = actual_capacity;
+        } else {
+            resources.instance_data =
+                InstanceData::Storage(resources.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("instance_buffer"),
+                    size: target_capacity,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            self.instance_data_capacity = target_capacity;
+        }
+        self.atlas.schedule_reclaim_poll();
+    }
 }
 
 impl WgpuRenderer {
@@ -2084,6 +2148,10 @@ impl WgpuRenderer {
     /// (e.g. Android `TerminateWindow`) but you intend to re-create the
     /// surface later without losing cached atlas textures.
     pub fn unconfigure_surface(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.atlas.purge_recycled_dedicated();
+        }
         self.state = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready { core, surface } => {
                 drop(surface);
@@ -2154,6 +2222,10 @@ impl WgpuRenderer {
     }
 
     pub fn destroy(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.atlas.purge_recycled_dedicated();
+        }
         // Release surface-bound GPU resources eagerly so the underlying native
         // window can be destroyed before the renderer itself is dropped.
         self.state = RendererState::Released;

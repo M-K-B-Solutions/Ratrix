@@ -14,7 +14,10 @@ use std::{
 };
 
 #[cfg(not(target_family = "wasm"))]
-use crate::atlas_reclaim::{ReclaimController, ReclaimStep, ScheduleOutcome, SweepOutcome};
+use crate::atlas_reclaim::{
+    ReclaimController, ReclaimStep, ScheduleOutcome, SweepOutcome,
+    select_recycled_slot_and_generation,
+};
 use crate::WgpuContext;
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
@@ -24,13 +27,15 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
-// RATRIX PATCH (P10): recycle dedicated video-sized (>= 1024x1024) image textures with idle TTL.
+// RATRIX PATCH (P10 / v0.4.14): recycle dedicated video-sized (>= 1024x1024) image textures with
+// a short idle TTL (350 ms) so active 15-60 FPS streams reuse GPU textures + BindGroups while
+// stopped streams release their personal VkDeviceMemory blocks promptly.
 #[cfg(not(target_family = "wasm"))]
 const RECYCLED_DEDICATED_MIN_EDGE: u32 = 1024;
 #[cfg(not(target_family = "wasm"))]
 const RECYCLED_DEDICATED_CAP: usize = 2;
 #[cfg(not(target_family = "wasm"))]
-const RECYCLED_DEDICATED_TTL: Duration = Duration::from_secs(2);
+const RECYCLED_DEDICATED_TTL: Duration = Duration::from_millis(350);
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -56,8 +61,11 @@ struct RecycledDedicatedTexture {
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
+    preferred_index: usize,
+    generation: u64,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    cached_bind_group: Option<wgpu::BindGroup>,
     recycled_at: Instant,
 }
 
@@ -129,6 +137,9 @@ pub struct WgpuTextureInfo {
     pub view: wgpu::TextureView,
     /// Distinguishes new textures that reuse an [`AtlasTextureId`].
     pub generation: u64,
+    /// RATRIX PATCH (v0.4.14): cached bind group retained alongside a dedicated video texture
+    /// across pool reuse so 60 Hz video frames do not recreate Vulkan descriptor sets.
+    pub cached_bind_group: Option<wgpu::BindGroup>,
 }
 
 impl WgpuAtlas {
@@ -280,7 +291,65 @@ impl WgpuAtlas {
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
             generation: texture.generation,
+            cached_bind_group: texture.cached_bind_group.clone(),
         })
+    }
+
+    /// RATRIX PATCH (v0.4.14): caches a created `wgpu::BindGroup` on a dedicated video texture so
+    /// subsequent recycled reuses skip `device.create_bind_group(...)`. Dropped automatically with
+    /// the texture on eviction/purge/clear so no GPU references leak when idle.
+    pub fn set_cached_bind_group(
+        &self,
+        id: AtlasTextureId,
+        generation: u64,
+        bind_group: wgpu::BindGroup,
+    ) {
+        let mut lock = self.state.lock();
+        if let Some(texture) = lock.backend.storage.get_mut(id)
+            && texture.dedicated
+            && texture.is_image
+            && texture.generation == generation
+        {
+            texture.cached_bind_group = Some(bind_group);
+        }
+    }
+
+    /// RATRIX PATCH (v0.4.14): immediately releases all recycled dedicated video textures and
+    /// schedules GPU reclaim polling so idle/close-to-tray teardown drops video VRAM without
+    /// waiting for `RECYCLED_DEDICATED_TTL`.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn purge_recycled_dedicated(&self) -> usize {
+        let (recycled, reclaim_targets) = {
+            let mut lock = self.state.lock();
+            let recycled = std::mem::take(&mut lock.backend.recycled_dedicated);
+            if recycled.is_empty() {
+                (recycled, None)
+            } else {
+                lock.backend.dropped_textures = true;
+                lock.backend.dropped_texture_count = lock
+                    .backend
+                    .dropped_texture_count
+                    .wrapping_add(recycled.len() as u64);
+                let targets = (!lock.backend.reclaim.is_stopped()).then(|| {
+                    (
+                        Arc::clone(&lock.backend.device),
+                        Arc::clone(&lock.backend.queue),
+                        Arc::clone(&lock.backend.reclaim),
+                    )
+                });
+                (recycled, targets)
+            }
+        };
+        let count = recycled.len();
+        drop(recycled);
+        if let Some((device, queue, reclaim)) = reclaim_targets {
+            match device.poll(wgpu::PollType::Poll) {
+                Ok(wgpu::PollStatus::QueueEmpty) => {}
+                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim),
+                Err(error) => log::debug!("wgpu atlas purge poll skipped: {error}"),
+            }
+        }
+        count
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -556,8 +625,9 @@ impl AtlasBackend for WgpuAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
-                // RATRIX PATCH (P10): recycle unreferenced >= 1024x1024 dedicated image textures
-                // instead of destroying them and triggering 60 Hz Vulkan free/alloc + device.poll.
+                // RATRIX PATCH (P10 / v0.4.14): recycle unreferenced >= 1024x1024 dedicated image
+                // textures with their generation and cached BindGroup instead of destroying them
+                // and triggering 60 Hz Vulkan free/alloc + BindGroup churn + device.poll.
                 #[cfg(not(target_family = "wasm"))]
                 if is_recyclable_video_texture(&texture) {
                     let recycled = RecycledDedicatedTexture {
@@ -565,8 +635,11 @@ impl AtlasBackend for WgpuAtlasTextures {
                         format: texture.format,
                         width: texture.texture.width(),
                         height: texture.texture.height(),
+                        preferred_index: texture.id.index as usize,
+                        generation: texture.generation,
                         texture: texture.texture,
                         view: texture.view,
+                        cached_bind_group: texture.cached_bind_group,
                         recycled_at: Instant::now(),
                     };
                     let mut evicted_count = 0u64;
@@ -684,9 +757,14 @@ impl WgpuAtlasTextures {
         };
 
         #[cfg(not(target_family = "wasm"))]
-        let (texture, view) = if let Some(entry) = reused {
+        let (texture, view, cached_bind_group, reused_slot) = if let Some(entry) = reused {
             self.recycled_hits = self.recycled_hits.wrapping_add(1);
-            (entry.texture, entry.view)
+            (
+                entry.texture,
+                entry.view,
+                entry.cached_bind_group,
+                Some((entry.preferred_index, entry.generation)),
+            )
         } else {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("atlas"),
@@ -704,11 +782,11 @@ impl WgpuAtlasTextures {
                 texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            (texture, view)
+            (texture, view, None, None)
         };
 
         #[cfg(target_family = "wasm")]
-        let (texture, view) = {
+        let (texture, view, cached_bind_group) = {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("atlas"),
                 size: wgpu::Extent3d {
@@ -725,13 +803,33 @@ impl WgpuAtlasTextures {
                 texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            (texture, view)
+            (texture, view, None)
         };
 
         let texture_list = &mut self.storage[kind];
-        let index = texture_list.free_list.pop();
-        let generation = self.next_texture_generation;
-        self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
+        #[cfg(not(target_family = "wasm"))]
+        let (index, generation) = if let Some((preferred_index, recycled_generation)) = reused_slot
+        {
+            let decision = select_recycled_slot_and_generation(
+                &mut texture_list.free_list,
+                preferred_index,
+                recycled_generation,
+                &mut self.next_texture_generation,
+            );
+            (decision.slot_index, decision.generation)
+        } else {
+            let index = texture_list.free_list.pop();
+            let generation = self.next_texture_generation;
+            self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
+            (index, generation)
+        };
+        #[cfg(target_family = "wasm")]
+        let (index, generation) = {
+            let index = texture_list.free_list.pop();
+            let generation = self.next_texture_generation;
+            self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
+            (index, generation)
+        };
 
         let atlas_texture = WgpuAtlasTexture {
             id: AtlasTextureId {
@@ -746,6 +844,7 @@ impl WgpuAtlasTextures {
             format,
             texture,
             view,
+            cached_bind_group,
             live_atlas_keys: 0,
         };
 
@@ -908,6 +1007,13 @@ impl WgpuAtlasStorage {
             .and_then(|t| t.as_ref())
     }
 
+    fn get_mut(&mut self, id: AtlasTextureId) -> Option<&mut WgpuAtlasTexture> {
+        self[id.kind]
+            .textures
+            .get_mut(id.index as usize)
+            .and_then(|t| t.as_mut())
+    }
+
     fn has_live_textures(&self) -> bool {
         self.monochrome_textures
             .textures
@@ -931,6 +1037,7 @@ struct WgpuAtlasTexture {
     allocator: AtlasAllocator,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    cached_bind_group: Option<wgpu::BindGroup>,
     format: wgpu::TextureFormat,
     live_atlas_keys: u32,
 }
@@ -1409,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn video_sized_dedicated_textures_reuse_pool_with_new_generation() -> anyhow::Result<()> {
+    fn video_sized_dedicated_textures_reuse_pool_preserves_generation() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         let size = Size {
@@ -1452,10 +1559,17 @@ mod tests {
             .generation;
 
         assert_eq!(second.texture_id, first.texture_id);
-        assert_ne!(second_gen, first_gen);
+        assert_eq!(second_gen, first_gen);
         assert_eq!(atlas.state.lock().backend.recycled_hits, 1);
         assert!(atlas.state.lock().backend.recycled_dedicated.is_empty());
         assert!(atlas.state.lock().backend.pending_uploads.is_empty());
+
+        // Explicit purge releases recycled video textures immediately without waiting for TTL.
+        atlas.remove(&make_key(2));
+        assert_eq!(atlas.state.lock().backend.recycled_dedicated.len(), 1);
+        assert_eq!(atlas.purge_recycled_dedicated(), 1);
+        assert!(atlas.state.lock().backend.recycled_dedicated.is_empty());
+        assert!(atlas.take_dropped_textures());
         Ok(())
     }
 

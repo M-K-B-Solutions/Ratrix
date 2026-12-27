@@ -3,12 +3,25 @@
 //! Decodes incoming `NV12` / `I420` / `BGRA` frames off the foreground thread on
 //! `cx.background_executor()` using SIMD (`yuv`), enforces `>= 1024x1024` dedicated
 //! atlas texture ownership so `cx.drop_image(...)` always frees GPU VRAM immediately,
-//! and keeps all video surface painting encapsulated in this single module for zero-copy
-//! GPU surface upgrades in future phases.
+//! and keeps all video surface painting encapsulated in this single module.
+//!
+//! ## Why Pooled BGRA Instead of Direct GPU NV12 (`PrimitiveBatch::Surfaces`)
+//! Unvendored `gpui 0.3.0` gates `SurfaceSource` and `Window::paint_surface` strictly behind
+//! `#[cfg(any(target_os = "macos", target_os = "ios"))]` (`CFRetained<CVPixelBuffer>`), and
+//! `gpui_platform` pairs `gpui_renderer_wgpu` on Linux with unvendored `gpui_renderer_d3d11` on
+//! Windows. Until upstream GPUI exposes a cross-platform planar YUV surface primitive, this
+//! viewport uses the zero-alloc pooled BGRA fast path:
+//! - Reuses pre-allocated BGRA backing buffers via [`VideoBgraBufferPool`] (fixed cap = 3 slots)
+//!   without zero-filling active pixels overwritten by SIMD conversion (only zeroing padding
+//!   regions when `padded > content`), releasing all pooled memory on `clear_stream` / `Drop`.
+//! - Releases decoded `UiVideoFrame` NV12/I420 buffers back to `RemoteVideoBufferPool` immediately
+//!   after conversion (no per-frame `last_raw_frame` retention; only snapshots on `suspend_stream`).
+//! - Retires previous `RenderImage`s deterministically inside `paint()` via `cx.drop_image(...)`
+//!   instead of scheduling 60 Hz `window.on_next_frame(...)` redraws.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 use gpui::{
@@ -27,6 +40,12 @@ use crate::{
     style::mono_rgb,
     viewport_report::quantize_viewport_dim,
 };
+
+/// Fixed upper bound on pooled BGRA frame buffers held by a single [`VideoViewport`].
+pub const BGRA_POOL_MAX_BUFFERS: usize = 3;
+
+/// Maximum single BGRA buffer capacity eligible for pooling (`16 MiB`, covers up to 1440p BGRA).
+pub const BGRA_POOL_MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 #[inline]
 pub(crate) fn should_retain_raw_frame_for_stream(stream_key: &(String, String)) -> bool {
@@ -100,6 +119,155 @@ pub fn compute_padded_paint_rect(
     }
 }
 
+/// Fixed-cap ring of reusable initialized BGRA backing buffers owned per [`VideoViewport`].
+///
+/// Buffers retain their initialized `len()` when recycled so subsequent `acquire()` calls skip
+/// full-frame zero-fill on active pixels (`truncate` is O(1) with zero writes), and `clear()`
+/// drops and shrinks all backing storage immediately on stream teardown / `close_to_tray`.
+#[derive(Default)]
+pub(crate) struct VideoBgraBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl VideoBgraBufferPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(BGRA_POOL_MAX_BUFFERS)),
+        }
+    }
+
+    /// Acquires an initialized `Vec<u8>` of exact length `total_bytes`, reusing a pooled buffer
+    /// without re-zeroing already-initialized bytes whenever available.
+    pub(crate) fn acquire(&self, total_bytes: usize) -> Vec<u8> {
+        let reused = {
+            let mut guard = self
+                .buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = guard.iter().rposition(|b| b.len() >= total_bytes) {
+                Some(guard.swap_remove(pos))
+            } else {
+                guard.pop()
+            }
+        };
+
+        if let Some(mut buf) = reused {
+            if buf.len() >= total_bytes {
+                buf.truncate(total_bytes);
+            } else {
+                buf.resize(total_bytes, 0);
+            }
+            buf
+        } else {
+            vec![0u8; total_bytes]
+        }
+    }
+
+    /// Returns `buf` to the pool up to [`BGRA_POOL_MAX_BUFFERS`], preserving `buf.len()` so
+    /// the next frame avoids zero-filling pixels overwritten by SIMD conversion.
+    pub(crate) fn release(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > BGRA_POOL_MAX_BUFFER_BYTES {
+            return;
+        }
+        let mut guard = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() < BGRA_POOL_MAX_BUFFERS {
+            guard.push(buf);
+        }
+    }
+
+    /// Releases every pooled buffer and shrinks the pool vector immediately.
+    pub(crate) fn clear(&self) {
+        let mut guard = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|b| b.capacity())
+            .sum()
+    }
+}
+
+/// Zeroes only the padded right-column strip and/or bottom-row tail when a sub-1024px frame is
+/// padded up to `MIN_ATLAS_EDGE_PX`; no-op when `padded_w == content_w && padded_h == content_h`.
+fn zero_bgra_padding_regions(
+    bgra: &mut [u8],
+    content_w: u32,
+    content_h: u32,
+    padded_w: u32,
+    padded_h: u32,
+) {
+    let dst_stride = (padded_w as usize) * 4;
+    let active_row_bytes = (content_w as usize) * 4;
+    let active_bytes = dst_stride * (content_h as usize);
+
+    if padded_w > content_w {
+        for row in 0..(content_h as usize) {
+            let row_start = row * dst_stride;
+            bgra[row_start + active_row_bytes..row_start + dst_stride].fill(0);
+        }
+    }
+    if padded_h > content_h && active_bytes < bgra.len() {
+        bgra[active_bytes..].fill(0);
+    }
+}
+
+/// CPU-decoded, atlas-ready BGRA frame backed by [`VideoBgraBufferPool`].
+///
+/// Unpainted frames (superseded before paint or cleared during stream teardown) return their
+/// `Vec<u8>` directly to `pool` on `Drop` without constructing a `RenderImage`.
+pub(crate) struct PooledBgraFrame {
+    bgra: Option<Vec<u8>>,
+    pool: Option<Arc<VideoBgraBufferPool>>,
+    pub content_width: u32,
+    pub content_height: u32,
+    pub padded_width: u32,
+    pub padded_height: u32,
+    #[allow(dead_code)]
+    pub timestamp_us: u64,
+}
+
+impl Drop for PooledBgraFrame {
+    fn drop(&mut self) {
+        if let (Some(buf), Some(pool)) = (self.bgra.take(), self.pool.take()) {
+            pool.release(buf);
+        }
+    }
+}
+
+impl PooledBgraFrame {
+    /// Materializes a GPUI `Arc<RenderImage>` in O(1) by transferring ownership of the
+    /// converted BGRA buffer with zero pixel copy and zero extra `Vec<Frame>` heap allocation.
+    pub(crate) fn into_render_image(mut self) -> Result<Arc<RenderImage>, String> {
+        let bgra = self
+            .bgra
+            .take()
+            .ok_or_else(|| "pooled BGRA buffer already consumed".to_owned())?;
+        let rgba_buf = RgbaImage::from_raw(self.padded_width, self.padded_height, bgra)
+            .ok_or_else(|| "failed wrapping BGRA buffer into image frame".to_owned())?;
+        Ok(Arc::new(RenderImage::new([Frame::new(rgba_buf)])))
+    }
+}
+
 /// CPU-decoded, atlas-ready BGRA `RenderImage` produced off the foreground thread.
 pub struct ConvertedVideoFrame {
     pub image: Arc<RenderImage>,
@@ -110,28 +278,16 @@ pub struct ConvertedVideoFrame {
     pub timestamp_us: u64,
 }
 
-/// Converts a validated [`UiVideoFrame`] (`NV12` / `I420` / `BGRA`) into an atlas-safe BGRA
-/// `Arc<RenderImage>` using SIMD (`yuv`) with zero GPU work on the caller's thread.
-pub fn convert_frame_to_render_image(frame: &UiVideoFrame) -> Result<ConvertedVideoFrame, String> {
+fn convert_frame_into_bgra_buf(
+    frame: &UiVideoFrame,
+    bgra: &mut [u8],
+    padded_w: u32,
+    padded_h: u32,
+    dst_stride: u32,
+    active_bytes: usize,
+) -> Result<(), String> {
     let width = frame.width();
     let height = frame.height();
-    if width == 0 || height == 0 {
-        return Err("cannot convert zero-sized video frame".to_owned());
-    }
-
-    let padded_w = width.max(MIN_ATLAS_EDGE_PX);
-    let padded_h = height.max(MIN_ATLAS_EDGE_PX);
-    let dst_stride = padded_w
-        .checked_mul(4)
-        .ok_or_else(|| "destination BGRA stride overflow".to_owned())?;
-    let total_bytes = (dst_stride as usize)
-        .checked_mul(padded_h as usize)
-        .ok_or_else(|| "destination BGRA buffer size overflow".to_owned())?;
-    let active_bytes = (dst_stride as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| "active BGRA slice overflow".to_owned())?;
-
-    let mut bgra = vec![0u8; total_bytes];
 
     match frame.format() {
         UiPixelFormat::Nv12 => {
@@ -199,9 +355,91 @@ pub fn convert_frame_to_render_image(frame: &UiVideoFrame) -> Result<ConvertedVi
         }
     }
 
+    zero_bgra_padding_regions(bgra, width, height, padded_w, padded_h);
+    Ok(())
+}
+
+/// Converts a validated [`UiVideoFrame`] into a [`PooledBgraFrame`] backed by `pool`.
+pub(crate) fn convert_frame_into_pooled_bgra(
+    frame: &UiVideoFrame,
+    pool: &Arc<VideoBgraBufferPool>,
+) -> Result<PooledBgraFrame, String> {
+    let width = frame.width();
+    let height = frame.height();
+    if width == 0 || height == 0 {
+        return Err("cannot convert zero-sized video frame".to_owned());
+    }
+
+    let padded_w = width.max(MIN_ATLAS_EDGE_PX);
+    let padded_h = height.max(MIN_ATLAS_EDGE_PX);
+    let dst_stride = padded_w
+        .checked_mul(4)
+        .ok_or_else(|| "destination BGRA stride overflow".to_owned())?;
+    let total_bytes = (dst_stride as usize)
+        .checked_mul(padded_h as usize)
+        .ok_or_else(|| "destination BGRA buffer size overflow".to_owned())?;
+    let active_bytes = (dst_stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "active BGRA slice overflow".to_owned())?;
+
+    let mut bgra = pool.acquire(total_bytes);
+    if let Err(err) = convert_frame_into_bgra_buf(
+        frame,
+        &mut bgra,
+        padded_w,
+        padded_h,
+        dst_stride,
+        active_bytes,
+    ) {
+        pool.release(bgra);
+        return Err(err);
+    }
+
+    Ok(PooledBgraFrame {
+        bgra: Some(bgra),
+        pool: Some(Arc::clone(pool)),
+        content_width: width,
+        content_height: height,
+        padded_width: padded_w,
+        padded_height: padded_h,
+        timestamp_us: frame.timestamp_us(),
+    })
+}
+
+/// Converts a validated [`UiVideoFrame`] (`NV12` / `I420` / `BGRA`) into an atlas-safe BGRA
+/// `Arc<RenderImage>` using SIMD (`yuv`) with zero GPU work on the caller's thread.
+pub fn convert_frame_to_render_image(frame: &UiVideoFrame) -> Result<ConvertedVideoFrame, String> {
+    let width = frame.width();
+    let height = frame.height();
+    if width == 0 || height == 0 {
+        return Err("cannot convert zero-sized video frame".to_owned());
+    }
+
+    let padded_w = width.max(MIN_ATLAS_EDGE_PX);
+    let padded_h = height.max(MIN_ATLAS_EDGE_PX);
+    let dst_stride = padded_w
+        .checked_mul(4)
+        .ok_or_else(|| "destination BGRA stride overflow".to_owned())?;
+    let total_bytes = (dst_stride as usize)
+        .checked_mul(padded_h as usize)
+        .ok_or_else(|| "destination BGRA buffer size overflow".to_owned())?;
+    let active_bytes = (dst_stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "active BGRA slice overflow".to_owned())?;
+
+    let mut bgra = vec![0u8; total_bytes];
+    convert_frame_into_bgra_buf(
+        frame,
+        &mut bgra,
+        padded_w,
+        padded_h,
+        dst_stride,
+        active_bytes,
+    )?;
+
     let rgba_buf = RgbaImage::from_raw(padded_w, padded_h, bgra)
         .ok_or_else(|| "failed wrapping BGRA buffer into image frame".to_owned())?;
-    let render_image = Arc::new(RenderImage::new(vec![Frame::new(rgba_buf)]));
+    let render_image = Arc::new(RenderImage::new([Frame::new(rgba_buf)]));
 
     Ok(ConvertedVideoFrame {
         image: render_image,
@@ -211,6 +449,68 @@ pub fn convert_frame_to_render_image(frame: &UiVideoFrame) -> Result<ConvertedVi
         padded_height: padded_h,
         timestamp_us: frame.timestamp_us(),
     })
+}
+
+/// Clones a `UiVideoFrame` to detach its upstream `UiVideoBufferRecycler` so the pooled decoder
+/// buffer returns immediately while retaining a standalone snapshot for suspend/resume.
+#[inline]
+fn detach_raw_frame_snapshot(raw: UiVideoFrame) -> UiVideoFrame {
+    let detached = raw.clone();
+    drop(raw);
+    detached
+}
+
+struct PaintableVideoFrame {
+    image: Arc<RenderImage>,
+    content_width: u32,
+    content_height: u32,
+    padded_width: u32,
+    padded_height: u32,
+    painted: Arc<AtomicBool>,
+}
+
+enum VideoFrameSlot {
+    Pending(PooledBgraFrame),
+    Materialized(Arc<RenderImage>),
+}
+
+impl VideoFrameSlot {
+    fn drop_from_atlas(self, window: Option<&mut Window>, cx: &mut App) {
+        match self {
+            Self::Pending(pooled) => drop(pooled),
+            Self::Materialized(img) => cx.drop_image(img, window),
+        }
+    }
+
+    fn materialize_image(&mut self) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Materialized(img) => Some(Arc::clone(img)),
+            Self::Pending(_) => {
+                let placeholder = Self::Pending(PooledBgraFrame {
+                    bgra: None,
+                    pool: None,
+                    content_width: 0,
+                    content_height: 0,
+                    padded_width: 0,
+                    padded_height: 0,
+                    timestamp_us: 0,
+                });
+                let Self::Pending(pooled) = std::mem::replace(self, placeholder) else {
+                    return None;
+                };
+                match pooled.into_render_image() {
+                    Ok(img) => {
+                        *self = Self::Materialized(Arc::clone(&img));
+                        Some(img)
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "VideoViewport failed to materialize RenderImage");
+                        None
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct SlotFrame<T> {
@@ -422,7 +722,9 @@ pub type ViewportBoundsReporter = Arc<dyn Fn((String, String), u32, u32, &mut Ap
 /// GPU sprite-atlas texture lifetime (`cx.drop_image(...)`).
 pub struct VideoViewport {
     active_stream_key: Option<(String, String)>,
-    slots: VideoSlotBookkeeping<Arc<RenderImage>>,
+    active_receiver: Option<UiVideoFrameReceiver>,
+    slots: VideoSlotBookkeeping<VideoFrameSlot>,
+    bgra_pool: Arc<VideoBgraBufferPool>,
     last_raw_frame: Option<UiVideoFrame>,
     suspended_stream_key: Option<(String, String)>,
     suspended_raw_frame: Option<UiVideoFrame>,
@@ -439,6 +741,9 @@ impl Drop for VideoViewport {
         if let Some(gate) = self.paint_gate.take() {
             gate.close();
         }
+        self.active_receiver = None;
+        self.slots.clear(|_| {});
+        self.bgra_pool.clear();
     }
 }
 
@@ -452,7 +757,9 @@ impl VideoViewport {
     pub fn new() -> Self {
         Self {
             active_stream_key: None,
+            active_receiver: None,
             slots: VideoSlotBookkeeping::default(),
+            bgra_pool: Arc::new(VideoBgraBufferPool::new()),
             last_raw_frame: None,
             suspended_stream_key: None,
             suspended_raw_frame: None,
@@ -528,12 +835,13 @@ impl VideoViewport {
         self.clear_stream(window, cx);
         self.reset_reported_bounds();
         self.active_stream_key = Some(stream_key);
+        self.active_receiver = Some(receiver.clone());
         let gen = self.slots.stream_generation();
         let bg = cx.background_executor().clone();
+        let bg_pool = Arc::clone(&self.bgra_pool);
         let paint_gate = VideoPaintGate::new();
         let bg_gate = paint_gate.clone();
-        let (decoded_tx, decoded_rx) =
-            flume::bounded::<(ConvertedVideoFrame, Option<UiVideoFrame>)>(1);
+        let (decoded_tx, decoded_rx) = flume::bounded::<PooledBgraFrame>(1);
 
         let bg_task = bg.spawn(async move {
             // Prefer any newer frame queued while suspended; otherwise immediately repaint resume_raw.
@@ -542,10 +850,13 @@ impl VideoViewport {
                 if !bg_gate.wait_ready_async().await {
                     return;
                 }
-                match convert_frame_to_render_image(&raw) {
+                let converted = convert_frame_into_pooled_bgra(&raw, &bg_pool);
+                // Drop `raw` immediately after conversion so pooled NV12/I420 buffers return to
+                // `RemoteVideoBufferPool` without stalling on foreground presentation.
+                drop(raw);
+                match converted {
                     Ok(frame) => {
-                        let kept_raw = if retain_raw { Some(raw) } else { None };
-                        if decoded_tx.send_async((frame, kept_raw)).await.is_err() {
+                        if decoded_tx.send_async(frame).await.is_err() {
                             return;
                         }
                     }
@@ -563,10 +874,12 @@ impl VideoViewport {
                 let Some(raw) = receiver.recv_latest_async().await else {
                     break;
                 };
-                match convert_frame_to_render_image(&raw) {
+                let converted = convert_frame_into_pooled_bgra(&raw, &bg_pool);
+                // Return decoded NV12/I420 buffer to its upstream pool immediately.
+                drop(raw);
+                match converted {
                     Ok(frame) => {
-                        let kept_raw = if retain_raw { Some(raw) } else { None };
-                        if decoded_tx.send_async((frame, kept_raw)).await.is_err() {
+                        if decoded_tx.send_async(frame).await.is_err() {
                             break;
                         }
                     }
@@ -579,11 +892,9 @@ impl VideoViewport {
         });
 
         let task = cx.spawn(async move |this, cx| {
-            while let Ok((frame, kept_raw)) = decoded_rx.recv_async().await {
+            while let Ok(frame) = decoded_rx.recv_async().await {
                 let alive = this
-                    .update(cx, |vp, cx| {
-                        vp.present_converted_frame(gen, frame, kept_raw, cx)
-                    })
+                    .update(cx, |vp, cx| vp.present_pooled_frame(gen, frame, cx))
                     .unwrap_or(false);
                 if !alive {
                     return;
@@ -601,6 +912,27 @@ impl VideoViewport {
         cx.notify();
     }
 
+    fn present_pooled_frame(
+        &mut self,
+        generation: u64,
+        pooled: PooledBgraFrame,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let content_size = (pooled.content_width, pooled.content_height);
+        let padded_size = (pooled.padded_width, pooled.padded_height);
+        let presented = self.slots.present(
+            generation,
+            VideoFrameSlot::Pending(pooled),
+            content_size,
+            padded_size,
+            |slot| slot.drop_from_atlas(None, cx),
+        );
+        if presented {
+            cx.notify();
+        }
+        presented
+    }
+
     /// Presents a background-decoded frame into the double-buffered slot, explicitly dropping
     /// replaced GPU atlas textures via `cx.drop_image(...)`.
     pub fn present_converted_frame(
@@ -612,10 +944,10 @@ impl VideoViewport {
     ) -> bool {
         let presented = self.slots.present(
             generation,
-            converted.image,
+            VideoFrameSlot::Materialized(converted.image),
             (converted.content_width, converted.content_height),
             (converted.padded_width, converted.padded_height),
-            |img| cx.drop_image(img, None),
+            |slot| slot.drop_from_atlas(None, cx),
         );
         if presented {
             if let Some(raw) = raw_frame {
@@ -632,15 +964,23 @@ impl VideoViewport {
         presented
     }
 
-    /// Suspends decoding & releases all heavy GPU/CPU `RenderImage` buffers when the Call Stage
-    /// is collapsed or navigated away from, while retaining only 1 raw frame for instant resume
-    /// of remote streams (local preview never retains `last_raw_frame`).
+    /// Suspends decoding & releases all heavy GPU/CPU `RenderImage` buffers and pooled BGRA
+    /// backing buffers when the Call Stage is collapsed or navigated away from, while taking a
+    /// detached snapshot of at most 1 raw frame for instant resume of remote streams (local
+    /// preview never retains a resume frame).
     pub fn suspend_stream(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let receiver = self.active_receiver.take();
         if let Some(key) = self.active_stream_key.take() {
             let retain_raw = should_retain_raw_frame_for_stream(&key);
             self.suspended_stream_key = Some(key);
             if retain_raw {
-                if let Some(raw) = self.last_raw_frame.take() {
+                // Snapshot lazily only at suspend time, detaching the upstream
+                // `UiVideoBufferRecycler` so no pooled decoder buffers remain pinned while idle.
+                let snapshot = receiver
+                    .and_then(|rx| rx.take_latest())
+                    .map(detach_raw_frame_snapshot)
+                    .or_else(|| self.last_raw_frame.take().map(detach_raw_frame_snapshot));
+                if let Some(raw) = snapshot {
                     self.suspended_raw_frame = Some(raw);
                 }
             } else {
@@ -653,13 +993,15 @@ impl VideoViewport {
         self.bg_decode_task = None;
         self.decode_task = None;
         self.reset_reported_bounds();
-        self.slots.clear(|img| {
-            cx.drop_image(img, window.as_deref_mut());
+        self.slots.clear(|slot| {
+            slot.drop_from_atlas(window.as_deref_mut(), cx);
         });
+        self.bgra_pool.clear();
         cx.notify();
     }
 
-    /// Clears the active stream and drops all GPU atlas textures immediately via `cx.drop_image(...)`.
+    /// Clears the active stream and drops all GPU atlas textures and pooled BGRA buffers
+    /// immediately via `cx.drop_image(...)`.
     pub fn clear_stream(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(gate) = self.paint_gate.take() {
             gate.close();
@@ -667,13 +1009,15 @@ impl VideoViewport {
         self.bg_decode_task = None;
         self.decode_task = None;
         self.active_stream_key = None;
+        self.active_receiver = None;
         self.last_raw_frame = None;
         self.suspended_stream_key = None;
         self.suspended_raw_frame = None;
         self.reset_reported_bounds();
-        self.slots.clear(|img| {
-            cx.drop_image(img, window.as_deref_mut());
+        self.slots.clear(|slot| {
+            slot.drop_from_atlas(window.as_deref_mut(), cx);
         });
+        self.bgra_pool.clear();
         cx.notify();
     }
 
@@ -687,18 +1031,20 @@ impl VideoViewport {
         let mut dropped = Vec::new();
         if !self
             .slots
-            .clear_if_generation(expected_generation, |img| dropped.push(img))
+            .clear_if_generation(expected_generation, |slot| dropped.push(slot))
         {
             return false;
         }
-        for img in dropped {
-            cx.drop_image(img, None);
+        for slot in dropped {
+            slot.drop_from_atlas(None, cx);
         }
+        self.bgra_pool.clear();
         if let Some(gate) = self.paint_gate.take() {
             gate.close();
         }
         self.bg_decode_task = None;
         self.decode_task = None;
+        self.active_receiver = None;
         let ended_key = self.active_stream_key.take();
         self.last_raw_frame = None;
         if ended_key.as_ref().is_some_and(is_local_preview_stream_key)
@@ -715,9 +1061,22 @@ impl VideoViewport {
     }
 
     fn retire_after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.slots.retire_after_paint(|img| {
-            cx.drop_image(img, Some(window));
+        self.slots.retire_after_paint(|slot| {
+            slot.drop_from_atlas(Some(window), cx);
         });
+    }
+
+    fn materialize_front_for_paint(&mut self) -> Option<PaintableVideoFrame> {
+        let front = self.slots.front.as_mut()?;
+        let image = front.image.materialize_image()?;
+        Some(PaintableVideoFrame {
+            image,
+            content_width: front.content_width,
+            content_height: front.content_height,
+            padded_width: front.padded_width,
+            padded_height: front.padded_height,
+            painted: Arc::clone(&front.painted),
+        })
     }
 }
 
@@ -827,22 +1186,20 @@ impl Element for VideoViewportCanvas {
             }
         }
 
-        let (frame_info, has_retired, paint_gate) = {
-            let vp = self.viewport.read(cx);
-            let info = vp.slots.front.as_ref().map(|f| {
-                (
-                    Arc::clone(&f.image),
-                    f.content_width,
-                    f.content_height,
-                    f.padded_width,
-                    f.padded_height,
-                    Arc::clone(&f.painted),
-                )
-            });
+        let (frame_info, has_retired, paint_gate) = self.viewport.update(cx, |vp, _cx| {
+            let info = vp.materialize_front_for_paint();
             (info, vp.slots.retired.is_some(), vp.paint_gate.clone())
-        };
+        });
 
-        let Some((image, cw, ch, pw, ph, painted)) = frame_info else {
+        let Some(PaintableVideoFrame {
+            image,
+            content_width: cw,
+            content_height: ch,
+            padded_width: pw,
+            padded_height: ph,
+            painted,
+        }) = frame_info
+        else {
             return;
         };
 
@@ -885,12 +1242,13 @@ impl Element for VideoViewportCanvas {
             },
         );
 
+        // Retire the previously painted frame deterministically right after painting the new
+        // front frame: `window.drop_image(...)` marks it `evict_when_inactive` while it is still
+        // in `rendered_frame.painted_images`, and GPUI's `finish_frame()` evicts it cleanly at
+        // the end of this frame without scheduling a redundant `window.on_next_frame(...)` redraw.
         if has_retired {
-            let weak = self.viewport.downgrade();
-            window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |vp, cx| {
-                    vp.retire_after_paint(window, cx);
-                });
+            self.viewport.update(cx, |vp, cx| {
+                vp.retire_after_paint(window, cx);
             });
         }
     }
@@ -1104,7 +1462,7 @@ mod tests {
         vp.active_stream_key = Some(key.clone());
         vp.slots.present(
             gen0,
-            conv.image,
+            VideoFrameSlot::Materialized(conv.image),
             (conv.content_width, conv.content_height),
             (conv.padded_width, conv.padded_height),
             |_| {},
@@ -1151,7 +1509,7 @@ mod tests {
         vp.active_stream_key = Some(key);
         vp.slots.present(
             gen0,
-            conv1.image,
+            VideoFrameSlot::Materialized(conv1.image),
             (conv1.content_width, conv1.content_height),
             (conv1.padded_width, conv1.padded_height),
             |_| {},
@@ -1164,7 +1522,7 @@ mod tests {
             .store(true, Ordering::Release);
         vp.slots.present(
             gen0,
-            conv2.image,
+            VideoFrameSlot::Materialized(conv2.image),
             (conv2.content_width, conv2.content_height),
             (conv2.padded_width, conv2.padded_height),
             |_| {},
@@ -1411,5 +1769,131 @@ mod tests {
         assert!(!rearm_gate.try_acquire());
         rearm_gate.rearm();
         assert!(rearm_gate.try_acquire());
+    }
+
+    #[test]
+    fn bgra_buffer_pool_reuses_allocations_respects_cap_skips_active_zero_fill_and_clears() {
+        let pool = VideoBgraBufferPool::new();
+        let frame_bytes = 1920 * 1080 * 4;
+
+        // First acquire allocates; fill with a non-zero sentinel and release back to pool.
+        let mut b1 = pool.acquire(frame_bytes);
+        assert_eq!(b1.len(), frame_bytes);
+        let ptr1 = b1.as_ptr();
+        b1[0] = 0xAB;
+        b1[frame_bytes - 1] = 0xCD;
+        pool.release(b1);
+        assert_eq!(pool.len(), 1);
+
+        // Next acquire reuses exact backing allocation WITHOUT zero-filling active bytes.
+        let b2 = pool.acquire(frame_bytes);
+        assert_eq!(b2.as_ptr(), ptr1);
+        assert_eq!(b2[0], 0xAB);
+        assert_eq!(b2[frame_bytes - 1], 0xCD);
+        assert_eq!(pool.len(), 0);
+        pool.release(b2);
+
+        // Pool enforces fixed cap (BGRA_POOL_MAX_BUFFERS) and rejects oversized buffers.
+        for _ in 0..(BGRA_POOL_MAX_BUFFERS + 3) {
+            pool.release(vec![0x55u8; 4096]);
+        }
+        assert_eq!(pool.len(), BGRA_POOL_MAX_BUFFERS);
+
+        // Clear immediately drops all pooled buffers and frees capacity.
+        pool.clear();
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.total_bytes(), 0);
+
+        // Oversized (> BGRA_POOL_MAX_BUFFER_BYTES) buffer is dropped instead of retained.
+        pool.release(vec![0u8; BGRA_POOL_MAX_BUFFER_BYTES + 4096]);
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn pooled_bgra_frame_recycles_unpainted_buffers_and_clears_padding_regions() {
+        let pool = Arc::new(VideoBgraBufferPool::new());
+        // Seed pool with non-zero bytes to prove padding is zeroed while allocation is reused.
+        let padded_bytes = (MIN_ATLAS_EDGE_PX as usize) * (MIN_ATLAS_EDGE_PX as usize) * 4;
+        let seeded = vec![0xEEu8; padded_bytes];
+        let seeded_ptr = seeded.as_ptr();
+        pool.release(seeded);
+
+        let w = 4u32;
+        let h = 4u32;
+        let mut nv12_red = vec![63u8; (w * h) as usize];
+        nv12_red.extend_from_slice(&[102u8, 240u8].repeat((w * h / 4) as usize));
+        let frame = UiVideoFrame::new(UiPixelFormat::Nv12, w, h, [w, w, 0], nv12_red, 100).unwrap();
+
+        // Convert frame 1 into pooled buffer, then drop unpainted -> buffer returns to pool.
+        let pooled1 = convert_frame_into_pooled_bgra(&frame, &pool).unwrap();
+        {
+            let buf = pooled1.bgra.as_ref().unwrap();
+            assert_eq!(buf.as_ptr(), seeded_ptr);
+            // Active pixel (0,0) converted to red BGRA; right padding and bottom tail zeroed.
+            assert!(buf[2] >= 220 && buf[3] == 0xFF);
+            assert_eq!(&buf[16..20], &[0, 0, 0, 0]);
+            let first_tail_row = (MIN_ATLAS_EDGE_PX as usize) * 4 * (h as usize);
+            assert_eq!(&buf[first_tail_row..first_tail_row + 4], &[0, 0, 0, 0]);
+        }
+        assert_eq!(pool.len(), 0);
+        drop(pooled1);
+        assert_eq!(pool.len(), 1);
+
+        // Next conversion reuses the exact same allocation with zero new heap alloc.
+        let pooled2 = convert_frame_into_pooled_bgra(&frame, &pool).unwrap();
+        assert_eq!(pooled2.bgra.as_ref().unwrap().as_ptr(), seeded_ptr);
+        assert_eq!(pool.len(), 0);
+
+        // Simulating VideoViewport teardown (`slots.clear` + `bgra_pool.clear`) frees everything.
+        let mut vp = VideoViewport::new();
+        let gen0 = vp.slots.stream_generation();
+        vp.bgra_pool = Arc::clone(&pool);
+        assert!(vp.slots.present(
+            gen0,
+            VideoFrameSlot::Pending(pooled2),
+            (w, h),
+            (MIN_ATLAS_EDGE_PX, MIN_ATLAS_EDGE_PX),
+            |_| {},
+        ));
+        vp.slots.clear(|_| {});
+        vp.bgra_pool.clear();
+        assert!(!vp.has_retained_images());
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.total_bytes(), 0);
+    }
+
+    #[test]
+    fn nv12_conversion_returns_upstream_frame_buffer_immediately_without_active_retention() {
+        let recycled_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recycler: crate::rtc_bridge::UiVideoBufferRecycler = {
+            let recycled_count = Arc::clone(&recycled_count);
+            Arc::new(move |_buf| {
+                recycled_count.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+
+        let w = 4u32;
+        let h = 4u32;
+        let mut nv12 = vec![63u8; (w * h) as usize];
+        nv12.extend_from_slice(&[102u8, 240u8].repeat((w * h / 4) as usize));
+        let raw = UiVideoFrame::new_with_recycler(
+            UiPixelFormat::Nv12,
+            w,
+            h,
+            [w, w, 0],
+            nv12,
+            55,
+            Some(recycler),
+        )
+        .unwrap();
+
+        let pool = Arc::new(VideoBgraBufferPool::new());
+        let converted = convert_frame_into_pooled_bgra(&raw, &pool).unwrap();
+        drop(raw);
+        // Upstream NV12 buffer is immediately returned to its pool while converted BGRA lives.
+        assert_eq!(recycled_count.load(Ordering::Acquire), 1);
+        assert_eq!(converted.content_width, w);
+        drop(converted);
+        assert_eq!(pool.len(), 1);
     }
 }

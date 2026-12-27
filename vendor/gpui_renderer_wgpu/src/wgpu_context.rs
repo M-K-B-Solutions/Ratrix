@@ -469,12 +469,27 @@ impl WgpuContext {
             .using_resolution(adapter.limits())
             .using_alignment(adapter.limits());
 
+        // RATRIX PATCH (v0.4.14): cap gpu-allocator suballocated device/host blocks to 4 MiB on
+        // native backends so large video textures (> 4 MiB, e.g. 720p/1080p/1440p) and their
+        // write_texture staging buffers receive personal VkDeviceMemory blocks that return to the
+        // OS immediately on drop instead of ratcheting retained general blocks 8->16 MB (+8 MB)
+        // and transient host staging blocks 4->8 MB (+4 MB).
+        #[cfg(not(target_family = "wasm"))]
+        let memory_hints = {
+            const FOUR_MIB: u64 = 4 * 1024 * 1024;
+            wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: FOUR_MIB..FOUR_MIB,
+            }
+        };
+        #[cfg(target_family = "wasm")]
+        let memory_hints = wgpu::MemoryHints::MemoryUsage;
+
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("gpui_device"),
                 required_features,
                 required_limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints,
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 default_queue: wgpu::QueueDescriptor::default(),

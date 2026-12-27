@@ -327,6 +327,134 @@ fn is_done(flag: &AtomicBool) -> bool {
     flag.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// RATRIX PATCH (v0.4.14): pure decision policy for reusing a recycled dedicated video texture's
+/// slot index and generation without invalidating cached `wgpu::BindGroup`s.
+///
+/// When `preferred_index` is still present in `free_list`, we pop that exact index and preserve
+/// `recycled_generation` (zero `next_texture_generation` bump) because the exact same
+/// `wgpu::Texture` + `TextureView` handle is returning to the exact same `AtlasTextureId`.
+/// If another texture claimed `preferred_index` in the meantime, we fall back to the top free
+/// slot (or append) and allocate a fresh generation so no stale `BindGroup` at a different
+/// `AtlasTextureId` can ever alias the wrong view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotReuseDecision {
+    pub(crate) slot_index: Option<usize>,
+    pub(crate) generation: u64,
+    pub(crate) preserved_generation: bool,
+}
+
+pub(crate) fn select_recycled_slot_and_generation(
+    free_list: &mut Vec<usize>,
+    preferred_index: usize,
+    recycled_generation: u64,
+    next_texture_generation: &mut u64,
+) -> SlotReuseDecision {
+    if let Some(pos) = free_list.iter().rposition(|&idx| idx == preferred_index) {
+        let slot_index = free_list.swap_remove(pos);
+        return SlotReuseDecision {
+            slot_index: Some(slot_index),
+            generation: recycled_generation,
+            preserved_generation: true,
+        };
+    }
+
+    let slot_index = free_list.pop();
+    let generation = *next_texture_generation;
+    *next_texture_generation = next_texture_generation.wrapping_add(1);
+    SlotReuseDecision {
+        slot_index,
+        generation,
+        preserved_generation: false,
+    }
+}
+
+/// RATRIX PATCH (v0.4.14): deterministic, thrash-free shrink tracker for `WgpuRendererCore`'s
+/// `instance_data` storage buffer / texture.
+///
+/// After peak scenes grow `instance_data` above `baseline_capacity` (2 MiB), tracks consecutive
+/// frames whose usage stays at or below `shrink_threshold` (50% of `baseline_capacity`, providing
+/// hysteresis against grow/shrink ping-pong). Triggers a shrink back to `baseline_capacity` once
+/// low usage persists for `cooldown_frames` frames OR `cooldown_duration` elapsed wall time.
+#[derive(Clone, Debug)]
+pub(crate) struct InstanceBufferShrinkTracker {
+    baseline_capacity: u64,
+    shrink_threshold: u64,
+    cooldown_frames: u32,
+    cooldown_duration: Duration,
+    low_usage_frames: u32,
+    low_usage_since: Option<Instant>,
+}
+
+impl InstanceBufferShrinkTracker {
+    pub(crate) const DEFAULT_COOLDOWN_FRAMES: u32 = 60;
+    pub(crate) const DEFAULT_COOLDOWN_DURATION: Duration = Duration::from_secs(2);
+
+    pub(crate) fn new(baseline_capacity: u64) -> Self {
+        Self::with_cooldown(
+            baseline_capacity,
+            Self::DEFAULT_COOLDOWN_FRAMES,
+            Self::DEFAULT_COOLDOWN_DURATION,
+        )
+    }
+
+    pub(crate) fn with_cooldown(
+        baseline_capacity: u64,
+        cooldown_frames: u32,
+        cooldown_duration: Duration,
+    ) -> Self {
+        Self {
+            baseline_capacity,
+            shrink_threshold: baseline_capacity / 2,
+            cooldown_frames: cooldown_frames.max(1),
+            cooldown_duration,
+            low_usage_frames: 0,
+            low_usage_since: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn baseline_capacity(&self) -> u64 {
+        self.baseline_capacity
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.low_usage_frames = 0;
+        self.low_usage_since = None;
+    }
+
+    /// Records a completed frame's `current_capacity`, peak `used_bytes`, and whether the buffer
+    /// grew during this frame. Returns `true` when `instance_data` should shrink back to
+    /// `baseline_capacity`.
+    pub(crate) fn record_frame(
+        &mut self,
+        current_capacity: u64,
+        used_bytes: u64,
+        grew_this_frame: bool,
+        now: Instant,
+    ) -> bool {
+        if current_capacity <= self.baseline_capacity
+            || grew_this_frame
+            || used_bytes > self.shrink_threshold
+        {
+            self.reset();
+            return false;
+        }
+
+        self.low_usage_frames = self.low_usage_frames.saturating_add(1);
+        let since = *self.low_usage_since.get_or_insert(now);
+        let reached_frames = self.low_usage_frames >= self.cooldown_frames;
+        let reached_duration = now.saturating_duration_since(since) >= self.cooldown_duration;
+
+        if reached_frames || reached_duration {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +679,127 @@ mod tests {
             controller.next_step_after_poll(),
             ReclaimStep::Stop
         ));
+    }
+
+    #[test]
+    fn select_recycled_slot_and_generation_preserves_generation_when_preferred_slot_free() {
+        let mut free_list = vec![1usize, 3, 5];
+        let mut next_gen = 42u64;
+
+        let decision = select_recycled_slot_and_generation(&mut free_list, 3, 17, &mut next_gen);
+        assert_eq!(
+            decision,
+            SlotReuseDecision {
+                slot_index: Some(3),
+                generation: 17,
+                preserved_generation: true,
+            }
+        );
+        // Generation counter must NOT advance when reusing the same texture at its slot.
+        assert_eq!(next_gen, 42);
+        assert!(!free_list.contains(&3));
+        assert_eq!(free_list.len(), 2);
+    }
+
+    #[test]
+    fn select_recycled_slot_and_generation_bumps_generation_on_slot_collision() {
+        let mut free_list = vec![1usize, 5];
+        let mut next_gen = 42u64;
+
+        // Preferred slot 3 is already occupied by another texture -> allocate a new slot + gen.
+        let decision = select_recycled_slot_and_generation(&mut free_list, 3, 17, &mut next_gen);
+        assert_eq!(
+            decision,
+            SlotReuseDecision {
+                slot_index: Some(5),
+                generation: 42,
+                preserved_generation: false,
+            }
+        );
+        assert_eq!(next_gen, 43);
+        assert_eq!(free_list, vec![1]);
+
+        // Empty free_list appends a fresh slot with a bumped generation.
+        free_list.clear();
+        let appended = select_recycled_slot_and_generation(&mut free_list, 3, 17, &mut next_gen);
+        assert_eq!(
+            appended,
+            SlotReuseDecision {
+                slot_index: None,
+                generation: 43,
+                preserved_generation: false,
+            }
+        );
+        assert_eq!(next_gen, 44);
+    }
+
+    #[test]
+    fn instance_buffer_shrink_tracker_shrinks_after_cooldown_without_thrashing() {
+        let baseline = 2 * 1024 * 1024;
+        let grown = 8 * 1024 * 1024;
+        let mut tracker =
+            InstanceBufferShrinkTracker::with_cooldown(baseline, 4, Duration::from_secs(10));
+        assert_eq!(tracker.baseline_capacity(), baseline);
+        let t0 = Instant::now();
+
+        // Already at baseline -> never requests shrink.
+        for frame in 0..8 {
+            assert!(!tracker.record_frame(
+                baseline,
+                64 * 1024,
+                false,
+                t0 + Duration::from_millis(frame * 16),
+            ));
+        }
+
+        // Usage hovering above 50% hysteresis threshold (1.2 MiB > 1 MiB) never shrinks.
+        for frame in 0..8 {
+            assert!(!tracker.record_frame(
+                grown,
+                1_200 * 1024,
+                false,
+                t0 + Duration::from_millis(frame * 16),
+            ));
+        }
+
+        // 3 low-usage frames followed by 1 medium-usage spike resets cooldown (no thrashing).
+        for frame in 0..3 {
+            assert!(!tracker.record_frame(
+                grown,
+                512 * 1024,
+                false,
+                t0 + Duration::from_millis(frame * 16),
+            ));
+        }
+        assert!(!tracker.record_frame(grown, baseline - 1, false, t0 + Duration::from_millis(64)));
+
+        // 4 consecutive low-usage frames trigger shrink exactly once, then reset.
+        for frame in 0..3 {
+            assert!(!tracker.record_frame(
+                grown,
+                512 * 1024,
+                false,
+                t0 + Duration::from_millis(100 + frame * 16),
+            ));
+        }
+        assert!(tracker.record_frame(grown, 512 * 1024, false, t0 + Duration::from_millis(148)));
+        // Immediately after shrink, another low-usage frame starts a fresh streak (no double shrink).
+        assert!(!tracker.record_frame(grown, 512 * 1024, false, t0 + Duration::from_millis(164)));
+    }
+
+    #[test]
+    fn instance_buffer_shrink_tracker_supports_duration_cooldown_and_resets_on_grow() {
+        let baseline = 2 * 1024 * 1024;
+        let grown = 4 * 1024 * 1024;
+        let mut tracker = InstanceBufferShrinkTracker::new(baseline);
+        let t0 = Instant::now();
+
+        // Frame that grew the buffer must never shrink even if final offset is low.
+        assert!(!tracker.record_frame(grown, 1024, true, t0));
+
+        // Sparse idle redraws (only 2 frames across > 2s) still shrink once duration elapses.
+        assert!(!tracker.record_frame(grown, 64 * 1024, false, t0 + Duration::from_millis(100)));
+        assert!(!tracker.record_frame(grown, 64 * 1024, false, t0 + Duration::from_millis(1_500)));
+        assert!(tracker.record_frame(grown, 64 * 1024, false, t0 + Duration::from_millis(2_200)));
     }
 }

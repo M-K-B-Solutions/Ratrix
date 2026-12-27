@@ -78,6 +78,30 @@ Files:
   `spawn_recycle_sweep` skips `device.poll(Poll)` once stopped.
 - Unit tests in `src/atlas_reclaim.rs` run via `tests/gpui_vendor_patches.rs` in `cargo test --workspace`.
 
+## v0.4.14 — Video BindGroup Persistence, 4 MiB MemoryHints Cap & `instance_data` Shrink-Back
+
+- **Stop `gpu-allocator` block ratcheting (`src/wgpu_context.rs`):** native `request_device` uses
+  `wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 4 MiB..4 MiB }` instead of
+  `MemoryUsage` (`8..64 MiB` device / `4..32 MiB` host). Large dedicated video textures (`> 4 MiB`:
+  720p/1080p/1440p) and `write_texture` staging uploads now receive personal `VkDeviceMemory` blocks
+  that free immediately on drop instead of ratcheting retained general blocks (`8->16 MiB` + `4->8 MiB`
+  = `+12 MiB` sticky VRAM).
+- **Zero-churn dedicated video BindGroup reuse & rapid purge (`src/wgpu_atlas.rs`, `src/wgpu_renderer.rs`,
+  `src/atlas_reclaim.rs`):**
+  - `RecycledDedicatedTexture` preserves `preferred_index`, `generation`, and `cached_bind_group`.
+    `select_recycled_slot_and_generation` restores the exact slot and generation when free (avoiding
+    60 Hz `next_texture_generation` bumps and `device.create_bind_group` calls) and falls back to a
+    fresh generation on slot collision.
+  - `WgpuRendererCore::prepare_texture_bind_groups` retains only active scene `AtlasTextureId`s (zero
+    idle `Arc<Texture>` leaks) while reusing `WgpuTextureInfo::cached_bind_group` on recycled hits.
+  - `RECYCLED_DEDICATED_TTL` shortened from `2 s` to `350 ms`; `WgpuAtlas::purge_recycled_dedicated()`
+    frees recycled video textures immediately on `unconfigure_surface()` / `destroy()`.
+- **Idle `instance_data` shrink-back (`src/wgpu_renderer.rs`, `src/atlas_reclaim.rs`):**
+  `InstanceBufferShrinkTracker` shrinks oversized `instance_data` buffers/textures back to their
+  `2 MiB` baseline once usage remains `<= 50%` of baseline for `60` frames or `2 s` (resetting on
+  any spike or grow to prevent thrashing), scheduling a reclaim poll right after submit.
+- Unit tests in `src/atlas_reclaim.rs` run via `tests/gpui_vendor_patches.rs` in `cargo test --workspace`.
+
 ## Tests
 
 This crate is excluded from the workspace and upstream's own test modules need Zed's GPUI `test-support`
