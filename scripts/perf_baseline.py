@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""11-phase interactive performance baseline & release-comparison harness for Ratrix.
+"""13-phase interactive & hands-free performance baseline & release-comparison harness for Ratrix.
 
 Uses Python 3 standard library only and reuses the existing /proc, FD/memfd, smaps,
 and nvidia-smi sampling primitives from scripts/ratrix_live_audit.py and
@@ -52,6 +52,8 @@ DEFAULT_SAMPLE_SECONDS = 15.0
 DEFAULT_SAMPLE_INTERVAL = 0.5
 DEFAULT_SETTLE_SECONDS = 10.0
 PERF_STATE_FILE_ENV = "RATRIX_PERF_STATE_FILE"
+PERF_CONTROL_FILE_ENV = "RATRIX_PERF_CONTROL_FILE"
+DEFAULT_PHASE_TIMEOUT_SECONDS = 90.0
 AUTO_STARTUP_GRACE_SECS = 10.0
 AUTO_POLL_INTERVAL_SECS = 0.1
 AUTO_DEBOUNCE_SECS: Dict[str, float] = {
@@ -65,6 +67,8 @@ AUTO_DEBOUNCE_SECS: Dict[str, float] = {
     "remote_share_stopped_watching": 0.0,
     "post_remote_share": 0.0,
     "post_full_disconnect": 0.0,
+    "closed_to_tray": 0.0,
+    "reopened_from_tray": 0.0,
     "app_shutdown": 0.0,
 }
 AUTO_PHASE_HINTS: Dict[str, str] = {
@@ -78,6 +82,8 @@ AUTO_PHASE_HINTS: Dict[str, str] = {
     "remote_share_stopped_watching": "Stop Watching",
     "post_remote_share": "peer stop/disconnect",
     "post_full_disconnect": "leave call",
+    "closed_to_tray": "close window to tray",
+    "reopened_from_tray": "reopen from tray",
     "app_shutdown": "quit UI or Enter/q",
 }
 _JUMPABLE_TARGET_PHASES = frozenset({
@@ -134,6 +140,8 @@ IDLE_CPU_PHASES = frozenset({
     "logged_in_idle",
     "post_voice_call",
     "post_full_disconnect",
+    "closed_to_tray",
+    "reopened_from_tray",
 })
 POST_SHARE_CPU_PHASES = frozenset({
     "post_local_share",
@@ -240,6 +248,20 @@ PHASES: Tuple[PhaseSpec, ...] = (
     ),
     PhaseSpec(
         11,
+        "closed_to_tray",
+        "Closed to tray",
+        "Close the main window to the system tray (X button), then press Enter immediately (settle countdown runs first).",
+        settle_before_sample=True,
+    ),
+    PhaseSpec(
+        12,
+        "reopened_from_tray",
+        "Reopened from tray",
+        "Reopen the main window from the system tray, then press Enter immediately (settle countdown runs first).",
+        settle_before_sample=True,
+    ),
+    PhaseSpec(
+        13,
         "app_shutdown",
         "App shutdown",
         "Press Enter to send SIGTERM and measure exit time, or type 'manual' + Enter to quit from the UI.",
@@ -256,6 +278,8 @@ RECOVERY_DELTA_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("stopped_watching_vs_voice_delta", "voice_call_encrypted", "remote_share_stopped_watching"),
     ("post_remote_share_vs_voice_delta", "voice_call_encrypted", "post_remote_share"),
     ("post_full_disconnect_vs_idle_delta", "logged_in_idle", "post_full_disconnect"),
+    ("closed_to_tray_vs_post_disconnect_delta", "post_full_disconnect", "closed_to_tray"),
+    ("reopened_from_tray_vs_idle_delta", "logged_in_idle", "reopened_from_tray"),
 )
 
 
@@ -446,12 +470,41 @@ def parse_cpuinfo_model_name(text: str) -> Optional[str]:
     return None
 
 
+def _phase_has_vram_telemetry(phase: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(phase, dict) or phase.get("status") != "completed":
+        return False
+    if phase.get("vram_source") is not None:
+        return True
+    vram = phase.get("vram_mb")
+    if isinstance(vram, dict):
+        return any(isinstance(vram.get(k), (int, float)) for k in ("avg", "max", "end"))
+    return isinstance(vram, (int, float))
+
+
+def apply_tray_vram_teardown(phases: Dict[str, Any]) -> None:
+    """Record 0.0 MiB VRAM for closed_to_tray when NVIDIA telemetry was active earlier and PID disappeared."""
+    tray = phases.get("closed_to_tray")
+    if not isinstance(tray, dict) or tray.get("status") != "completed":
+        return
+    if _phase_has_vram_telemetry(tray):
+        return
+    earlier_has_vram = any(
+        _phase_has_vram_telemetry(phases.get(spec.name))
+        for spec in PHASES
+        if spec.index < PHASE_BY_NAME["closed_to_tray"].index
+    )
+    if earlier_has_vram:
+        tray["vram_mb"] = {"avg": 0.0, "max": 0.0, "end": 0.0}
+
+
 def summarize_phase_samples(
     samples: Sequence[Dict[str, Any]],
     end_smaps: Dict[str, float],
     end_fds: Dict[str, int],
     duration_s: float,
     settle_s: float = 0.0,
+    *,
+    missing_vram_is_zero: bool = False,
 ) -> Dict[str, Any]:
     rss_vals = [s.get("rss_mb") for s in samples]
     rss_known = [float(v) for v in rss_vals if v is not None]
@@ -462,7 +515,12 @@ def summarize_phase_samples(
     pss_file_vals = [s.get("pss_file_mb") for s in samples]
     file_pmd_vals = [s.get("file_pmd_mapped_mb") for s in samples]
     anon_huge_vals = [s.get("anon_huge_pages_mb") for s in samples]
-    vram_vals = [s.get("vram_mb") for s in samples]
+    raw_vram_vals = [s.get("vram_mb") for s in samples]
+    vram_vals: List[Optional[float]] = (
+        [0.0 if v is None else float(v) for v in raw_vram_vals]
+        if missing_vram_is_zero
+        else list(raw_vram_vals)
+    )
     thread_vals = [s.get("threads") for s in samples]
     fd_vals = [s.get("fds_total") for s in samples]
     cpu_vals = [s.get("cpu_pct") for s in samples]
@@ -897,6 +955,8 @@ def capture_sampling_phase(
     settle_seconds: float,
     has_nvidia_smi: bool,
     wait_for_ready: bool = True,
+    *,
+    missing_vram_is_zero: bool = False,
 ) -> Dict[str, Any]:
     print(f"\n[{spec.index}/{len(PHASES)}] {spec.name} — {spec.title}")
     if wait_for_ready:
@@ -956,6 +1016,7 @@ def capture_sampling_phase(
         end_fds=end_fds,
         duration_s=duration_s,
         settle_s=applied_settle,
+        missing_vram_is_zero=missing_vram_is_zero,
     )
     print(
         f"  Recorded: RSS avg={result['rss_mb']['avg']} / max={result['rss_mb']['max']} MB, "
@@ -965,6 +1026,623 @@ def capture_sampling_phase(
         f"nv_fds={result['nvidia_dev_fds']['end']}"
     )
     return result
+
+
+class PerfControlWriter:
+    """Flushed, fsynced JSONL command writer for RATRIX_PERF_CONTROL_FILE."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.sent_commands: List[Dict[str, Any]] = []
+
+    def send(self, cmd: str, **params: Any) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"cmd": cmd}
+        payload.update(params)
+        line = json.dumps(payload, separators=(",", ":")) + "\n"
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+        self.sent_commands.append(payload)
+        return payload
+
+
+@dataclasses.dataclass(frozen=True)
+class AutoTargetConfig:
+    homeserver_url: str
+    username: str
+    password: str
+    room_id: str
+    peer_username: Optional[str] = None
+    peer_password: Optional[str] = None
+
+
+def _matrix_password_login(homeserver_url: str, username: str, password: str) -> Dict[str, str]:
+    url = f"{homeserver_url.rstrip('/')}/_matrix/client/v3/login"
+    payload = {
+        "type": "m.login.password",
+        "identifier": {"type": "m.id.user", "user": username},
+        "password": password,
+    }
+    status, resp = local_test_stack.http_json_request(url, method="POST", body=payload)
+    if status != 200 or not isinstance(resp, dict) or not resp.get("access_token"):
+        raise BaselineError(f"Matrix login failed for {username} at {homeserver_url}: HTTP {status} {resp}")
+    return {
+        "user_id": str(resp.get("user_id") or username),
+        "access_token": str(resp["access_token"]),
+    }
+
+
+def resolve_or_create_external_encrypted_room(
+    homeserver_url: str,
+    username: str,
+    password: str,
+    peer_username: Optional[str] = None,
+    peer_password: Optional[str] = None,
+) -> str:
+    """Discover an existing encrypted room (shared with peer if given) or create one via Matrix C-S API."""
+    primary = _matrix_password_login(homeserver_url, username, password)
+    peer: Optional[Dict[str, str]] = None
+    if peer_username and peer_password:
+        peer = _matrix_password_login(homeserver_url, peer_username, peer_password)
+
+    joined_url = f"{homeserver_url.rstrip('/')}/_matrix/client/v3/joined_rooms"
+    st_p, resp_p = local_test_stack.http_json_request(
+        joined_url, method="GET", access_token=primary["access_token"]
+    )
+    primary_rooms: List[str] = list((resp_p or {}).get("joined_rooms") or []) if st_p == 200 else []
+
+    peer_room_set: Optional[set[str]] = None
+    if peer is not None:
+        st_b, resp_b = local_test_stack.http_json_request(
+            joined_url, method="GET", access_token=peer["access_token"]
+        )
+        peer_room_set = set((resp_b or {}).get("joined_rooms") or []) if st_b == 200 else set()
+
+    for rid in primary_rooms:
+        if peer_room_set is not None and rid not in peer_room_set:
+            continue
+        try:
+            enc_state = local_test_stack.matrix_get_state(
+                homeserver_url, primary["access_token"], rid, "m.room.encryption", ""
+            )
+            if enc_state.get("algorithm"):
+                return rid
+        except RuntimeError:
+            continue
+
+    invite_ids = [peer["user_id"]] if peer is not None else []
+    payload = local_test_stack.build_encrypted_test_room_payload(
+        invite_ids,
+        name="Ratrix Perf Baseline Encrypted",
+    )
+    try:
+        room_id = local_test_stack.matrix_create_room(
+            homeserver_url, primary["access_token"], payload
+        )
+        if peer is not None:
+            local_test_stack.matrix_join_room(homeserver_url, peer["access_token"], room_id)
+    except RuntimeError as exc:
+        raise BaselineError(f"failed to create/join encrypted room on {homeserver_url}: {exc}") from exc
+    return room_id
+
+
+class AutoPerfController:
+    """Drives primary and peer Ratrix processes hands-free via RATRIX_PERF_CONTROL_FILE."""
+
+    def __init__(
+        self,
+        *,
+        primary_pid: int,
+        primary_proc: Any,
+        primary_tailer: PerfStateTailer,
+        primary_control: PerfControlWriter,
+        target: AutoTargetConfig,
+        peer_binary: Optional[str],
+        phase_timeout_s: float,
+        launch_fn: Callable[..., Tuple[Any, Path]],
+        xdg_factory: Callable[[str], Tuple[Path, Dict[str, str]]],
+        auto_temp_dirs: List[Path],
+        primary_store_dir: Optional[str],
+        _clock_fn: Callable[[], float] = time.monotonic,
+        _sleep_fn: Callable[[float], None] = time.sleep,
+        _is_alive_fn: Callable[[int, Optional[Any]], Tuple[bool, Optional[int]]] = _pid_is_alive,
+        _emit_status: bool = True,
+    ) -> None:
+        self.primary_pid = primary_pid
+        self.primary_proc = primary_proc
+        self.primary_tailer = primary_tailer
+        self.primary_control = primary_control
+        self.target = target
+        self.peer_binary = peer_binary
+        self.phase_timeout_s = float(phase_timeout_s)
+        self.launch_fn = launch_fn
+        self.xdg_factory = xdg_factory
+        self.auto_temp_dirs = auto_temp_dirs
+        self.primary_store_dir = primary_store_dir
+        self._clock_fn = _clock_fn
+        self._sleep_fn = _sleep_fn
+        self._is_alive_fn = _is_alive_fn
+        self._emit_status = _emit_status
+
+        self.peer_proc: Optional[Any] = None
+        self.peer_tailer: Optional[PerfStateTailer] = None
+        self.peer_control: Optional[PerfControlWriter] = None
+        self._primary_login_sent = False
+
+    def _wait_state(
+        self,
+        tailer: PerfStateTailer,
+        pid: int,
+        proc: Any,
+        label: str,
+        predicate: Callable[[Dict[str, Any]], bool],
+        *,
+        timeout_s: Optional[float] = None,
+        debounce_s: float = 0.0,
+        on_retry: Optional[Callable[[], None]] = None,
+        retry_interval_s: float = 2.0,
+        poll_interval_s: float = AUTO_POLL_INTERVAL_SECS,
+    ) -> Dict[str, Any]:
+        limit = self.phase_timeout_s if timeout_s is None else float(timeout_s)
+        t0 = self._clock_fn()
+        stable_since: Optional[float] = None
+        last_retry = t0
+        printer = _StatusLinePrinter() if self._emit_status else None
+        while True:
+            tailer.poll()
+            alive, code = self._is_alive_fn(pid, proc)
+            if not alive:
+                if printer is not None:
+                    printer.finish(f"[auto] {label}: process exited (code={code})")
+                raise BaselineError(
+                    f"process {pid} exited while waiting for '{label}' "
+                    f"(exit_code={code}, last_state={_format_perf_state_brief(tailer.latest_state)})"
+                )
+            now = self._clock_fn()
+            state = tailer.latest_state
+            if state is not None and predicate(state):
+                if stable_since is None:
+                    stable_since = now
+                if (now - stable_since) >= debounce_s:
+                    if printer is not None:
+                        printer.finish(
+                            f"[auto] {label}: ready ({_format_perf_state_brief(state)})"
+                        )
+                    return state
+            else:
+                stable_since = None
+                if on_retry is not None and (now - last_retry) >= retry_interval_s:
+                    on_retry()
+                    last_retry = now
+            elapsed = now - t0
+            if elapsed >= limit:
+                if printer is not None:
+                    printer.finish(f"[auto] {label}: timed out after {limit:.1f}s")
+                raise BaselineError(
+                    f"timed out after {limit:.1f}s waiting for '{label}' "
+                    f"(last_state={_format_perf_state_brief(state)})"
+                )
+            if printer is not None:
+                printer.update(
+                    f"[auto] {label} | {_format_perf_state_brief(state)} | {elapsed:.1f}/{limit:.0f}s"
+                )
+            self._sleep_fn(poll_interval_s)
+
+    def _primary_state(self) -> Dict[str, Any]:
+        self.primary_tailer.poll()
+        return self.primary_tailer.latest_state or {}
+
+    def ensure_logged_in(self, *, debounce_s: float = 0.0) -> None:
+        st = self._primary_state()
+        if st.get("in_tray"):
+            self.primary_control.send("show_from_tray")
+            self._wait_state(
+                self.primary_tailer,
+                self.primary_pid,
+                self.primary_proc,
+                "restore window before login",
+                lambda s: not bool(s.get("in_tray")),
+            )
+            st = self._primary_state()
+        if st.get("auth") == "logged_in" and st.get("sync") == "syncing":
+            return
+        if not self._primary_login_sent and st.get("auth") != "logged_in":
+            self.primary_control.send(
+                "login",
+                homeserver_url=self.target.homeserver_url,
+                username=self.target.username,
+                password=self.target.password,
+            )
+            self._primary_login_sent = True
+        self._wait_state(
+            self.primary_tailer,
+            self.primary_pid,
+            self.primary_proc,
+            "logged_in_idle",
+            lambda s: (
+                s.get("auth") == "logged_in"
+                and s.get("sync") == "syncing"
+                and not bool(s.get("in_tray"))
+            ),
+            debounce_s=debounce_s,
+        )
+
+    def ensure_in_call(self, *, debounce_s: float = 0.0) -> None:
+        self.ensure_logged_in()
+        st = self._primary_state()
+        if st.get("call") != "connected":
+            self.primary_control.send("join_call", room_id=self.target.room_id)
+        self._wait_state(
+            self.primary_tailer,
+            self.primary_pid,
+            self.primary_proc,
+            "join_call",
+            lambda s: s.get("call") == "connected" and not bool(s.get("in_tray")),
+            debounce_s=debounce_s,
+        )
+
+    def ensure_idle_call(self) -> None:
+        st = self._primary_state()
+        if st.get("call") != "idle":
+            self.primary_control.send("leave_call")
+            self._wait_state(
+                self.primary_tailer,
+                self.primary_pid,
+                self.primary_proc,
+                "leave_call",
+                lambda s: s.get("call") == "idle" and not bool(s.get("in_tray")),
+            )
+
+    def ensure_peer_sharing(self) -> None:
+        if self.peer_proc is not None:
+            return
+        if not self.peer_binary:
+            raise BaselineError("--peer-binary is required for remote_share_1080p60 in --auto mode")
+        if not self.target.peer_username or not self.target.peer_password:
+            raise BaselineError("peer credentials are required for remote_share_1080p60 in --auto mode")
+        peer_xdg_root, peer_env = self.xdg_factory("ratrix-perf-peer-xdg-")
+        self.auto_temp_dirs.append(peer_xdg_root)
+        peer_store_dir = peer_env["RATRIX_STORE_DIR"]
+        if self.primary_store_dir and Path(peer_store_dir).resolve() == Path(self.primary_store_dir).resolve():
+            raise BaselineError("peer store dir collided with primary store dir")
+        peer_state_path = peer_xdg_root / "peer-state.jsonl"
+        peer_control_path = peer_xdg_root / "peer-control.jsonl"
+        peer_env[PERF_STATE_FILE_ENV] = str(peer_state_path)
+        peer_env[PERF_CONTROL_FILE_ENV] = str(peer_control_path)
+
+        peer_proc, _peer_bin = self.launch_fn(
+            self.peer_binary,
+            None,
+            (),
+            env_override=peer_env,
+        )
+        self.peer_proc = peer_proc
+        self.peer_tailer = PerfStateTailer(peer_state_path, peer_proc.pid)
+        self.peer_control = PerfControlWriter(peer_control_path)
+
+        self._wait_state(
+            self.peer_tailer,
+            peer_proc.pid,
+            peer_proc,
+            "peer logged_out",
+            lambda s: s.get("auth") == "logged_out",
+        )
+        self.peer_control.send(
+            "login",
+            homeserver_url=self.target.homeserver_url,
+            username=self.target.peer_username,
+            password=self.target.peer_password,
+        )
+        self._wait_state(
+            self.peer_tailer,
+            peer_proc.pid,
+            peer_proc,
+            "peer logged_in",
+            lambda s: s.get("auth") == "logged_in" and s.get("sync") == "syncing",
+        )
+        self.peer_control.send("join_call", room_id=self.target.room_id)
+        self._wait_state(
+            self.peer_tailer,
+            peer_proc.pid,
+            peer_proc,
+            "peer join_call",
+            lambda s: s.get("call") == "connected",
+        )
+        self.peer_control.send(
+            "start_screenshare",
+            width=1920,
+            height=1080,
+            fps=60,
+            synthetic=True,
+        )
+        self._wait_state(
+            self.peer_tailer,
+            peer_proc.pid,
+            peer_proc,
+            "peer start_screenshare",
+            lambda s: s.get("call") == "connected" and bool(s.get("local_share_active")),
+        )
+
+    def teardown_peer(self) -> None:
+        if self.peer_proc is None:
+            return
+        proc = self.peer_proc
+        ctrl = self.peer_control
+        self.peer_proc = None
+        self.peer_tailer = None
+        self.peer_control = None
+        alive, _ = self._is_alive_fn(proc.pid, proc)
+        if alive and ctrl is not None:
+            try:
+                ctrl.send("stop_screenshare")
+                ctrl.send("leave_call")
+                ctrl.send("quit")
+            except OSError:
+                pass
+            t0 = self._clock_fn()
+            while (self._clock_fn() - t0) < 5.0:
+                alive, _ = self._is_alive_fn(proc.pid, proc)
+                if not alive:
+                    break
+                self._sleep_fn(0.05)
+        stop_process_gracefully(proc, label="peer Ratrix", timeout_s=5.0)
+
+    def prepare_phase(
+        self,
+        spec: PhaseSpec,
+        completed: set[str],
+        skipped: set[str],
+    ) -> None:
+        name = spec.name
+        debounce = AUTO_DEBOUNCE_SECS.get(name, 0.0)
+        if name == "logged_out_idle":
+            self._wait_state(
+                self.primary_tailer,
+                self.primary_pid,
+                self.primary_proc,
+                name,
+                lambda s: s.get("auth") == "logged_out" and not bool(s.get("in_tray")),
+                debounce_s=debounce,
+            )
+            return
+
+        if name == "logged_in_idle":
+            self.ensure_logged_in(debounce_s=debounce)
+            return
+
+        if name == "voice_call_encrypted":
+            self.ensure_in_call(debounce_s=debounce)
+            return
+
+        if name == "post_voice_call":
+            self.ensure_logged_in()
+            self.ensure_idle_call()
+            return
+
+        if name == "local_share_1080p60":
+            self.ensure_in_call()
+            self.primary_control.send(
+                "start_screenshare",
+                width=1920,
+                height=1080,
+                fps=60,
+                synthetic=True,
+            )
+            self._wait_state(
+                self.primary_tailer,
+                self.primary_pid,
+                self.primary_proc,
+                name,
+                lambda s: (
+                    s.get("call") == "connected"
+                    and bool(s.get("local_share_active"))
+                    and not bool(s.get("in_tray"))
+                ),
+                debounce_s=debounce,
+            )
+            return
+
+        if name == "post_local_share":
+            self.ensure_in_call()
+            st = self._primary_state()
+            if bool(st.get("local_share_active")) or "local_share_1080p60" in completed:
+                self.primary_control.send("stop_screenshare")
+                self._wait_state(
+                    self.primary_tailer,
+                    self.primary_pid,
+                    self.primary_proc,
+                    name,
+                    lambda s: (
+                        s.get("call") == "connected"
+                        and not bool(s.get("local_share_active"))
+                        and not bool(s.get("in_tray"))
+                    ),
+                )
+            return
+
+        if name == "remote_share_1080p60":
+            self.ensure_in_call()
+            self.ensure_peer_sharing()
+            self._wait_state(
+                self.primary_tailer,
+                self.primary_pid,
+                self.primary_proc,
+                "remote stream available",
+                lambda s: (
+                    s.get("call") == "connected"
+                    and _remote_video_available_count(s) >= 1
+                    and not bool(s.get("in_tray"))
+                ),
+            )
+            self.primary_control.send("watch_remote_stream")
+            self._wait_state(
+                self.primary_tailer,
+                self.primary_pid,
+                self.primary_proc,
+                name,
+                lambda s: (
+                    s.get("call") == "connected"
+                    and _remote_video_watching_count(s) >= 1
+                    and not bool(s.get("in_tray"))
+                ),
+                debounce_s=debounce,
+                on_retry=lambda: self.primary_control.send("watch_remote_stream"),
+                retry_interval_s=2.0,
+            )
+            return
+
+        if name == "remote_share_stopped_watching":
+            self.ensure_in_call()
+            st = self._primary_state()
+            if _remote_video_watching_count(st) > 0 or "remote_share_1080p60" in completed:
+                self.primary_control.send("stop_watching_remote_stream")
+                self._wait_state(
+                    self.primary_tailer,
+                    self.primary_pid,
+                    self.primary_proc,
+                    name,
+                    lambda s: (
+                        s.get("call") == "connected"
+                        and _remote_video_watching_count(s) == 0
+                        and int(s.get("remote_audio_subscribed_count") or 0) == 0
+                        and not bool(s.get("in_tray"))
+                    ),
+                )
+            return
+
+        if name == "post_remote_share":
+            self.teardown_peer()
+            self.ensure_in_call()
+            self._wait_state(
+                self.primary_tailer,
+                self.primary_pid,
+                self.primary_proc,
+                name,
+                lambda s: (
+                    s.get("call") == "connected"
+                    and _remote_video_available_count(s) == 0
+                    and _remote_video_watching_count(s) == 0
+                    and not bool(s.get("in_tray"))
+                ),
+            )
+            return
+
+        if name == "post_full_disconnect":
+            self.teardown_peer()
+            self.ensure_logged_in()
+            self.ensure_idle_call()
+            return
+
+        if name == "closed_to_tray":
+            self.teardown_peer()
+            self.ensure_logged_in()
+            self.ensure_idle_call()
+            self.primary_control.send("hide_to_tray")
+            self._wait_state(
+                self.primary_tailer,
+                self.primary_pid,
+                self.primary_proc,
+                name,
+                lambda s: (
+                    bool(s.get("in_tray"))
+                    and s.get("call") == "idle"
+                    and not bool(s.get("shutting_down"))
+                ),
+            )
+            return
+
+        if name == "reopened_from_tray":
+            st = self._primary_state()
+            if bool(st.get("in_tray")) or "closed_to_tray" in completed:
+                self.primary_control.send("show_from_tray")
+                self._wait_state(
+                    self.primary_tailer,
+                    self.primary_pid,
+                    self.primary_proc,
+                    name,
+                    lambda s: (
+                        not bool(s.get("in_tray"))
+                        and s.get("auth") == "logged_in"
+                        and s.get("call") == "idle"
+                        and not bool(s.get("shutting_down"))
+                    ),
+                )
+            else:
+                self.ensure_logged_in()
+                self.ensure_idle_call()
+            return
+
+    def capture_shutdown(
+        self,
+        spec: PhaseSpec,
+        *,
+        budget_ms: float = DEFAULT_SHUTDOWN_BUDGET_MS,
+        hard_timeout_ms: float = DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS,
+    ) -> Dict[str, Any]:
+        self.teardown_peer()
+        print(f"\n[{spec.index}/{len(PHASES)}] {spec.name} — {spec.title}")
+        alive, exit_code = self._is_alive_fn(self.primary_pid, self.primary_proc)
+        if not alive:
+            return {
+                "status": "completed",
+                "trigger": "perf_control",
+                "already_exited": True,
+                "shutdown_ms": None,
+                "exit_code": exit_code,
+                "budget_ms": round(float(budget_ms), 2),
+                "hung": False,
+                "timed_out": False,
+                "forced_kill": False,
+                "budget_pass": None,
+                "sample_count": 0,
+                "duration_s": 0.0,
+            }
+
+        t0 = self._clock_fn()
+        self.primary_control.send("quit")
+        wait_limit_ms = max(float(hard_timeout_ms), float(budget_ms) * 3.0)
+        timed_out = False
+        forced_kill = False
+        while True:
+            alive, exit_code = self._is_alive_fn(self.primary_pid, self.primary_proc)
+            elapsed_ms = (self._clock_fn() - t0) * 1000.0
+            if not alive:
+                break
+            if elapsed_ms >= wait_limit_ms:
+                timed_out = True
+                if self.primary_proc is not None:
+                    try:
+                        self.primary_proc.kill()
+                        self.primary_proc.wait(timeout=2.0)
+                        forced_kill = True
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                break
+            self._sleep_fn(0.01)
+
+        shutdown_ms = round(elapsed_ms, 2)
+        hung = timed_out or shutdown_ms > float(budget_ms)
+        status_word = "FAIL (HANG)" if hung else "PASS"
+        print(
+            f"  Shutdown [{status_word}]: {shutdown_ms:.1f} ms "
+            f"(budget <= {budget_ms:.0f} ms, trigger=perf_control, exit_code={exit_code})"
+        )
+        return {
+            "status": "completed",
+            "trigger": "perf_control",
+            "already_exited": False,
+            "shutdown_ms": shutdown_ms,
+            "exit_code": exit_code,
+            "budget_ms": round(float(budget_ms), 2),
+            "hung": hung,
+            "timed_out": timed_out,
+            "forced_kill": forced_kill,
+            "budget_pass": not hung,
+            "sample_count": 0,
+            "duration_s": round(shutdown_ms / 1000.0, 3),
+        }
 
 
 class PerfStateTailer:
@@ -1025,6 +1703,18 @@ class PerfStateTailer:
         return events
 
 
+def _remote_video_available_count(state: Dict[str, Any]) -> int:
+    if "remote_video_published_count" in state:
+        return int(state.get("remote_video_published_count") or 0)
+    return int(state.get("remote_video_available_count") or 0)
+
+
+def _remote_video_watching_count(state: Dict[str, Any]) -> int:
+    if "remote_video_attached_count" in state:
+        return int(state.get("remote_video_attached_count") or 0)
+    return int(state.get("remote_video_watching_count") or 0)
+
+
 def phase_matches_state(
     phase_name: str,
     state: Dict[str, Any],
@@ -1035,7 +1725,15 @@ def phase_matches_state(
     call = state.get("call")
     encrypted = bool(state.get("active_room_encrypted"))
     local_share = bool(state.get("local_share_active"))
-    remote_attached = int(state.get("remote_video_attached_count") or 0)
+    in_tray = bool(state.get("in_tray"))
+    shutting_down = bool(state.get("shutting_down"))
+    remote_attached = _remote_video_watching_count(state)
+    if phase_name == "app_shutdown":
+        return shutting_down
+    if phase_name == "closed_to_tray":
+        return in_tray and call == "idle" and not shutting_down
+    if in_tray:
+        return False
     if phase_name == "logged_out_idle":
         return auth == "logged_out"
     if phase_name == "logged_in_idle":
@@ -1051,7 +1749,7 @@ def phase_matches_state(
     if phase_name == "remote_share_1080p60":
         return call == "connected" and remote_attached > 0
     if phase_name == "remote_share_stopped_watching":
-        rem_pub = int(state.get("remote_video_published_count") or 0)
+        rem_pub = _remote_video_available_count(state)
         rem_sub = int(state.get("remote_video_subscribed_count") or 0)
         rem_aud_sub = int(state.get("remote_audio_subscribed_count") or 0)
         return (
@@ -1064,7 +1762,7 @@ def phase_matches_state(
         )
     if phase_name == "post_remote_share":
         if "remote_share_stopped_watching" in completed:
-            rem_pub = int(state.get("remote_video_published_count") or 0)
+            rem_pub = _remote_video_available_count(state)
             return call == "connected" and rem_pub == 0 and remote_attached == 0
         return "remote_share_1080p60" in completed and call == "connected" and remote_attached == 0
     if phase_name == "post_full_disconnect":
@@ -1077,8 +1775,13 @@ def phase_matches_state(
             and auth == "logged_in"
             and call == "idle"
         )
-    if phase_name == "app_shutdown":
-        return bool(state.get("shutting_down"))
+    if phase_name == "reopened_from_tray":
+        return (
+            "closed_to_tray" in completed
+            and auth == "logged_in"
+            and call == "idle"
+            and not shutting_down
+        )
     return False
 
 
@@ -1104,10 +1807,11 @@ def _format_perf_state_brief(state: Optional[Dict[str, Any]]) -> str:
         res = state.get("local_share_res") or "?"
         fps = state.get("local_share_fps")
         share = f"{res}@{fps}" if fps is not None else f"{res}"
-    rem_att = int(state.get("remote_video_attached_count") or 0)
+    rem_att = _remote_video_watching_count(state)
+    tray_part = " tray=on" if state.get("in_tray") else ""
     return (
         f"auth={state.get('auth', '?')} sync={state.get('sync', '?')} "
-        f"call={state.get('call', '?')} share={share} rem={rem_att}"
+        f"call={state.get('call', '?')} share={share} rem={rem_att}{tray_part}"
     )
 
 
@@ -1608,21 +2312,27 @@ def compare_reports(
         bp = base_phases.get(spec.name)
         cp = cur_phases.get(spec.name)
         if not bp or not cp or bp.get("status") != "completed" or cp.get("status") != "completed":
-            if (
-                spec.name == "remote_share_stopped_watching"
-                and cp
-                and cp.get("status") == "completed"
-                and (not bp or bp.get("status") != "completed")
-            ):
-                add_row(
-                    spec.name,
-                    "rss_mb.end",
-                    "MB",
-                    None,
-                    _nested_get(cp, "rss_mb", "end"),
-                    "N/A",
-                    note="missing-in-base",
-                )
+            if cp and cp.get("status") == "completed" and (not bp or bp.get("status") != "completed"):
+                if spec.is_shutdown:
+                    add_row(
+                        spec.name,
+                        "shutdown_ms",
+                        "ms",
+                        None,
+                        cp.get("shutdown_ms"),
+                        "N/A",
+                        note="missing-in-base",
+                    )
+                else:
+                    add_row(
+                        spec.name,
+                        "rss_mb.end",
+                        "MB",
+                        None,
+                        _nested_get(cp, "rss_mb", "end"),
+                        "N/A",
+                        note="missing-in-base",
+                    )
             continue
         if spec.is_shutdown:
             b_ms = bp.get("shutdown_ms")
@@ -2184,6 +2894,47 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     parser.add_argument("--store-dir", help="set RATRIX_STORE_DIR when using --launch")
     parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="run 100%% hands-free baseline capture via RATRIX_PERF_CONTROL_FILE (auto-enables --local-stack unless --server is provided)",
+    )
+    parser.add_argument(
+        "--server",
+        metavar="URL",
+        help="explicit Matrix homeserver URL for --auto mode (omit to use --local-stack)",
+    )
+    parser.add_argument(
+        "--username",
+        metavar="USER",
+        help="primary Matrix username for --auto --server",
+    )
+    parser.add_argument(
+        "--password",
+        metavar="PASS",
+        help="primary Matrix password for --auto --server",
+    )
+    parser.add_argument(
+        "--room-id",
+        metavar="ROOM_ID",
+        help="target encrypted Matrix room ID for --auto --server (auto-discovered/created if omitted)",
+    )
+    parser.add_argument(
+        "--peer-username",
+        metavar="USER2",
+        help="optional peer Matrix username for remote-share phases under --auto --server",
+    )
+    parser.add_argument(
+        "--peer-password",
+        metavar="PASS2",
+        help="optional peer Matrix password for remote-share phases under --auto --server",
+    )
+    parser.add_argument(
+        "--phase-timeout",
+        type=_positive_float,
+        default=DEFAULT_PHASE_TIMEOUT_SECONDS,
+        help=f"per-phase state transition timeout in seconds for --auto mode (default: {DEFAULT_PHASE_TIMEOUT_SECONDS})",
+    )
+    parser.add_argument(
         "--manual",
         action="store_true",
         help="force legacy Enter-prompt workflow instead of RATRIX_PERF_STATE_FILE auto-detection",
@@ -2256,6 +3007,25 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         args.extra_args = args.extra_args[1:]
     if not (args.self_test or args.diff or args.attach is not None or args.launch or args.update_history):
         parser.error("choose --launch, --attach, --diff, --update-history, or --self-test")
+    if args.auto:
+        if args.manual:
+            parser.error("--auto cannot be combined with --manual")
+        if not args.launch:
+            parser.error("--auto requires --launch")
+        if args.server:
+            if args.local_stack:
+                parser.error("--server cannot be combined with --local-stack")
+            if not args.username or not args.password:
+                parser.error("--server requires --username and --password")
+            if bool(args.peer_username) != bool(args.peer_password):
+                parser.error("--peer-username and --peer-password must be provided together")
+        else:
+            if any((args.username, args.password, args.room_id, args.peer_username, args.peer_password)):
+                parser.error("--username/--password/--room-id/--peer-* require --server")
+            args.local_stack = True
+    else:
+        if any((args.server, args.username, args.password, args.room_id, args.peer_username, args.peer_password)):
+            parser.error("--server/--username/--password/--room-id/--peer-* require --auto")
     if args.extra_args and not args.launch:
         parser.error("extra arguments after '--' are only valid with --launch")
     if args.store_dir and not args.launch:
@@ -2264,8 +3034,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("--state-file is only valid with --launch or --attach")
     if args.local_stack and not (args.launch or args.attach is not None):
         parser.error("--local-stack requires --launch or --attach")
-    if args.peer_binary and not args.local_stack:
-        parser.error("--peer-binary requires --local-stack")
+    if args.peer_binary and not (args.local_stack or args.auto):
+        parser.error("--peer-binary requires --local-stack or --auto")
     if args.keep_stack and not args.local_stack:
         parser.error("--keep-stack requires --local-stack")
     if args.keep_store and not (args.local_stack or args.launch):
@@ -2429,10 +3199,31 @@ def run_capture(
     _sample_phase_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     _shutdown_phase_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     _provenance_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    _clock_fn: Callable[[], float] = time.monotonic,
+    _sleep_fn: Callable[[float], None] = time.sleep,
+    _is_alive_fn: Callable[[int, Optional[Any]], Tuple[bool, Optional[int]]] = _pid_is_alive,
+    _room_resolver_fn: Optional[Callable[..., str]] = None,
 ) -> int:
     skipped = set(parse_skip_phases(args.skip_phases))
+    auto_control_mode = bool(getattr(args, "auto", False))
     attach_mode = args.attach is not None
-    needs_peer = bool(args.local_stack and "remote_share_1080p60" not in skipped)
+    external_no_peer = bool(
+        auto_control_mode
+        and getattr(args, "server", None)
+        and not (getattr(args, "peer_username", None) and getattr(args, "peer_password", None))
+    )
+    auto_skipped_no_peer: set[str] = set()
+    if external_no_peer:
+        for p_name in ("remote_share_1080p60", "remote_share_stopped_watching", "post_remote_share"):
+            if p_name not in skipped:
+                auto_skipped_no_peer.add(p_name)
+                skipped.add(p_name)
+
+    has_peer_config = bool(
+        args.local_stack
+        or (auto_control_mode and getattr(args, "peer_username", None) and getattr(args, "peer_password", None))
+    )
+    needs_peer = bool(has_peer_config and "remote_share_1080p60" not in skipped)
     peer_binary_arg: Optional[str] = args.peer_binary or (args.launch if not attach_mode else None)
     if needs_peer and not peer_binary_arg:
         raise BaselineError(
@@ -2451,10 +3242,12 @@ def run_capture(
     sample_phase_fn = _sample_phase_fn or capture_sampling_phase
     shutdown_phase_fn = _shutdown_phase_fn or capture_shutdown_phase
     provenance_fn = _provenance_fn or collect_provenance
+    room_resolver_fn = _room_resolver_fn or resolve_or_create_external_encrypted_room
 
     stack: Optional[Any] = None
     primary_proc: Optional[Any] = None
     peer_proc: Optional[Any] = None
+    auto_controller: Optional[AutoPerfController] = None
     auto_temp_dirs: List[Path] = []
     primary_store_dir: Optional[str] = (
         str(Path(args.store_dir).resolve()) if args.store_dir else None
@@ -2482,8 +3275,40 @@ def run_capture(
             stack = stack_factory()
             stack.start()
 
+        auto_target: Optional[AutoTargetConfig] = None
+        if auto_control_mode:
+            if stack is not None:
+                alice = stack.accounts["alice"]
+                bob = stack.accounts["bob"]
+                auto_target = AutoTargetConfig(
+                    homeserver_url=stack.homeserver_url,
+                    username=alice["username"],
+                    password=alice["password"],
+                    room_id=stack.rooms["encrypted_room_id"],
+                    peer_username=bob["username"],
+                    peer_password=bob["password"],
+                )
+            else:
+                server_url = str(args.server)
+                room_id = args.room_id or room_resolver_fn(
+                    server_url,
+                    args.username,
+                    args.password,
+                    args.peer_username,
+                    args.peer_password,
+                )
+                auto_target = AutoTargetConfig(
+                    homeserver_url=server_url,
+                    username=str(args.username),
+                    password=str(args.password),
+                    room_id=str(room_id),
+                    peer_username=args.peer_username,
+                    peer_password=args.peer_password,
+                )
+
         state_file_path: Optional[Path] = None
-        use_auto = not bool(getattr(args, "manual", False))
+        control_file_path: Optional[Path] = None
+        use_auto = auto_control_mode or (not bool(getattr(args, "manual", False)))
         if use_auto:
             if getattr(args, "state_file", None):
                 state_file_path = Path(args.state_file).resolve()
@@ -2496,15 +3321,20 @@ def run_capture(
                 print("[auto] --attach used without --state-file; falling back to --manual.")
                 use_auto = False
 
+        if auto_control_mode:
+            ctrl_tmp_dir = Path(tempfile.mkdtemp(prefix="ratrix-perf-control-")).resolve()
+            auto_temp_dirs.append(ctrl_tmp_dir)
+            control_file_path = ctrl_tmp_dir / "control.jsonl"
+
         if attach_mode:
             pid = int(args.attach)
-            alive, _ = _pid_is_alive(pid, None)
+            alive, _ = _is_alive_fn(pid, None)
             if not alive:
                 raise BaselineError(f"pid {pid} is not running")
             binary_path = _resolve_pid_binary(pid)
         else:
             primary_env: Optional[Dict[str, str]] = None
-            if args.local_stack and not args.store_dir:
+            if (args.local_stack or auto_control_mode) and not args.store_dir:
                 primary_xdg_root, primary_env = xdg_factory("ratrix-perf-primary-xdg-")
                 auto_temp_dirs.append(primary_xdg_root)
                 primary_store_dir = primary_env["RATRIX_STORE_DIR"]
@@ -2512,6 +3342,10 @@ def run_capture(
                 if primary_env is None:
                     primary_env = dict(os.environ)
                 primary_env[PERF_STATE_FILE_ENV] = str(state_file_path)
+            if control_file_path is not None:
+                if primary_env is None:
+                    primary_env = dict(os.environ)
+                primary_env[PERF_CONTROL_FILE_ENV] = str(control_file_path)
             primary_proc, binary_path = launch_fn(
                 args.launch,
                 args.store_dir,
@@ -2524,7 +3358,25 @@ def run_capture(
         tailer: Optional[PerfStateTailer] = (
             PerfStateTailer(state_file_path, pid) if (use_auto and state_file_path is not None) else None
         )
-        auto_active = tailer is not None
+        if auto_control_mode:
+            assert tailer is not None and control_file_path is not None and auto_target is not None
+            auto_controller = AutoPerfController(
+                primary_pid=pid,
+                primary_proc=primary_proc,
+                primary_tailer=tailer,
+                primary_control=PerfControlWriter(control_file_path),
+                target=auto_target,
+                peer_binary=peer_binary_arg,
+                phase_timeout_s=float(getattr(args, "phase_timeout", DEFAULT_PHASE_TIMEOUT_SECONDS)),
+                launch_fn=launch_fn,
+                xdg_factory=xdg_factory,
+                auto_temp_dirs=auto_temp_dirs,
+                primary_store_dir=primary_store_dir,
+                _clock_fn=_clock_fn,
+                _sleep_fn=_sleep_fn,
+                _is_alive_fn=_is_alive_fn,
+            )
+        auto_active = tailer is not None and not auto_control_mode
         auto_first_wait = True
 
         if stack is not None:
@@ -2540,11 +3392,17 @@ def run_capture(
             peer_on_same_host=needs_peer,
         )
 
+        mode_label = "auto-control" if auto_control_mode else ("auto" if auto_active else "manual")
         print(
             f"\nRatrix {len(PHASES)}-phase baseline capture — version={version}, pid={pid}, "
-            f"mode={'auto' if auto_active else 'manual'}, "
+            f"mode={mode_label}, "
             f"sample={args.sample_seconds}s @ {args.sample_interval}s, settle={args.settle_seconds}s"
         )
+        if auto_skipped_no_peer:
+            print(
+                "[auto] --server provided without --peer-username/--peer-password; "
+                "skipping remote-peer phases (remote_share_1080p60, remote_share_stopped_watching, post_remote_share)."
+            )
         if skipped:
             print(f"Skipping phases: {', '.join(p for p in PHASE_NAMES if p in skipped)}")
 
@@ -2564,13 +3422,25 @@ def run_capture(
 
         peer_closed_before_post_remote = False
         completed_phases: set[str] = set()
+        vram_telemetry_seen = False
         for spec in PHASES:
             if spec.name in skipped:
-                if spec.name == "remote_share_stopped_watching":
+                if not auto_control_mode and spec.name == "remote_share_stopped_watching":
                     _close_peer_before_post_remote("before post_remote_share settle")
-                phases_out[spec.name] = {"status": "skipped"}
+                if spec.name in auto_skipped_no_peer:
+                    phases_out[spec.name] = {"status": "skipped", "skip_reason": "no_peer_credentials"}
+                else:
+                    phases_out[spec.name] = {"status": "skipped"}
                 continue
             if spec.is_shutdown:
+                if auto_controller is not None:
+                    if shutdown_phase_fn is capture_shutdown_phase:
+                        phases_out[spec.name] = auto_controller.capture_shutdown(spec)
+                    else:
+                        auto_controller.teardown_peer()
+                        auto_controller.primary_control.send("quit")
+                        phases_out[spec.name] = shutdown_phase_fn(spec, pid, primary_proc)
+                    continue
                 _close_peer_before_post_remote("before app_shutdown")
                 if auto_active and tailer is not None and shutdown_phase_fn is capture_shutdown_phase:
                     phases_out[spec.name] = capture_shutdown_phase_auto(spec, tailer, pid, primary_proc)
@@ -2578,75 +3448,81 @@ def run_capture(
                     phases_out[spec.name] = shutdown_phase_fn(spec, pid, primary_proc)
                 continue
 
-            if spec.name == "logged_in_idle" and stack is not None:
-                alice = stack.accounts["alice"]
-                print(
-                    f"  [creds] @alice: {alice['user_id']} | pw={alice['password']} | hs={stack.homeserver_url}"
-                )
-
-            if spec.name == "remote_share_1080p60" and needs_peer and peer_proc is None:
-                peer_xdg_root, peer_env = xdg_factory("ratrix-perf-peer-xdg-")
-                auto_temp_dirs.append(peer_xdg_root)
-                peer_env.pop(PERF_STATE_FILE_ENV, None)
-                peer_store_dir = peer_env["RATRIX_STORE_DIR"]
-                if primary_store_dir and Path(peer_store_dir).resolve() == Path(primary_store_dir).resolve():
-                    raise BaselineError("peer store dir collided with primary store dir")
-                assert peer_binary_arg is not None
-                peer_proc, _peer_bin_path = launch_fn(
-                    peer_binary_arg,
-                    None,
-                    (),
-                    env_override=peer_env,
-                )
-                if stack is not None:
-                    print(format_peer_launch_banner(stack, peer_proc.pid, peer_store_dir))
-                    bob = stack.accounts["bob"]
+            if auto_controller is not None:
+                auto_controller.prepare_phase(spec, completed_phases, skipped)
+                wait_for_ready = False
+            else:
+                if spec.name == "logged_in_idle" and stack is not None:
+                    alice = stack.accounts["alice"]
                     print(
-                        f"  [creds] @bob: {bob['user_id']} | pw={bob['password']} "
-                        f"| room={stack.rooms['encrypted_room_id']}"
+                        f"  [creds] @alice: {alice['user_id']} | pw={alice['password']} | hs={stack.homeserver_url}"
                     )
 
-            if spec.name == "post_remote_share":
-                _close_peer_before_post_remote("before post_remote_share settle")
-                if peer_closed_before_post_remote:
-                    print("\n  [peer] Peer client is already stopped; post_remote_share measures primary recovery only.")
-
-            wait_for_ready = True
-            if auto_active and tailer is not None:
-                outcome, exit_code = wait_for_phase_auto(
-                    spec,
-                    tailer,
-                    pid,
-                    primary_proc,
-                    completed_phases,
-                    skipped,
-                    allow_startup_fallback=auto_first_wait,
-                )
-                auto_first_wait = False
-                if outcome == "exited":
-                    phases_out[spec.name] = {
-                        "status": "failed",
-                        "reason": "process_exited",
-                        "exit_code": exit_code,
-                        "last_perf_state": tailer.latest_state,
-                    }
-                    raise BaselineError(
-                        f"pid {pid} exited before phase '{spec.name}' "
-                        f"(exit_code={exit_code}, last_state={_format_perf_state_brief(tailer.latest_state)})"
+                if spec.name == "remote_share_1080p60" and needs_peer and peer_proc is None:
+                    peer_xdg_root, peer_env = xdg_factory("ratrix-perf-peer-xdg-")
+                    auto_temp_dirs.append(peer_xdg_root)
+                    peer_env.pop(PERF_STATE_FILE_ENV, None)
+                    peer_env.pop(PERF_CONTROL_FILE_ENV, None)
+                    peer_store_dir = peer_env["RATRIX_STORE_DIR"]
+                    if primary_store_dir and Path(peer_store_dir).resolve() == Path(primary_store_dir).resolve():
+                        raise BaselineError("peer store dir collided with primary store dir")
+                    assert peer_binary_arg is not None
+                    peer_proc, _peer_bin_path = launch_fn(
+                        peer_binary_arg,
+                        None,
+                        (),
+                        env_override=peer_env,
                     )
-                if outcome in ("skip", "jumped"):
-                    phases_out[spec.name] = {
-                        "status": "skipped",
-                        "skip_reason": "auto_jumped" if outcome == "jumped" else "user_skip",
-                    }
-                    if spec.name == "remote_share_stopped_watching":
-                        _close_peer_before_post_remote("before post_remote_share settle")
-                    continue
-                if outcome in ("manual", "fallback_manual"):
-                    auto_active = False
-                    wait_for_ready = True
-                else:
-                    wait_for_ready = False
+                    if stack is not None:
+                        print(format_peer_launch_banner(stack, peer_proc.pid, peer_store_dir))
+                        bob = stack.accounts["bob"]
+                        print(
+                            f"  [creds] @bob: {bob['user_id']} | pw={bob['password']} "
+                            f"| room={stack.rooms['encrypted_room_id']}"
+                        )
+
+                if spec.name == "post_remote_share":
+                    _close_peer_before_post_remote("before post_remote_share settle")
+                    if peer_closed_before_post_remote:
+                        print("\n  [peer] Peer client is already stopped; post_remote_share measures primary recovery only.")
+
+                wait_for_ready = True
+                if auto_active and tailer is not None:
+                    outcome, exit_code = wait_for_phase_auto(
+                        spec,
+                        tailer,
+                        pid,
+                        primary_proc,
+                        completed_phases,
+                        skipped,
+                        allow_startup_fallback=auto_first_wait,
+                    )
+                    auto_first_wait = False
+                    if outcome == "exited":
+                        phases_out[spec.name] = {
+                            "status": "failed",
+                            "reason": "process_exited",
+                            "exit_code": exit_code,
+                            "last_perf_state": tailer.latest_state,
+                        }
+                        raise BaselineError(
+                            f"pid {pid} exited before phase '{spec.name}' "
+                            f"(exit_code={exit_code}, last_state={_format_perf_state_brief(tailer.latest_state)})"
+                        )
+                    if outcome in ("skip", "jumped"):
+                        phases_out[spec.name] = {
+                            "status": "skipped",
+                            "skip_reason": "auto_jumped" if outcome == "jumped" else "user_skip",
+                        }
+                        if spec.name == "remote_share_stopped_watching":
+                            _close_peer_before_post_remote("before post_remote_share settle")
+                        continue
+                    if outcome in ("manual", "fallback_manual"):
+                        auto_active = False
+                        wait_for_ready = True
+                    else:
+                        wait_for_ready = False
+
             sample_kwargs: Dict[str, Any] = {
                 "spec": spec,
                 "pid": pid,
@@ -2658,9 +3534,15 @@ def run_capture(
             }
             if sample_phase_fn is capture_sampling_phase:
                 sample_kwargs["wait_for_ready"] = wait_for_ready
-            phases_out[spec.name] = sample_phase_fn(**sample_kwargs)
+                sample_kwargs["missing_vram_is_zero"] = bool(
+                    vram_telemetry_seen and spec.name == "closed_to_tray"
+                )
+            phase_res = sample_phase_fn(**sample_kwargs)
+            phases_out[spec.name] = phase_res
             completed_phases.add(spec.name)
-            if spec.name == "remote_share_stopped_watching":
+            if _phase_has_vram_telemetry(phase_res):
+                vram_telemetry_seen = True
+            if not auto_control_mode and spec.name == "remote_share_stopped_watching":
                 _close_peer_before_post_remote("after remote_share_stopped_watching")
     except KeyboardInterrupt:
         aborted = True
@@ -2679,11 +3561,13 @@ def run_capture(
         except ValueError:
             prev_sigint = None
         try:
+            if auto_controller is not None:
+                auto_controller.teardown_peer()
             if peer_proc is not None:
                 stop_process_gracefully(peer_proc, label="peer Ratrix", timeout_s=5.0)
                 peer_proc = None
             if primary_proc is not None and aborted:
-                alive, _ = _pid_is_alive(primary_proc.pid, primary_proc)
+                alive, _ = _is_alive_fn(primary_proc.pid, primary_proc)
                 if alive:
                     stop_process_gracefully(primary_proc, label="primary Ratrix", timeout_s=5.0)
             if stack is not None:
@@ -2722,6 +3606,7 @@ def run_capture(
     if aborted:
         return abort_exit_code
 
+    apply_tray_vram_teardown(phases_out)
     report: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "provenance": provenance,
@@ -3753,7 +4638,9 @@ def run_self_test() -> int:
                 ("remote_share_1080p60", {"auth": "logged_in", "sync": "syncing", "call": "connected", "active_room_encrypted": True, "remote_video_published_count": 1, "remote_video_subscribed_count": 1, "remote_video_attached_count": 1, "remote_audio_published_count": 1, "remote_audio_subscribed_count": 1}),
                 ("remote_share_stopped_watching", {"auth": "logged_in", "sync": "syncing", "call": "connected", "active_room_encrypted": True, "remote_video_published_count": 1, "remote_video_subscribed_count": 0, "remote_video_attached_count": 0, "remote_audio_published_count": 1, "remote_audio_subscribed_count": 0}),
                 ("post_remote_share", {"auth": "logged_in", "sync": "syncing", "call": "connected", "active_room_encrypted": True, "remote_video_published_count": 0, "remote_video_subscribed_count": 0, "remote_video_attached_count": 0, "remote_audio_published_count": 0, "remote_audio_subscribed_count": 0}),
-                ("post_full_disconnect", {"auth": "logged_in", "sync": "syncing", "call": "idle"}),
+                ("post_full_disconnect", {"auth": "logged_in", "sync": "syncing", "call": "idle", "in_tray": False}),
+                ("closed_to_tray", {"auth": "logged_in", "sync": "syncing", "call": "idle", "in_tray": True}),
+                ("reopened_from_tray", {"auth": "logged_in", "sync": "syncing", "call": "idle", "in_tray": False}),
                 ("app_shutdown", {"auth": "logged_in", "sync": "syncing", "call": "idle", "shutting_down": True}),
             ]
             for name, st in seq:
@@ -3763,11 +4650,19 @@ def run_self_test() -> int:
                     audio_still_sub = dict(st, remote_audio_subscribed_count=1)
                     if phase_matches_state(name, audio_still_sub, completed):
                         return False
+                if name == "logged_in_idle":
+                    if phase_matches_state(name, dict(st, in_tray=True), completed):
+                        return False
+                if name == "reopened_from_tray":
+                    if phase_matches_state(name, dict(st, in_tray=True), completed):
+                        return False
+                    if phase_matches_state(name, st, completed - {"closed_to_tray"}):
+                        return False
                 completed.add(name)
             return True
 
         check(
-            "auto 11-phase predicates: stopped_watching requires video+audio unsub while still published",
+            "auto 13-phase predicates: tray hide/reopen & stopped_watching validate in_tray and prerequisites",
             _replay_phase_matches,
             True,
         )
@@ -3970,6 +4865,101 @@ def run_self_test() -> int:
             "compare: missing remote_share_stopped_watching in legacy base is N/A without regression",
             lambda: (len(sw_rows) == 1, sw_rows[0]["status"], sw_rows[0].get("note"), sw_diff["overall"]),
             (True, "N/A", "missing-in-base", "PASS"),
+        )
+
+        # 13-phase schema, tray VRAM 0.0 teardown semantics, and backward-compatible compare vs 11-phase base.
+        check(
+            "schema: 13 phases with closed_to_tray (11), reopened_from_tray (12), app_shutdown (13)",
+            lambda: (
+                len(PHASES),
+                PHASE_BY_NAME["closed_to_tray"].index,
+                PHASE_BY_NAME["closed_to_tray"].settle_before_sample,
+                PHASE_BY_NAME["reopened_from_tray"].index,
+                PHASE_BY_NAME["reopened_from_tray"].settle_before_sample,
+                PHASE_BY_NAME["app_shutdown"].index,
+            ),
+            (13, 11, True, 12, True, 13),
+        )
+
+        tray_zero_summary = summarize_phase_samples(
+            samples=[
+                {
+                    "rss_mb": 90.0,
+                    "private_dirty_mb": 20.0,
+                    "private_clean_mb": 4.0,
+                    "shared_clean_mb": 16.0,
+                    "pss_mb": 50.0,
+                    "pss_file_mb": 10.0,
+                    "file_pmd_mapped_mb": 0.0,
+                    "anon_huge_pages_mb": 0.0,
+                    "vram_mb": None,
+                    "vram_source": None,
+                    "threads": 14,
+                    "fds_total": 50,
+                    "cpu_pct": 0.1,
+                }
+            ],
+            end_smaps={"heap_mb": 10.0, "anon_mb": 10.0, "pipewire_memfd_mb": 0.0},
+            end_fds={"fds_total": 50, "pipewire_memfd_count": 0, "nvidia_dev_fds": 0},
+            duration_s=5.0,
+            settle_s=5.0,
+            missing_vram_is_zero=True,
+        )
+        check(
+            "tray vram teardown: missing_vram_is_zero records 0.0 instead of None",
+            lambda: tray_zero_summary["vram_mb"],
+            {"avg": 0.0, "max": 0.0, "end": 0.0},
+        )
+
+        rep_13_gpu = _make_synthetic_report("v0.4.14-gpu", idle_vram=60.0)
+        rep_13_gpu["phases"]["closed_to_tray"] = _make_synthetic_phase(
+            rss_avg=85.0, pd_end=20.0, vram_avg=None, nv_fds=0, cpu_avg=0.1
+        )
+        rep_13_gpu["phases"]["reopened_from_tray"] = _make_synthetic_phase(
+            rss_avg=191.0, pd_end=60.5, vram_avg=60.0, nv_fds=4, cpu_avg=0.7
+        )
+        apply_tray_vram_teardown(rep_13_gpu["phases"])
+        rep_13_gpu["recovery_deltas"] = compute_recovery_deltas(rep_13_gpu["phases"])
+        check(
+            "tray vram teardown: apply_tray_vram_teardown zeros VRAM when GPU active earlier",
+            lambda: (
+                rep_13_gpu["phases"]["closed_to_tray"]["vram_mb"]["end"],
+                rep_13_gpu["recovery_deltas"]["closed_to_tray_vs_post_disconnect_delta"]["vram_mb"],
+                rep_13_gpu["recovery_deltas"]["reopened_from_tray_vs_idle_delta"]["rss_mb"],
+            ),
+            (0.0, -60.0, 1.0),
+        )
+
+        rep_13_nogpu = _make_synthetic_report("v0.4.14-nogpu", idle_vram=None)
+        rep_13_nogpu["phases"]["closed_to_tray"] = _make_synthetic_phase(
+            rss_avg=85.0, pd_end=20.0, vram_avg=None, nv_fds=0, cpu_avg=0.1
+        )
+        apply_tray_vram_teardown(rep_13_nogpu["phases"])
+        check(
+            "tray vram teardown: stays None when no GPU telemetry existed in earlier phases",
+            lambda: rep_13_nogpu["phases"]["closed_to_tray"]["vram_mb"]["end"],
+            None,
+        )
+
+        rep_11_base = _make_synthetic_report("v0.4.13-base", idle_vram=60.0)
+        rep_11_base["phases"].pop("closed_to_tray", None)
+        rep_11_base["phases"].pop("reopened_from_tray", None)
+        diff_13_vs_11 = compare_reports(rep_11_base, rep_13_gpu)
+        tray_diff_rows = {
+            r["section"]: (r["status"], r.get("note"))
+            for r in diff_13_vs_11["rows"]
+            if r["section"] in ("closed_to_tray", "reopened_from_tray")
+        }
+        check(
+            "compare: 13-phase report vs older 11-phase base marks tray phases N/A (missing-in-base) with PASS",
+            lambda: (diff_13_vs_11["overall"], tray_diff_rows),
+            (
+                "PASS",
+                {
+                    "closed_to_tray": ("N/A", "missing-in-base"),
+                    "reopened_from_tray": ("N/A", "missing-in-base"),
+                },
+            ),
         )
 
     failed = [(name, detail) for name, ok, detail in results if not ok]
