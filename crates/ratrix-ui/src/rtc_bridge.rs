@@ -1058,6 +1058,15 @@ impl UiParticipantState {
 
 /// Default local soundboard master output volume scalar (`0.0..=1.0`).
 pub const DEFAULT_UI_SOUNDBOARD_VOLUME: f32 = 0.8;
+pub const DEFAULT_UI_CUE_SOUNDS_VOLUME: f32 = 0.8;
+
+/// Preview action for Settings → Audio `[TEST]` call/UI cue buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiCallCuePreview {
+    JoinLeave,
+    MuteUnmute,
+    Ringtone,
+}
 
 /// Pending confirmation payload when joining a call already active on another own device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1101,6 +1110,10 @@ pub struct UiRtcState {
     pub audio_targets: Vec<UiAppAudioTarget>,
     pub soundboard_master_volume: f32,
     pub soundboard_muted_users: BTreeSet<String>,
+    pub cue_sounds_volume: f32,
+    pub cue_join_leave_enabled: bool,
+    pub cue_mute_deafen_enabled: bool,
+    pub cue_ringtone_enabled: bool,
     pub call_notice: Option<String>,
     pub pending_takeover_prompt: Option<UiCallTakeoverPrompt>,
     pub mic_unavailable_warning: Option<String>,
@@ -1141,6 +1154,10 @@ impl Default for UiRtcState {
             audio_targets: Vec::new(),
             soundboard_master_volume: DEFAULT_UI_SOUNDBOARD_VOLUME,
             soundboard_muted_users: BTreeSet::new(),
+            cue_sounds_volume: DEFAULT_UI_CUE_SOUNDS_VOLUME,
+            cue_join_leave_enabled: true,
+            cue_mute_deafen_enabled: true,
+            cue_ringtone_enabled: true,
             call_notice: None,
             pending_takeover_prompt: None,
             mic_unavailable_warning: None,
@@ -1584,6 +1601,11 @@ pub enum RtcViewCommand {
     SetNoiseSuppressionEnabled(bool),
     SetAutoWatchScreenshares(bool),
     SetMicInputGain(f32),
+    SetCueSoundsVolume(f32),
+    SetCueJoinLeaveEnabled(bool),
+    SetCueMuteDeafenEnabled(bool),
+    SetCueRingtoneEnabled(bool),
+    PreviewCallCue(UiCallCuePreview),
     RefreshAudioDevices,
     ResetAudioDefaults,
     RefreshCaptureTargets,

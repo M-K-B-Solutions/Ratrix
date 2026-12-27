@@ -14,8 +14,8 @@ use std::{
 };
 
 use ratrix_media::{
-    decode_chat_audio_attachment, AudioChannels, RawAudioFrame, VoiceNoteRecorder,
-    CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+    decode_chat_audio_attachment, sanitize_cue_sounds_volume, AudioChannels, CallCue,
+    RawAudioFrame, VoiceNoteRecorder, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_CUE_SOUNDS_VOLUME,
 };
 use ratrix_rtc::{CpalAudioDevice, LocalAudioDevice};
 use ratrix_ui::{
@@ -91,53 +91,52 @@ struct ActiveRingtoneTask {
 }
 
 /// Synthesizes a 48 kHz interleaved stereo PCM chunk (`frame_count * 2` samples) for an
-/// incoming ring or outgoing ringback dual-tone cadence (440 Hz + 480 Hz).
+/// incoming ring or outgoing ringback using the modern harmonic [`CallCue`] buffers,
+/// scaled by `volume` (`0.0..=1.0`).
+pub fn synthesize_ringtone_chunk_scaled(
+    kind: RingtoneKind,
+    start_frame: u64,
+    frame_count: usize,
+    volume: f32,
+) -> Vec<f32> {
+    let cue = match kind {
+        RingtoneKind::Incoming => CallCue::RingIncoming,
+        RingtoneKind::OutgoingRingback => CallCue::RingOutgoing,
+    };
+    let buf = cue.samples_48k_stereo();
+    let total_frames = (buf.len() / 2) as u64;
+    let gain = sanitize_cue_sounds_volume(volume);
+
+    let mut samples = Vec::with_capacity(frame_count * 2);
+    if total_frames == 0 || gain <= 0.0 {
+        samples.resize(frame_count * 2, 0.0);
+        return samples;
+    }
+
+    for i in 0..frame_count {
+        let phase_frame = (start_frame.saturating_add(i as u64) % total_frames) as usize;
+        let idx = phase_frame * 2;
+        samples.push(buf[idx] * gain);
+        samples.push(buf[idx + 1] * gain);
+    }
+    samples
+}
+
+/// Synthesizes a 48 kHz interleaved stereo PCM chunk (`frame_count * 2` samples) for an
+/// incoming ring or outgoing ringback at unity cue scale (`1.0`).
 pub fn synthesize_ringtone_chunk(
     kind: RingtoneKind,
     start_frame: u64,
     frame_count: usize,
 ) -> Vec<f32> {
-    let sample_rate = u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
-    let cycle_frames = match kind {
-        RingtoneKind::Incoming => sample_rate * 3, // 1.0s ON, 2.0s OFF
-        RingtoneKind::OutgoingRingback => sample_rate * 4, // 1.0s ON, 3.0s OFF
-    };
-    let on_frames = sample_rate; // 1.0s ON
-    let fade_frames = sample_rate / 100; // 10ms fade-in/out
-    let gain = match kind {
-        RingtoneKind::Incoming => 0.18_f32,
-        RingtoneKind::OutgoingRingback => 0.10_f32,
-    };
-
-    let mut samples = Vec::with_capacity(frame_count * 2);
-    for i in 0..frame_count {
-        let global_frame = start_frame.saturating_add(i as u64);
-        let phase_frame = global_frame % cycle_frames;
-        let sample = if phase_frame < on_frames {
-            let env = if phase_frame < fade_frames {
-                phase_frame as f32 / fade_frames as f32
-            } else if phase_frame >= on_frames.saturating_sub(fade_frames) {
-                (on_frames.saturating_sub(phase_frame)) as f32 / fade_frames as f32
-            } else {
-                1.0_f32
-            };
-            let t = (global_frame as f64) / (sample_rate as f64);
-            let tone_a = (t * 440.0 * std::f64::consts::TAU).sin() as f32;
-            let tone_b = (t * 480.0 * std::f64::consts::TAU).sin() as f32;
-            ((tone_a + tone_b) * 0.5) * gain * env
-        } else {
-            0.0_f32
-        };
-        samples.push(sample);
-        samples.push(sample);
-    }
-    samples
+    synthesize_ringtone_chunk_scaled(kind, start_frame, frame_count, 1.0)
 }
 
 /// Shared host media worker handling explicit attachment saves, composer staging,
 /// voice-note recording, call ringtones, and inline audio playback.
 pub struct DesktopMediaHost {
     evt_tx: flume::Sender<DesktopEvent>,
+    ringtone_settings: tokio::sync::watch::Receiver<(f32, bool)>,
     active_audio: Option<ActiveAudioTask>,
     active_voice_note: Option<ActiveVoiceNoteTask>,
     active_ringtone: Option<ActiveRingtoneTask>,
@@ -146,8 +145,17 @@ pub struct DesktopMediaHost {
 
 impl DesktopMediaHost {
     pub fn new(evt_tx: flume::Sender<DesktopEvent>) -> Self {
+        let (_tx, rx) = tokio::sync::watch::channel((DEFAULT_CUE_SOUNDS_VOLUME, true));
+        Self::with_ringtone_settings(evt_tx, rx)
+    }
+
+    pub fn with_ringtone_settings(
+        evt_tx: flume::Sender<DesktopEvent>,
+        ringtone_settings: tokio::sync::watch::Receiver<(f32, bool)>,
+    ) -> Self {
         Self {
             evt_tx,
+            ringtone_settings,
             active_audio: None,
             active_voice_note: None,
             active_ringtone: None,
@@ -395,10 +403,16 @@ impl DesktopMediaHost {
         kind: RingtoneKind,
     ) {
         self.handle_stop_ringtone();
+        let (volume, enabled) = *self.ringtone_settings.borrow();
+        if !enabled || sanitize_cue_sounds_volume(volume) <= 0.0 {
+            return;
+        }
         let stop = Arc::new(AtomicBool::new(false));
+        let settings_rx = self.ringtone_settings.clone();
         let join = tokio::spawn(run_ringtone_task_with_device(
             device,
             kind,
+            settings_rx,
             Arc::clone(&stop),
         ));
         self.active_ringtone = Some(ActiveRingtoneTask { stop, join });
@@ -481,6 +495,7 @@ impl Drop for DesktopMediaHost {
 async fn run_ringtone_task_with_device<D: LocalAudioDevice>(
     device: D,
     kind: RingtoneKind,
+    ringtone_settings: tokio::sync::watch::Receiver<(f32, bool)>,
     stop: Arc<AtomicBool>,
 ) {
     let mut session = match device.start_playback_output().await {
@@ -498,7 +513,12 @@ async fn run_ringtone_task_with_device<D: LocalAudioDevice>(
     ticker.tick().await;
 
     while !stop.load(Ordering::Acquire) && started.elapsed() < RINGTONE_MAX_DURATION {
-        let samples = synthesize_ringtone_chunk(kind, cursor_frames, AUDIO_CHUNK_FRAMES_48K);
+        let (volume, enabled) = *ringtone_settings.borrow();
+        if !enabled {
+            break;
+        }
+        let samples =
+            synthesize_ringtone_chunk_scaled(kind, cursor_frames, AUDIO_CHUNK_FRAMES_48K, volume);
         let timestamp_us = (cursor_frames * 1_000_000) / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
         if let Ok(frame) = RawAudioFrame::new_48khz(AudioChannels::Stereo, samples, timestamp_us) {
             if session.frames.send_drop_oldest(frame).is_err() {
@@ -1184,22 +1204,27 @@ mod tests {
     async fn synthesized_ringtone_respects_cadence_and_stops_cleanly() {
         use ratrix_ui::desktop_bridge::RingtoneKind;
 
-        let on_chunk = super::synthesize_ringtone_chunk(RingtoneKind::Incoming, 24_000, 960);
+        let on_chunk = super::synthesize_ringtone_chunk(RingtoneKind::Incoming, 12_000, 960);
         assert_eq!(on_chunk.len(), 960 * 2);
         assert!(on_chunk.iter().any(|&s| s.abs() > 0.01));
-        assert!(on_chunk.iter().all(|&s| s.abs() <= 0.20));
-        for pair in on_chunk.as_chunks::<2>().0 {
-            assert_eq!(pair[0], pair[1]);
-        }
+        assert!(on_chunk.iter().all(|&s| s.abs() <= 0.50));
 
-        // Frame 48_000..=143_999 is the 2.0s silent gap for Incoming (1s ON / 2s OFF)
-        let off_chunk = super::synthesize_ringtone_chunk(RingtoneKind::Incoming, 48_000, 960);
-        assert!(off_chunk.iter().all(|&s| s == 0.0));
+        // After ~1.1 s motif, frame 60_000.. (1.25 s) is in the silent cadence gap for Incoming.
+        let off_chunk = super::synthesize_ringtone_chunk(RingtoneKind::Incoming, 60_000, 960);
+        assert!(off_chunk.iter().all(|&s| s.abs() < 1e-4));
 
-        // OutgoingRingback has 1s ON / 3s OFF (quiet at 2.5s = 120_000)
+        // OutgoingRingback has ~0.85 s pulse + ~2.15 s silence (quiet at 1.5 s = 72_000).
         let ringback_off =
-            super::synthesize_ringtone_chunk(RingtoneKind::OutgoingRingback, 120_000, 960);
-        assert!(ringback_off.iter().all(|&s| s == 0.0));
+            super::synthesize_ringtone_chunk(RingtoneKind::OutgoingRingback, 72_000, 960);
+        assert!(ringback_off.iter().all(|&s| s.abs() < 1e-4));
+
+        // Disabled ringtone setting skips opening any playback stream.
+        let (evt_tx, _evt_rx) = flume::bounded(4);
+        let (_settings_tx, settings_rx) = tokio::sync::watch::channel((0.8_f32, false));
+        let mut disabled_host = DesktopMediaHost::with_ringtone_settings(evt_tx, settings_rx);
+        disabled_host.handle_start_ringtone_with_device(NullAudioDevice, RingtoneKind::Incoming);
+        assert!(!disabled_host.is_ringtone_active());
+        disabled_host.shutdown().await;
 
         let (evt_tx, _evt_rx) = flume::bounded(4);
         let mut host = DesktopMediaHost::new(evt_tx);

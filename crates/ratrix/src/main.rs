@@ -328,6 +328,8 @@ fn main() {
     }
 
     let auto_check_updates = rtc_prefs.auto_check_updates;
+    let (ringtone_settings_tx, ringtone_settings_rx) =
+        tokio::sync::watch::channel((rtc_prefs.cue_sounds_volume, rtc_prefs.cue_ringtone_enabled));
     let (rtc_bridge, initial_rtc_state, rtc_handle) = start_rtc_host(
         &bg_runtime,
         store_dir.clone(),
@@ -339,6 +341,7 @@ fn main() {
         draft_watch_rx,
         tray_watch_rx,
         call_mod_rx,
+        ringtone_settings_tx,
     );
 
     if let Some(restore_cmd) = bootstrap.startup_restore {
@@ -349,8 +352,11 @@ fn main() {
     }
 
     let install_method = detect_install_method();
-    let (desktop_bridge, foreground_tray_init, desktop_handle) =
-        start_desktop_host(&bg_runtime, install_method.uses_registered_windows_aumid());
+    let (desktop_bridge, foreground_tray_init, desktop_handle) = start_desktop_host(
+        &bg_runtime,
+        install_method.uses_registered_windows_aumid(),
+        ringtone_settings_rx,
+    );
     let (initial_update_status, update_bridge, post_exit_update_slot, updater_handle) =
         start_updater_host(&bg_runtime, store_dir, auto_check_updates, install_method);
     let (perf_control_rx, perf_control_handle) =

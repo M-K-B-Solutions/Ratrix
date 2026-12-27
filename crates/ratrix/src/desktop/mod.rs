@@ -32,6 +32,7 @@ pub fn resolve_windows_notification_app_id(use_registered_aumid: bool) -> Option
 pub fn start_desktop_host(
     bg_runtime: &tokio::runtime::Runtime,
     windows_registered_aumid: bool,
+    ringtone_settings: tokio::sync::watch::Receiver<(f32, bool)>,
 ) -> (
     DesktopBridge,
     Option<ForegroundTrayInit>,
@@ -40,11 +41,11 @@ pub fn start_desktop_host(
     #[cfg(target_os = "linux")]
     {
         let _ = windows_registered_aumid;
-        linux::start_linux_host(bg_runtime)
+        linux::start_linux_host(bg_runtime, ringtone_settings)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::start_windows_host(bg_runtime, windows_registered_aumid)
+        windows::start_windows_host(bg_runtime, windows_registered_aumid, ringtone_settings)
     }
 }
 

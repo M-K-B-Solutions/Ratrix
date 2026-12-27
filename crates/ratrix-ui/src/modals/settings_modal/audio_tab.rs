@@ -7,8 +7,8 @@ use crate::{
     components::mono_slider::{render_mono_slider_bar, MonoSliderConfig},
     rtc_bridge::{
         dbfs_to_meter_fraction, filter_visible_audio_devices, should_warn_double_noise_suppression,
-        should_warn_dummy_output, RtcViewCommand, UiAudioDeviceInfo, UiPttConfig, UiRtcState,
-        UiVoiceInputMode, UiVoiceProfile,
+        should_warn_dummy_output, RtcViewCommand, UiAudioDeviceInfo, UiCallCuePreview, UiPttConfig,
+        UiRtcState, UiVoiceInputMode, UiVoiceProfile,
     },
     shell::RatrixShell,
     style::{
@@ -1047,6 +1047,260 @@ pub(super) fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell
                 ),
         );
 
+    let cue_sounds_volume = rtc.cue_sounds_volume.clamp(0.0, 1.0);
+    let cue_join_leave_enabled = rtc.cue_join_leave_enabled;
+    let cue_mute_deafen_enabled = rtc.cue_mute_deafen_enabled;
+    let cue_ringtone_enabled = rtc.cue_ringtone_enabled;
+    let bridge_cue_vol = shell.rtc_bridge();
+
+    let call_ui_sounds_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_3))
+        .child(mono_section_overline("Call & UI Sounds"))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_SM))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child("Cue Sounds Volume"),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child(format!("{:.0}%", cue_sounds_volume * 100.0)),
+                        ),
+                )
+                .child(render_mono_slider_bar(
+                    MonoSliderConfig {
+                        id: "settings-cue-sounds-volume",
+                        value: cue_sounds_volume,
+                        min: 0.0,
+                        max: 1.0,
+                        step: 0.05,
+                        segments: 20,
+                        unity_fraction: Some(0.8),
+                        value_label: format!("{:.0}%", cue_sounds_volume * 100.0),
+                        unity_label: Some("80%"),
+                        disabled: false,
+                    },
+                    move |new_vol, _, _| {
+                        bridge_cue_vol.send(RtcViewCommand::SetCueSoundsVolume(new_vol));
+                    },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .p(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_MICRO))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_UI_SANS)
+                                        .text_size(px(typography::TEXT_SM))
+                                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                        .child("Join / Leave Chimes"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child("Play local chimes when participants join or leave a call"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(spacing::SPACE_1))
+                                .child(
+                                    mono_ghost_button("settings-cue-test-join-leave", "[TEST]")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.dispatch_rtc(RtcViewCommand::PreviewCallCue(
+                                                UiCallCuePreview::JoinLeave,
+                                            ));
+                                        })),
+                                )
+                                .child(
+                                    mono_toggle_button(
+                                        "settings-cue-join-leave-toggle",
+                                        if cue_join_leave_enabled { "ON" } else { "OFF" },
+                                        cue_join_leave_enabled,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.dispatch_rtc(
+                                                RtcViewCommand::SetCueJoinLeaveEnabled(
+                                                    !cue_join_leave_enabled,
+                                                ),
+                                            );
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_MICRO))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_UI_SANS)
+                                        .text_size(px(typography::TEXT_SM))
+                                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                        .child("Mute / Deafen Feedback"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child("Local tactile audio cues for mic mute, PTT, and deafen"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(spacing::SPACE_1))
+                                .child(
+                                    mono_ghost_button("settings-cue-test-mute-unmute", "[TEST]")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.dispatch_rtc(RtcViewCommand::PreviewCallCue(
+                                                UiCallCuePreview::MuteUnmute,
+                                            ));
+                                        })),
+                                )
+                                .child(
+                                    mono_toggle_button(
+                                        "settings-cue-mute-deafen-toggle",
+                                        if cue_mute_deafen_enabled { "ON" } else { "OFF" },
+                                        cue_mute_deafen_enabled,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.dispatch_rtc(
+                                                RtcViewCommand::SetCueMuteDeafenEnabled(
+                                                    !cue_mute_deafen_enabled,
+                                                ),
+                                            );
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_MICRO))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_UI_SANS)
+                                        .text_size(px(typography::TEXT_SM))
+                                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                        .child("Call Ringtones"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child("Harmonic incoming ring and soft outgoing ringback"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(spacing::SPACE_1))
+                                .child(
+                                    mono_ghost_button("settings-cue-test-ringtone", "[TEST]")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.dispatch_rtc(RtcViewCommand::PreviewCallCue(
+                                                UiCallCuePreview::Ringtone,
+                                            ));
+                                        })),
+                                )
+                                .child(
+                                    mono_toggle_button(
+                                        "settings-cue-ringtone-toggle",
+                                        if cue_ringtone_enabled { "ON" } else { "OFF" },
+                                        cue_ringtone_enabled,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.dispatch_rtc(
+                                                RtcViewCommand::SetCueRingtoneEnabled(
+                                                    !cue_ringtone_enabled,
+                                                ),
+                                            );
+                                        },
+                                    )),
+                                ),
+                        ),
+                ),
+        );
+
     div()
         .flex()
         .flex_col()
@@ -1197,6 +1451,8 @@ pub(super) fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell
                 .child(mode_detail),
         )
         .child(mono_hairline_h())
+        .child(call_ui_sounds_section)
+        .child(mono_hairline_h())
         .child(
             div()
                 .flex()
@@ -1210,7 +1466,7 @@ pub(super) fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell
                         .font_family(typography::FONT_UI_SANS)
                         .text_size(px(typography::TEXT_SM))
                         .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                        .child("Restore audio devices, voice profile, VAD/PTT mode, and soundboard volume to defaults."),
+                        .child("Restore audio devices, voice profile, VAD/PTT mode, soundboard volume, and call cues to defaults."),
                 )
                 .child(
                     mono_framed_action_button(

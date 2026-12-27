@@ -204,6 +204,11 @@ enum SoundboardWorkerCmd {
         clip: Arc<DecodedSoundClip>,
         sender_key: u64,
     },
+    PlayCue {
+        clip: Arc<DecodedSoundClip>,
+        gain: f32,
+        bypass_deafen: bool,
+    },
     MuteSender(u64),
     StopAll,
 }
@@ -212,6 +217,11 @@ enum SoundboardRtCmd {
     Trigger {
         clip: Arc<DecodedSoundClip>,
         sender_key: u64,
+    },
+    TriggerCue {
+        clip: Arc<DecodedSoundClip>,
+        gain: f32,
+        bypass_deafen: bool,
     },
     MuteSender(u64),
     StopAll,
@@ -312,6 +322,18 @@ impl SoundboardPlaybackHandle {
     pub fn play_clip(&self, clip: Arc<DecodedSoundClip>, sender_key: u64) {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.try_send(SoundboardWorkerCmd::Play { clip, sender_key });
+        }
+    }
+
+    /// Plays a local UI/call cue clip through the existing lock-free mixer without spawning
+    /// any additional audio stream.
+    pub fn play_cue(&self, clip: Arc<DecodedSoundClip>, gain: f32, bypass_deafen: bool) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.try_send(SoundboardWorkerCmd::PlayCue {
+                clip,
+                gain,
+                bypass_deafen,
+            });
         }
     }
 
@@ -690,6 +712,15 @@ fn run_soundboard_io_thread_pipewire(
                         let _ = recycle_prod.push(evicted);
                     }
                 }
+                SoundboardRtCmd::TriggerCue {
+                    clip,
+                    gain,
+                    bypass_deafen,
+                } => {
+                    if let Some(evicted) = engine.trigger_local_cue(clip, gain, bypass_deafen) {
+                        let _ = recycle_prod.push(evicted);
+                    }
+                }
                 SoundboardRtCmd::MuteSender(sender_key) => {
                     engine.mute_sender(sender_key, |clip| {
                         let _ = recycle_prod.push(clip);
@@ -773,11 +804,23 @@ fn run_soundboard_io_thread_pipewire(
         drain_recycle_ring(&mut recycle_cons);
         drain_tap_returns(&mut tap_return_cons, None);
         sync_reverse_tap(reverse_tap, &mut seen_tap_gen, &mut cmd_prod);
-        let is_play = matches!(cmd, SoundboardWorkerCmd::Play { .. });
+        let is_play = matches!(
+            cmd,
+            SoundboardWorkerCmd::Play { .. } | SoundboardWorkerCmd::PlayCue { .. }
+        );
         let rt_cmd = match cmd {
             SoundboardWorkerCmd::Play { clip, sender_key } => {
                 SoundboardRtCmd::Trigger { clip, sender_key }
             }
+            SoundboardWorkerCmd::PlayCue {
+                clip,
+                gain,
+                bypass_deafen,
+            } => SoundboardRtCmd::TriggerCue {
+                clip,
+                gain,
+                bypass_deafen,
+            },
             SoundboardWorkerCmd::MuteSender(sender_key) => SoundboardRtCmd::MuteSender(sender_key),
             SoundboardWorkerCmd::StopAll => SoundboardRtCmd::StopAll,
         };
@@ -960,11 +1003,23 @@ fn run_soundboard_io_thread_cpal(
         drain_recycle_ring(&mut recycle_cons);
         drain_tap_returns(&mut tap_return_cons, None);
         sync_reverse_tap(reverse_tap.as_ref(), &mut seen_tap_gen, &mut cmd_prod);
-        let is_play = matches!(cmd, SoundboardWorkerCmd::Play { .. });
+        let is_play = matches!(
+            cmd,
+            SoundboardWorkerCmd::Play { .. } | SoundboardWorkerCmd::PlayCue { .. }
+        );
         let rt_cmd = match cmd {
             SoundboardWorkerCmd::Play { clip, sender_key } => {
                 SoundboardRtCmd::Trigger { clip, sender_key }
             }
+            SoundboardWorkerCmd::PlayCue {
+                clip,
+                gain,
+                bypass_deafen,
+            } => SoundboardRtCmd::TriggerCue {
+                clip,
+                gain,
+                bypass_deafen,
+            },
             SoundboardWorkerCmd::MuteSender(sender_key) => SoundboardRtCmd::MuteSender(sender_key),
             SoundboardWorkerCmd::StopAll => SoundboardRtCmd::StopAll,
         };
@@ -1157,6 +1212,17 @@ where
                     match cmd {
                         SoundboardRtCmd::Trigger { clip, sender_key } => {
                             if let Some(evicted) = engine.trigger_voice(clip, sender_key) {
+                                let _ = recycle_prod.push(evicted);
+                            }
+                        }
+                        SoundboardRtCmd::TriggerCue {
+                            clip,
+                            gain,
+                            bypass_deafen,
+                        } => {
+                            if let Some(evicted) =
+                                engine.trigger_local_cue(clip, gain, bypass_deafen)
+                            {
                                 let _ = recycle_prod.push(evicted);
                             }
                         }

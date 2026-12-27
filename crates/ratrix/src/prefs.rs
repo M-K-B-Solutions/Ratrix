@@ -10,7 +10,8 @@ use std::{
 
 use ratrix_core::{sanitize_room_drafts, RoomDraft};
 use ratrix_media::{
-    EncoderBackend, GpuClass, HardwareCapabilities, VideoCodec, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
+    sanitize_cue_sounds_volume, EncoderBackend, GpuClass, HardwareCapabilities, VideoCodec,
+    DEFAULT_CUE_SOUNDS_VOLUME, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
 };
 use ratrix_rtc::{
     canonical_participant_volume_key, sanitize_participant_gain, AudioTrackRole,
@@ -30,6 +31,10 @@ const LINUX_DRM_CLASS_DIR: &str = "/sys/class/drm";
 
 fn default_soundboard_master_volume() -> f32 {
     DEFAULT_SOUNDBOARD_MASTER_VOLUME
+}
+
+fn default_cue_sounds_volume() -> f32 {
+    DEFAULT_CUE_SOUNDS_VOLUME
 }
 
 fn default_participant_gain() -> f32 {
@@ -178,6 +183,14 @@ pub struct PersistedRtcPrefs {
     pub mic_input_gain: f32,
     #[serde(default = "default_auto_watch_screenshares")]
     pub auto_watch_screenshares: bool,
+    #[serde(default = "default_cue_sounds_volume")]
+    pub cue_sounds_volume: f32,
+    #[serde(default = "default_true")]
+    pub cue_join_leave_enabled: bool,
+    #[serde(default = "default_true")]
+    pub cue_mute_deafen_enabled: bool,
+    #[serde(default = "default_true")]
+    pub cue_ringtone_enabled: bool,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -207,6 +220,10 @@ impl Default for PersistedRtcPrefs {
             noise_suppression_default_on_migrated: true,
             mic_input_gain: ratrix_rtc::DEFAULT_MIC_INPUT_GAIN,
             auto_watch_screenshares: true,
+            cue_sounds_volume: DEFAULT_CUE_SOUNDS_VOLUME,
+            cue_join_leave_enabled: true,
+            cue_mute_deafen_enabled: true,
+            cue_ringtone_enabled: true,
         }
     }
 }
@@ -373,6 +390,11 @@ impl PersistedRtcPrefs {
         self.mic_input_gain = ratrix_rtc::validate_mic_input_gain(self.mic_input_gain);
     }
 
+    /// Clamps persisted `cue_sounds_volume` into `[0.0, 1.0]` (non-finite -> `0.8`).
+    pub fn sanitize_cue_sounds_volume(&mut self) {
+        self.cue_sounds_volume = sanitize_cue_sounds_volume(self.cue_sounds_volume);
+    }
+
     /// Reconciles `voice_auto_sensitivity` with `VoiceInputMode::VoiceActivity::auto_sensitivity`
     /// so legacy or partially populated JSON files behave consistently.
     pub fn reconcile_voice_auto_sensitivity(&mut self) {
@@ -403,6 +425,10 @@ impl PersistedRtcPrefs {
         self.noise_suppression_default_on_migrated = true;
         self.mic_input_gain = ratrix_rtc::DEFAULT_MIC_INPUT_GAIN;
         self.soundboard_master_volume = DEFAULT_SOUNDBOARD_MASTER_VOLUME;
+        self.cue_sounds_volume = DEFAULT_CUE_SOUNDS_VOLUME;
+        self.cue_join_leave_enabled = true;
+        self.cue_mute_deafen_enabled = true;
+        self.cue_ringtone_enabled = true;
     }
 }
 
@@ -423,6 +449,7 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
             prefs.sanitize_participant_volumes();
             prefs.sanitize_room_drafts();
             prefs.sanitize_mic_input_gain();
+            prefs.sanitize_cue_sounds_volume();
             prefs.reconcile_voice_auto_sensitivity();
             let migrated_tray = prefs.migrate_minimize_to_tray_default();
             let migrated_ns = prefs.migrate_noise_suppression_default();
@@ -741,6 +768,10 @@ mod tests {
             noise_suppression_default_on_migrated: true,
             mic_input_gain: 1.5,
             auto_watch_screenshares: false,
+            cue_sounds_volume: 0.45,
+            cue_join_leave_enabled: false,
+            cue_mute_deafen_enabled: false,
+            cue_ringtone_enabled: false,
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -1111,6 +1142,10 @@ mod tests {
             noise_suppression_default_on_migrated: true,
             mic_input_gain: ratrix_rtc::DEFAULT_MIC_INPUT_GAIN,
             auto_watch_screenshares: true,
+            cue_sounds_volume: 0.25,
+            cue_join_leave_enabled: false,
+            cue_mute_deafen_enabled: false,
+            cue_ringtone_enabled: false,
         };
 
         prefs.reset_audio_defaults();
@@ -1121,6 +1156,10 @@ mod tests {
         assert_eq!(prefs.selected_audio_input, None);
         assert_eq!(prefs.selected_audio_output, None);
         assert!((prefs.soundboard_master_volume - DEFAULT_SOUNDBOARD_MASTER_VOLUME).abs() < 1e-6);
+        assert!((prefs.cue_sounds_volume - DEFAULT_CUE_SOUNDS_VOLUME).abs() < 1e-6);
+        assert!(prefs.cue_join_leave_enabled);
+        assert!(prefs.cue_mute_deafen_enabled);
+        assert!(prefs.cue_ringtone_enabled);
 
         // Non-audio & per-user mixer state preserved.
         assert_eq!(prefs.selected_ui_gpu_id.as_deref(), Some("vk-0-8086:9a49"));
@@ -1135,6 +1174,45 @@ mod tests {
         );
         assert_eq!(prefs.participant_volumes.len(), 1);
         assert_eq!(prefs.room_drafts.len(), 1);
+    }
+
+    #[test]
+    fn cue_prefs_serde_defaults_and_clamping() {
+        // Legacy JSON without cue_* fields deserializes with defaults.
+        let legacy: PersistedRtcPrefs =
+            serde_json::from_str("{}").expect("deserialize empty legacy prefs");
+        assert!((legacy.cue_sounds_volume - DEFAULT_CUE_SOUNDS_VOLUME).abs() < 1e-6);
+        assert!(legacy.cue_join_leave_enabled);
+        assert!(legacy.cue_mute_deafen_enabled);
+        assert!(legacy.cue_ringtone_enabled);
+
+        // Out-of-range cue_sounds_volume is clamped on load.
+        let dir = tempfile::tempdir().unwrap();
+        let raw_high = serde_json::json!({
+            "cue_sounds_volume": 2.5,
+            "cue_join_leave_enabled": false,
+            "cue_mute_deafen_enabled": true,
+            "cue_ringtone_enabled": false
+        });
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            serde_json::to_vec(&raw_high).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_rtc_prefs(dir.path());
+        assert!((loaded.cue_sounds_volume - 1.0).abs() < 1e-6);
+        assert!(!loaded.cue_join_leave_enabled);
+        assert!(loaded.cue_mute_deafen_enabled);
+        assert!(!loaded.cue_ringtone_enabled);
+
+        let raw_low = serde_json::json!({ "cue_sounds_volume": -0.5 });
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            serde_json::to_vec(&raw_low).unwrap(),
+        )
+        .unwrap();
+        let loaded_low = load_rtc_prefs(dir.path());
+        assert!((loaded_low.cue_sounds_volume - 0.0).abs() < 1e-6);
     }
 
     #[test]

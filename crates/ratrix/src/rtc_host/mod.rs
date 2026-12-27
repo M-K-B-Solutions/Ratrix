@@ -17,29 +17,32 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex as StdMutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ratrix_core::{
     LocalCallModerationUpdate, MatrixBackend, MatrixSdkBackend, RoomDraft, SplitMediaCache,
 };
 use ratrix_media::{
-    decode_soundboard_audio, start_platform_audio_device_watcher, AudioDeviceDirection,
-    AudioDeviceWatcherHandle, GlobalPttSession, HardwareCapabilities, PttEvent,
-    StaticHardwareProbe, SyntheticCaptureConfig, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
+    decode_soundboard_audio, sanitize_cue_sounds_volume, start_platform_audio_device_watcher,
+    AudioChannels, AudioDeviceDirection, AudioDeviceWatcherHandle, CallCue,
+    CallCuePlaybackDecision, CallCueSettings, CallCueTracker, DecodedSoundClip, GlobalPttSession,
+    HardwareCapabilities, PttEvent, RawAudioFrame, StaticHardwareProbe, SyntheticCaptureConfig,
+    CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
 };
 use ratrix_rtc::{
     create_rtc_bridge, probe_livekit_runtime_encoders, run_rtc_actor, sender_audio_key,
     validate_mic_input_gain, validate_soundboard_volume, AudioDeviceSelection, AudioTrackRole,
-    CpalAudioDevice, LiveKitTransport, MatrixSdkSignalling, NoopPttBackend, ReqwestJwtExchanger,
-    RtcActorOptions, RtcCommand, RtcError, RtcEvent, RtcRoomModerationEvent, RtcUiBridge,
-    SoundboardPlaybackHandle, SoundboardReverseTap, VoiceGate, VoiceInputMode,
+    CpalAudioDevice, LiveKitTransport, LocalAudioDevice, MatrixSdkSignalling, NoopPttBackend,
+    ReqwestJwtExchanger, RtcActorOptions, RtcCommand, RtcError, RtcEvent, RtcRoomModerationEvent,
+    RtcUiBridge, SoundboardPlaybackHandle, SoundboardReverseTap, VoiceGate, VoiceInputMode,
     DEFAULT_MIC_INPUT_GAIN,
 };
 use ratrix_ui::{
-    create_rtc_view_bridge, create_ui_video_slot, rtc_bridge::UiAudioStreamKind, RtcViewBridge,
-    RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiCallConnectionState, UiMicMeter,
-    UiPttConfig, UiRtcState, UiVideoFrameSender, UiVoiceInputMode,
+    create_rtc_view_bridge, create_ui_video_slot,
+    rtc_bridge::{UiAudioStreamKind, UiCallCuePreview},
+    RtcViewBridge, RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiCallConnectionState,
+    UiMicMeter, UiPttConfig, UiRtcState, UiVideoFrameSender, UiVoiceInputMode,
 };
 use tokio::{
     sync::{mpsc, oneshot, Semaphore},
@@ -136,6 +139,7 @@ pub fn start_rtc_host(
     draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
     tray_watch_rx: tokio::sync::watch::Receiver<bool>,
     call_mod_rx: flume::Receiver<LocalCallModerationUpdate>,
+    ringtone_settings_tx: tokio::sync::watch::Sender<(f32, bool)>,
 ) -> (RtcViewBridge, UiRtcState, JoinHandle<()>) {
     // P01 T1-1: the libwebrtc runtime encoder probe (CUDA/NVENC/VA-API) is deferred to the first
     // call/screenshare/encoder-settings use; startup only logs the OS hardware probe result.
@@ -181,6 +185,10 @@ pub fn start_rtc_host(
         soundboard_master_volume: validate_soundboard_volume(prefs.soundboard_master_volume)
             .unwrap_or(DEFAULT_SOUNDBOARD_MASTER_VOLUME),
         soundboard_muted_users: prefs.soundboard_muted_users.clone(),
+        cue_sounds_volume: sanitize_cue_sounds_volume(prefs.cue_sounds_volume),
+        cue_join_leave_enabled: prefs.cue_join_leave_enabled,
+        cue_mute_deafen_enabled: prefs.cue_mute_deafen_enabled,
+        cue_ringtone_enabled: prefs.cue_ringtone_enabled,
         ..Default::default()
     };
     if let Some(trigger) = prefs
@@ -206,6 +214,7 @@ pub fn start_rtc_host(
         draft_watch_rx,
         tray_watch_rx,
         call_mod_rx,
+        ringtone_settings_tx,
     ));
 
     (view_bridge, initial_ui_state, handle)
@@ -225,6 +234,7 @@ async fn run_rtc_host_loop(
     mut draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
     mut tray_watch_rx: tokio::sync::watch::Receiver<bool>,
     call_mod_rx: flume::Receiver<LocalCallModerationUpdate>,
+    ringtone_settings_tx: tokio::sync::watch::Sender<(f32, bool)>,
 ) {
     let (rtc_bridge, rtc_endpoints) = create_rtc_bridge();
     let selection = Arc::new(StdMutex::new(CaptureSelectionState::default()));
@@ -327,6 +337,8 @@ async fn run_rtc_host_loop(
     let mut tray_watch_closed = false;
     let mut call_mod_rx_closed = false;
     let mut cached_room_power_levels: HashMap<String, (i64, i64, i64)> = HashMap::new();
+    let mut cue_tracker = CallCueTracker::new();
+    let mut active_one_shot_cue: Option<ActiveOneShotCue> = None;
 
     let mut audio_device_watch_state = AudioDeviceWatchState::from_devices(
         &hardware_caps.audio_inputs,
@@ -493,11 +505,23 @@ async fn run_rtc_host_loop(
                             volume_prefs_dirty = false;
                             volume_prefs_flush_deadline = None;
                         }
+                        let leave_cue = cue_tracker.on_local_disconnected(
+                            ui_state.deafened,
+                            &cue_settings_from_prefs(&prefs),
+                        );
                         clear_portal_restore_token(&selection);
                         clear_synthetic_capture(&selection);
                         clear_discovered_targets(&selection);
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
+                        if let Some(decision) = leave_cue {
+                            spawn_one_shot_cues(
+                                &mut active_one_shot_cue,
+                                Arc::clone(&audio_selection),
+                                vec![decision.cue.as_decoded_clip()],
+                                decision.gain,
+                            );
+                        }
                         abort_all_video_forwarders(&mut video_forwarders);
                         abort_local_preview_forwarder(
                             &mut local_preview_forwarder,
@@ -512,9 +536,35 @@ async fn run_rtc_host_loop(
                         rtc_bridge.send(RtcCommand::SetMicMuted(muted));
                     }
                     RtcViewCommand::SetDeafened(deafened) => {
-                        ui_state.deafened = deafened;
-                        soundboard_slot.set_deafened(deafened);
-                        rtc_bridge.send(RtcCommand::SetDeafened(deafened));
+                        let changed = ui_state.deafened != deafened;
+                        let in_call =
+                            matches!(ui_state.connection, UiCallConnectionState::Connected);
+                        let deaf_cue = if changed && in_call {
+                            CallCueTracker::on_local_deafened_changed(
+                                deafened,
+                                &cue_settings_from_prefs(&prefs),
+                            )
+                        } else {
+                            None
+                        };
+                        if deafened {
+                            // DeafenOn plays right before muting output (with bypass_deafen=true
+                            // so it completes cleanly).
+                            if let Some(decision) = deaf_cue {
+                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                            }
+                            ui_state.deafened = true;
+                            soundboard_slot.set_deafened(true);
+                            rtc_bridge.send(RtcCommand::SetDeafened(true));
+                        } else {
+                            ui_state.deafened = false;
+                            soundboard_slot.set_deafened(false);
+                            rtc_bridge.send(RtcCommand::SetDeafened(false));
+                            // DeafenOff plays right after unmuting output.
+                            if let Some(decision) = deaf_cue {
+                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                            }
+                        }
                     }
                     RtcViewCommand::SetVoiceProfile(profile) => {
                         let core_profile = to_voice_profile(profile);
@@ -738,6 +788,80 @@ async fn run_rtc_host_loop(
                         }
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
+                    RtcViewCommand::SetCueSoundsVolume(volume) => {
+                        let clamped = sanitize_cue_sounds_volume(volume);
+                        prefs.cue_sounds_volume = clamped;
+                        ui_state.cue_sounds_volume = clamped;
+                        let _ = ringtone_settings_tx.send((clamped, prefs.cue_ringtone_enabled));
+                        volume_prefs_dirty = true;
+                        volume_prefs_flush_deadline = Some(
+                            tokio::time::Instant::now()
+                                + std::time::Duration::from_millis(VOLUME_PREFS_DEBOUNCE_MS),
+                        );
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetCueJoinLeaveEnabled(enabled) => {
+                        prefs.cue_join_leave_enabled = enabled;
+                        ui_state.cue_join_leave_enabled = enabled;
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting cue_join_leave_enabled");
+                        }
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetCueMuteDeafenEnabled(enabled) => {
+                        prefs.cue_mute_deafen_enabled = enabled;
+                        ui_state.cue_mute_deafen_enabled = enabled;
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting cue_mute_deafen_enabled");
+                        }
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetCueRingtoneEnabled(enabled) => {
+                        prefs.cue_ringtone_enabled = enabled;
+                        ui_state.cue_ringtone_enabled = enabled;
+                        let _ = ringtone_settings_tx.send((prefs.cue_sounds_volume, enabled));
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting cue_ringtone_enabled");
+                        }
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::PreviewCallCue(preview) => {
+                        let gain = sanitize_cue_sounds_volume(prefs.cue_sounds_volume);
+                        if gain > 0.0 {
+                            let in_call = matches!(
+                                ui_state.connection,
+                                UiCallConnectionState::Connected
+                            );
+                            if in_call {
+                                let clip = match preview {
+                                    UiCallCuePreview::JoinLeave => CallCue::UserJoin.as_decoded_clip(),
+                                    UiCallCuePreview::MuteUnmute => CallCue::MicUnmute.as_decoded_clip(),
+                                    UiCallCuePreview::Ringtone => CallCue::RingIncoming.preview_clip(),
+                                };
+                                play_in_call_cue_clip(clip, gain, true, &mut soundboard_slot, &sb_open_tx);
+                            } else {
+                                let clips = match preview {
+                                    UiCallCuePreview::JoinLeave => vec![
+                                        CallCue::UserJoin.as_decoded_clip(),
+                                        CallCue::UserLeave.as_decoded_clip(),
+                                    ],
+                                    UiCallCuePreview::MuteUnmute => vec![
+                                        CallCue::MicMute.as_decoded_clip(),
+                                        CallCue::MicUnmute.as_decoded_clip(),
+                                    ],
+                                    UiCallCuePreview::Ringtone => {
+                                        vec![CallCue::RingIncoming.preview_clip()]
+                                    }
+                                };
+                                spawn_one_shot_cues(
+                                    &mut active_one_shot_cue,
+                                    Arc::clone(&audio_selection),
+                                    clips,
+                                    gain,
+                                );
+                            }
+                        }
+                    }
                     RtcViewCommand::RefreshAudioDevices => {
                         refresh_audio_devices(&mut hardware_caps, &mut ui_state).await;
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
@@ -769,6 +893,14 @@ async fn run_rtc_host_loop(
                         ui_state.last_vad_auto_sensitivity = true;
                         ui_state.ptt_config = UiPttConfig::default();
                         ui_state.soundboard_master_volume = prefs.soundboard_master_volume;
+                        ui_state.cue_sounds_volume = prefs.cue_sounds_volume;
+                        ui_state.cue_join_leave_enabled = prefs.cue_join_leave_enabled;
+                        ui_state.cue_mute_deafen_enabled = prefs.cue_mute_deafen_enabled;
+                        ui_state.cue_ringtone_enabled = prefs.cue_ringtone_enabled;
+                        let _ = ringtone_settings_tx.send((
+                            prefs.cue_sounds_volume,
+                            prefs.cue_ringtone_enabled,
+                        ));
 
                         soundboard_slot.set_master_volume(prefs.soundboard_master_volume);
                         if soundboard_slot.update_output_device(None).await {
@@ -1080,6 +1212,7 @@ async fn run_rtc_host_loop(
                             flush_volume_prefs_blocking(&store_dir, &prefs).await;
                         }
                         clear_synthetic_capture(&selection);
+                        stop_one_shot_cue(&mut active_one_shot_cue).await;
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
                         if let Some(mut watcher) = audio_device_watcher.take() {
@@ -1103,6 +1236,9 @@ async fn run_rtc_host_loop(
                         let was_active = ui_state.connection.is_active();
                         let was_connected =
                             matches!(ui_state.connection, UiCallConnectionState::Connected);
+                        let was_mic_muted = ui_state.mic_muted;
+                        let was_deafened = ui_state.deafened;
+                        let was_ptt_pressed = ui_state.ptt_pressed;
                         merge_core_rtc_state(
                             &mut ui_state,
                             &core_state,
@@ -1112,6 +1248,7 @@ async fn run_rtc_host_loop(
                         );
                         let is_connected =
                             matches!(ui_state.connection, UiCallConnectionState::Connected);
+                        let cue_settings = cue_settings_from_prefs(&prefs);
                         if is_connected && !was_connected {
                             sync_host_ptt_session(
                                 prefs.voice_input_mode,
@@ -1120,14 +1257,62 @@ async fn run_rtc_host_loop(
                                 &mut ptt_session,
                             )
                             .await;
+                            if let Some(decision) = cue_tracker.on_local_connected(
+                                Instant::now(),
+                                ui_state.deafened,
+                                &cue_settings,
+                            ) {
+                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                            }
+                        } else if is_connected && was_connected {
+                            if ui_state.deafened != was_deafened {
+                                if let Some(decision) = CallCueTracker::on_local_deafened_changed(
+                                    ui_state.deafened,
+                                    &cue_settings,
+                                ) {
+                                    play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                }
+                            } else if ui_state.mic_muted != was_mic_muted {
+                                if let Some(decision) = CallCueTracker::on_local_mic_muted_changed(
+                                    ui_state.mic_muted,
+                                    &cue_settings,
+                                ) {
+                                    play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                }
+                            } else if matches!(
+                                ui_state.voice_input_mode,
+                                UiVoiceInputMode::PushToTalk { .. }
+                            ) && !ui_state.mic_muted
+                                && ui_state.ptt_pressed != was_ptt_pressed
+                            {
+                                if let Some(decision) = CallCueTracker::on_local_mic_muted_changed(
+                                    !ui_state.ptt_pressed,
+                                    &cue_settings,
+                                ) {
+                                    play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                                }
+                            }
                         }
 
-                        // SoundboardPlaybackHandle stays unopened until the first clip plays.
+                        // SoundboardPlaybackHandle stays unopened until the first clip or cue plays.
                         // Keep latest deafened/volume state synced even while Unopened.
                         soundboard_slot.set_deafened(ui_state.deafened);
                         soundboard_slot.set_master_volume(ui_state.soundboard_master_volume);
                         if (was_connected && !is_connected) || !ui_state.connection.is_active() {
+                            let leave_cue = if was_connected && !is_connected {
+                                cue_tracker.on_local_disconnected(ui_state.deafened, &cue_settings)
+                            } else {
+                                None
+                            };
                             soundboard_slot.reset().await;
+                            if let Some(decision) = leave_cue {
+                                spawn_one_shot_cues(
+                                    &mut active_one_shot_cue,
+                                    Arc::clone(&audio_selection),
+                                    vec![decision.cue.as_decoded_clip()],
+                                    decision.gain,
+                                );
+                            }
                         }
 
                         if was_active && !ui_state.connection.is_active() {
@@ -1395,6 +1580,27 @@ async fn run_rtc_host_loop(
                             %reason,
                             "Rejected incoming soundboard packet"
                         );
+                    }
+                    RtcEvent::ParticipantJoined { participant_id: _ } => {
+                        if matches!(ui_state.connection, UiCallConnectionState::Connected) {
+                            if let Some(decision) = cue_tracker.on_remote_participant_joined(
+                                Instant::now(),
+                                ui_state.deafened,
+                                &cue_settings_from_prefs(&prefs),
+                            ) {
+                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                            }
+                        }
+                    }
+                    RtcEvent::ParticipantLeft { participant_id: _ } => {
+                        if matches!(ui_state.connection, UiCallConnectionState::Connected) {
+                            if let Some(decision) = cue_tracker.on_remote_participant_left(
+                                ui_state.deafened,
+                                &cue_settings_from_prefs(&prefs),
+                            ) {
+                                play_in_call_cue(decision, &mut soundboard_slot, &sb_open_tx);
+                            }
+                        }
                     }
                     RtcEvent::CallNotice { room_id, message } => {
                         ui_state.call_notice = Some(message.clone());
@@ -1702,4 +1908,146 @@ pub(super) fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[inline]
+fn cue_settings_from_prefs(prefs: &PersistedRtcPrefs) -> CallCueSettings {
+    CallCueSettings {
+        volume: sanitize_cue_sounds_volume(prefs.cue_sounds_volume),
+        join_leave_enabled: prefs.cue_join_leave_enabled,
+        mute_deafen_enabled: prefs.cue_mute_deafen_enabled,
+        ringtone_enabled: prefs.cue_ringtone_enabled,
+    }
+}
+
+fn play_in_call_cue(
+    decision: CallCuePlaybackDecision,
+    soundboard_slot: &mut LazySoundboardSlot<SoundboardPlaybackHandle>,
+    sb_open_tx: &mpsc::Sender<(u64, Result<SoundboardPlaybackHandle, RtcError>)>,
+) {
+    play_in_call_cue_clip(
+        decision.cue.as_decoded_clip(),
+        decision.gain,
+        decision.bypass_deafen,
+        soundboard_slot,
+        sb_open_tx,
+    );
+}
+
+fn play_in_call_cue_clip(
+    clip: Arc<DecodedSoundClip>,
+    gain: f32,
+    bypass_deafen: bool,
+    soundboard_slot: &mut LazySoundboardSlot<SoundboardPlaybackHandle>,
+    sb_open_tx: &mpsc::Sender<(u64, Result<SoundboardPlaybackHandle, RtcError>)>,
+) {
+    if let Some(mut dead) = soundboard_slot.reset_if_dead() {
+        tokio::spawn(async move {
+            dead.stop_async().await;
+        });
+    }
+    if soundboard_slot.needs_open() {
+        spawn_soundboard_open(soundboard_slot, sb_open_tx);
+    }
+    soundboard_slot.enqueue_or_play_cue(clip, gain, bypass_deafen);
+}
+
+struct ActiveOneShotCue {
+    stop: Arc<AtomicBool>,
+    join: JoinHandle<()>,
+}
+
+async fn stop_one_shot_cue(slot: &mut Option<ActiveOneShotCue>) {
+    if let Some(active) = slot.take() {
+        active.stop.store(true, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_millis(500), active.join).await;
+    }
+}
+
+fn spawn_one_shot_cues(
+    slot: &mut Option<ActiveOneShotCue>,
+    audio_selection: Arc<StdMutex<AudioDeviceSelection>>,
+    clips: Vec<Arc<DecodedSoundClip>>,
+    gain: f32,
+) {
+    if let Some(prev) = slot.take() {
+        prev.stop.store(true, Ordering::Release);
+        prev.join.abort();
+    }
+    let clamped_gain = sanitize_cue_sounds_volume(gain);
+    if clips.is_empty() || clamped_gain <= 0.0 {
+        return;
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_task = Arc::clone(&stop);
+    let join = tokio::spawn(async move {
+        let device = CpalAudioDevice::with_selection(audio_selection);
+        let mut session = match device.start_playback_output().await {
+            Ok(session) => session,
+            Err(err) => {
+                tracing::debug!(%err, "One-shot cue audio output unavailable");
+                return;
+            }
+        };
+
+        const CHUNK_FRAMES_48K: usize = 960; // 20 ms
+        const PAIR_GAP_CHUNKS: usize = 7; // 140 ms between preview pair cues
+        let mut ticker = tokio::time::interval(Duration::from_millis(20));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+
+        let mut cursor_global_frames: u64 = 0;
+        for (clip_idx, clip) in clips.iter().enumerate() {
+            if stop_task.load(Ordering::Acquire) {
+                break;
+            }
+            if clip_idx > 0 {
+                for _ in 0..PAIR_GAP_CHUNKS {
+                    if stop_task.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let silence = vec![0.0_f32; CHUNK_FRAMES_48K * 2];
+                    let ts_us = (cursor_global_frames * 1_000_000)
+                        / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+                    if let Ok(frame) =
+                        RawAudioFrame::new_48khz(AudioChannels::Stereo, silence, ts_us)
+                    {
+                        let _ = session.frames.send_drop_oldest(frame);
+                    }
+                    cursor_global_frames =
+                        cursor_global_frames.saturating_add(CHUNK_FRAMES_48K as u64);
+                    ticker.tick().await;
+                }
+            }
+
+            let src = &clip.samples_48k_stereo;
+            let total_frames = src.len() / 2;
+            let mut offset_frames = 0usize;
+            while offset_frames < total_frames && !stop_task.load(Ordering::Acquire) {
+                let take = CHUNK_FRAMES_48K.min(total_frames - offset_frames);
+                let mut chunk = vec![0.0_f32; CHUNK_FRAMES_48K * 2];
+                for i in 0..(take * 2) {
+                    chunk[i] = src[offset_frames * 2 + i] * clamped_gain;
+                }
+                let ts_us =
+                    (cursor_global_frames * 1_000_000) / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+                if let Ok(frame) = RawAudioFrame::new_48khz(AudioChannels::Stereo, chunk, ts_us) {
+                    if session.frames.send_drop_oldest(frame).is_err() {
+                        break;
+                    }
+                }
+                offset_frames += take;
+                cursor_global_frames = cursor_global_frames.saturating_add(CHUNK_FRAMES_48K as u64);
+                ticker.tick().await;
+            }
+        }
+
+        if !stop_task.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        session.stop().await;
+    });
+
+    *slot = Some(ActiveOneShotCue { stop, join });
 }

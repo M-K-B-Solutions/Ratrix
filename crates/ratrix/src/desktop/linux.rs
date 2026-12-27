@@ -103,6 +103,7 @@ impl Tray for RatrixLinuxTray {
 
 pub fn start_linux_host(
     bg_runtime: &tokio::runtime::Runtime,
+    ringtone_settings: tokio::sync::watch::Receiver<(f32, bool)>,
 ) -> (
     DesktopBridge,
     Option<ForegroundTrayInit>,
@@ -173,7 +174,8 @@ pub fn start_linux_host(
             None
         };
 
-        let mut media_host = DesktopMediaHost::new(endpoints.evt_tx.clone());
+        let mut media_host =
+            DesktopMediaHost::with_ringtone_settings(endpoints.evt_tx.clone(), ringtone_settings);
 
         while let Ok(cmd) = endpoints.cmd_rx.recv_async().await {
             match cmd {

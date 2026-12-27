@@ -1310,12 +1310,12 @@ async fn v031_stage_collapse_fullscreen_resize_call_members_msc4075_and_ringtone
     assert!(call_state.expire_incoming_call_if_needed(now_ms + 60_000));
     assert!(call_state.incoming_call.is_none());
 
-    // 4e. Synthesized dual-tone ringtone chunk cadence & DesktopMediaHost teardown over NullAudioDevice.
-    let on_chunk = synthesize_ringtone_chunk(RingtoneKind::Incoming, 24_000, 960);
-    let off_chunk = synthesize_ringtone_chunk(RingtoneKind::Incoming, 48_000, 960);
+    // 4e. Synthesized harmonic ringtone chunk cadence & DesktopMediaHost teardown over NullAudioDevice.
+    let on_chunk = synthesize_ringtone_chunk(RingtoneKind::Incoming, 12_000, 960);
+    let off_chunk = synthesize_ringtone_chunk(RingtoneKind::Incoming, 60_000, 960);
     assert_eq!(on_chunk.len(), 960 * 2);
     assert!(on_chunk.iter().any(|&s| s.abs() > 0.01));
-    assert!(off_chunk.iter().all(|&s| s == 0.0));
+    assert!(off_chunk.iter().all(|&s| s.abs() < 1e-4));
 
     let (_desktop_bridge, desktop_endpoints) = create_desktop_bridge(false);
     let mut media_host = DesktopMediaHost::new(desktop_endpoints.evt_tx);

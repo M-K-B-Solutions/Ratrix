@@ -101,11 +101,17 @@ impl Default for SoundboardPeakLimiter {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ActiveVoiceKind {
+    Soundboard { sender_key: u64 },
+    LocalCue { gain: f32, bypass_deafen: bool },
+}
+
 #[derive(Clone)]
 struct ActiveSoundVoice {
     clip: Arc<DecodedSoundClip>,
     cursor_sample: usize,
-    sender_key: u64,
+    kind: ActiveVoiceKind,
     seq: u64,
 }
 
@@ -150,10 +156,44 @@ impl SoundboardMixerEngine {
         let new_voice = ActiveSoundVoice {
             clip,
             cursor_sample: 0,
-            sender_key,
+            kind: ActiveVoiceKind::Soundboard { sender_key },
             seq,
         };
+        self.insert_voice(new_voice)
+    }
 
+    /// Triggers a local UI/call cue clip with an explicit `gain` (`0.0..=1.0`) and
+    /// `bypass_deafen` flag (for local mute/unmute/deafen feedback).
+    pub fn trigger_local_cue(
+        &mut self,
+        clip: Arc<DecodedSoundClip>,
+        gain: f32,
+        bypass_deafen: bool,
+    ) -> Option<Arc<DecodedSoundClip>> {
+        let clamped_gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if clip.samples_48k_stereo.len() < 2 || clamped_gain <= 0.0 {
+            return Some(clip);
+        }
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let new_voice = ActiveSoundVoice {
+            clip,
+            cursor_sample: 0,
+            kind: ActiveVoiceKind::LocalCue {
+                gain: clamped_gain,
+                bypass_deafen,
+            },
+            seq,
+        };
+        self.insert_voice(new_voice)
+    }
+
+    fn insert_voice(&mut self, new_voice: ActiveSoundVoice) -> Option<Arc<DecodedSoundClip>> {
         if let Some(slot) = self.voices.iter_mut().find(|v| v.is_none()) {
             *slot = Some(new_voice);
             return None;
@@ -183,7 +223,9 @@ impl SoundboardMixerEngine {
         mut on_finished: impl FnMut(Arc<DecodedSoundClip>),
     ) {
         for slot in &mut self.voices {
-            if slot.as_ref().is_some_and(|v| v.sender_key == sender_key) {
+            if slot.as_ref().is_some_and(|v| {
+                matches!(v.kind, ActiveVoiceKind::Soundboard { sender_key: k } if k == sender_key)
+            }) {
                 if let Some(removed) = slot.take() {
                     on_finished(removed.clip);
                 }
@@ -225,27 +267,41 @@ impl SoundboardMixerEngine {
             return 0;
         }
 
-        let gain = if deafened || !master_volume.is_finite() {
+        let sb_gain = if deafened || !master_volume.is_finite() {
             0.0
         } else {
             master_volume.clamp(0.0, 1.0)
         };
 
-        let mut active_before = 0usize;
+        let mut any_audible = false;
         for slot in &mut self.voices {
             let Some(voice) = slot.as_mut() else {
                 continue;
             };
-            active_before += 1;
+
+            let voice_gain = match voice.kind {
+                ActiveVoiceKind::Soundboard { .. } => sb_gain,
+                ActiveVoiceKind::LocalCue {
+                    gain,
+                    bypass_deafen,
+                } => {
+                    if deafened && !bypass_deafen {
+                        0.0
+                    } else {
+                        gain
+                    }
+                }
+            };
 
             let src = &voice.clip.samples_48k_stereo;
             let available = src.len().saturating_sub(voice.cursor_sample) & !1;
             let count = aligned_len.min(available);
 
-            if gain > 0.0 && count > 0 {
+            if voice_gain > 0.0 && count > 0 {
+                any_audible = true;
                 let slice = &src[voice.cursor_sample..voice.cursor_sample + count];
                 for (dst, &s) in out[..count].iter_mut().zip(slice.iter()) {
-                    *dst += s * gain;
+                    *dst += s * voice_gain;
                 }
             }
             voice.cursor_sample += count;
@@ -257,7 +313,7 @@ impl SoundboardMixerEngine {
             }
         }
 
-        if gain > 0.0 && active_before > 0 {
+        if any_audible {
             self.limiter.process_stereo_interleaved_in_place(out);
         }
 
@@ -490,5 +546,33 @@ mod tests {
         assert!((captured[1] - (-0.5)).abs() < 1e-5);
         assert_eq!(captured[2], 0.0);
         assert_eq!(captured[3], 0.0);
+    }
+
+    #[test]
+    fn local_cue_bypass_deafen_plays_while_deafened_and_respects_cue_gain() {
+        let mut mixer = SoundboardMixerEngine::new();
+        let clip = Arc::new(DecodedSoundClip {
+            samples_48k_stereo: Arc::from(vec![0.4_f32; 64]),
+            duration_ms: 1,
+        });
+
+        // bypass_deafen = true plays even when deafened == true and soundboard master_volume == 0.0.
+        assert!(mixer
+            .trigger_local_cue(Arc::clone(&clip), 0.5, true)
+            .is_none());
+        let mut out = vec![0.0_f32; 64];
+        let mut recycled = Vec::new();
+        mixer.render_stereo_48k(&mut out, 0.0, true, |c| recycled.push(c));
+        assert!(out.iter().all(|&s| (s - 0.2).abs() < 1e-5));
+        assert_eq!(recycled.len(), 1);
+
+        // bypass_deafen = false is silenced when deafened == true.
+        assert!(mixer
+            .trigger_local_cue(Arc::clone(&clip), 0.5, false)
+            .is_none());
+        out.fill(0.0);
+        mixer.render_stereo_48k(&mut out, 1.0, true, |c| recycled.push(c));
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(recycled.len(), 2);
     }
 }

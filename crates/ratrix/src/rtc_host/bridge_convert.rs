@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use ratrix_media::{
-    EncoderBackend, EncoderCapability, GpuClass, GpuInfo, GpuVendor, HardwareCapabilities,
-    VideoCodec,
+    sanitize_cue_sounds_volume, EncoderBackend, EncoderCapability, GpuClass, GpuInfo, GpuVendor,
+    HardwareCapabilities, VideoCodec,
 };
 use ratrix_rtc::{
     validate_mic_input_gain, CallConnectionState, CallE2eeStatus, CallTelemetry, FrameRatePreset,
@@ -70,6 +70,10 @@ pub(super) fn merge_core_rtc_state(
     ui.mic_input_gain = validate_mic_input_gain(prefs.mic_input_gain);
     ui.soundboard_master_volume = core.soundboard_master_volume;
     ui.soundboard_muted_users = core.soundboard_muted_users.clone();
+    ui.cue_sounds_volume = sanitize_cue_sounds_volume(prefs.cue_sounds_volume);
+    ui.cue_join_leave_enabled = prefs.cue_join_leave_enabled;
+    ui.cue_mute_deafen_enabled = prefs.cue_mute_deafen_enabled;
+    ui.cue_ringtone_enabled = prefs.cue_ringtone_enabled;
     ui.call_notice = core.call_notice.clone();
     ui.mic_unavailable_warning = core.mic_unavailable_warning.clone();
     ui.pending_takeover_prompt =

@@ -101,6 +101,7 @@ impl DecodedClipLru {
 
 pub(super) trait SoundboardOutputBackend: Send + 'static {
     fn play_clip(&self, clip: Arc<DecodedSoundClip>, sender_key: u64);
+    fn play_cue(&self, _clip: Arc<DecodedSoundClip>, _gain: f32, _bypass_deafen: bool) {}
     fn mute_sender_now(&self, sender_key: u64);
     fn stop_all(&self);
     fn set_master_volume(&self, volume: f32);
@@ -114,6 +115,10 @@ pub(super) trait SoundboardOutputBackend: Send + 'static {
 impl SoundboardOutputBackend for SoundboardPlaybackHandle {
     fn play_clip(&self, clip: Arc<DecodedSoundClip>, sender_key: u64) {
         SoundboardPlaybackHandle::play_clip(self, clip, sender_key);
+    }
+
+    fn play_cue(&self, clip: Arc<DecodedSoundClip>, gain: f32, bypass_deafen: bool) {
+        SoundboardPlaybackHandle::play_cue(self, clip, gain, bypass_deafen);
     }
 
     fn mute_sender_now(&self, sender_key: u64) {
@@ -141,11 +146,20 @@ impl SoundboardOutputBackend for SoundboardPlaybackHandle {
     }
 }
 
+enum PendingSoundboardItem {
+    Clip(DecodedPlayJob),
+    Cue {
+        clip: Arc<DecodedSoundClip>,
+        gain: f32,
+        bypass_deafen: bool,
+    },
+}
+
 enum LazySoundboardState<H> {
     Unopened,
     Opening {
         generation: u64,
-        pending: VecDeque<DecodedPlayJob>,
+        pending: VecDeque<PendingSoundboardItem>,
     },
     Ready(H),
 }
@@ -248,7 +262,31 @@ impl<H: SoundboardOutputBackend> LazySoundboardSlot<H> {
                 while pending.len() >= MAX_PENDING_SOUNDBOARD_CLIPS {
                     pending.pop_front();
                 }
-                pending.push_back(job);
+                pending.push_back(PendingSoundboardItem::Clip(job));
+            }
+            LazySoundboardState::Unopened => {}
+        }
+    }
+
+    pub(super) fn enqueue_or_play_cue(
+        &mut self,
+        clip: Arc<DecodedSoundClip>,
+        gain: f32,
+        bypass_deafen: bool,
+    ) {
+        match &mut self.state {
+            LazySoundboardState::Ready(sb) => {
+                sb.play_cue(clip, gain, bypass_deafen);
+            }
+            LazySoundboardState::Opening { pending, .. } => {
+                while pending.len() >= MAX_PENDING_SOUNDBOARD_CLIPS {
+                    pending.pop_front();
+                }
+                pending.push_back(PendingSoundboardItem::Cue {
+                    clip,
+                    gain,
+                    bypass_deafen,
+                });
             }
             LazySoundboardState::Unopened => {}
         }
@@ -262,7 +300,12 @@ impl<H: SoundboardOutputBackend> LazySoundboardSlot<H> {
                 }
             }
             LazySoundboardState::Opening { pending, .. } => {
-                pending.retain(|job| job.is_local || job.sender_user_id != user_id);
+                pending.retain(|item| match item {
+                    PendingSoundboardItem::Clip(job) => {
+                        job.is_local || job.sender_user_id != user_id
+                    }
+                    PendingSoundboardItem::Cue { .. } => true,
+                });
             }
             LazySoundboardState::Unopened => {}
         }
@@ -304,17 +347,28 @@ impl<H: SoundboardOutputBackend> LazySoundboardSlot<H> {
             Ok(handle) => {
                 handle.set_deafened(self.deafened);
                 handle.set_master_volume(self.master_volume);
-                for job in pending {
-                    if job.is_local || !muted_users.contains(&job.sender_user_id) {
-                        trigger_soundboard_clip(
-                            &handle,
-                            job.clip,
-                            &job.sender_user_id,
-                            &job.sender_participant_id,
-                            &job.shortcode,
-                            job.is_local,
-                            evt_tx,
-                        );
+                for item in pending {
+                    match item {
+                        PendingSoundboardItem::Clip(job) => {
+                            if job.is_local || !muted_users.contains(&job.sender_user_id) {
+                                trigger_soundboard_clip(
+                                    &handle,
+                                    job.clip,
+                                    &job.sender_user_id,
+                                    &job.sender_participant_id,
+                                    &job.shortcode,
+                                    job.is_local,
+                                    evt_tx,
+                                );
+                            }
+                        }
+                        PendingSoundboardItem::Cue {
+                            clip,
+                            gain,
+                            bypass_deafen,
+                        } => {
+                            handle.play_cue(clip, gain, bypass_deafen);
+                        }
                     }
                 }
                 self.state = LazySoundboardState::Ready(handle);

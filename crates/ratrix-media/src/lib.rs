@@ -8,6 +8,7 @@ compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
 pub mod audio;
 pub mod audio_watch;
+pub mod call_cues;
 mod capture_fps_gate;
 pub mod channel;
 pub mod error;
@@ -40,6 +41,10 @@ pub use audio::{
 pub use audio_watch::{
     AudioDeviceChangeEvent, AudioDeviceChangeKind, AudioDeviceEventDebouncer,
     AudioDeviceWatcherHandle, AUDIO_DEVICE_DEBOUNCE_WINDOW, AUDIO_DEVICE_WATCH_CHANNEL_CAPACITY,
+};
+pub use call_cues::{
+    sanitize_cue_sounds_volume, CallCue, CallCuePlaybackDecision, CallCueSettings, CallCueTracker,
+    CALL_CUE_JOIN_BURST_SUPPRESSION, DEFAULT_CUE_SOUNDS_VOLUME,
 };
 pub use channel::{
     frame_channel, try_frame_channel, ChannelClosed, FrameChannelMetrics, FrameReceiver,

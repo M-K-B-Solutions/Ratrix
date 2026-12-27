@@ -2698,6 +2698,10 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                 }
             }
 
+            let is_new_remote = state.local_participant_id.as_deref()
+                != Some(participant_id.as_str())
+                && !state.participants.contains_key(&participant_id);
+            let joined_pid = participant_id.clone();
             let out = state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
                 participant_id,
                 user_id,
@@ -2709,6 +2713,13 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             }
             sync_mixer_gains(state, shared_mixer);
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
+            if is_new_remote {
+                let _ = evt_tx
+                    .send_async(RtcEvent::ParticipantJoined {
+                        participant_id: joined_pid,
+                    })
+                    .await;
+            }
             refresh_e2ee_status(state, rt, evt_tx).await;
             false
         }
@@ -2744,12 +2755,22 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                 .remove(&participant_id)
                 .unwrap_or_default();
             let had_active_video = !orphaned_video_tracks.is_empty();
+            let was_present_remote = state.local_participant_id.as_deref()
+                != Some(participant_id.as_str())
+                && state.participants.contains_key(&participant_id);
             let out =
                 state.reduce_internal_event(RtcInternalEvent::RemoteParticipantDisconnected {
                     participant_id: participant_id.clone(),
                 });
             sync_mixer_gains(state, shared_mixer);
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
+            if was_present_remote {
+                let _ = evt_tx
+                    .send_async(RtcEvent::ParticipantLeft {
+                        participant_id: participant_id.clone(),
+                    })
+                    .await;
+            }
             refresh_e2ee_status(state, rt, evt_tx).await;
             for track_id in orphaned_video_tracks {
                 tracing::debug!(

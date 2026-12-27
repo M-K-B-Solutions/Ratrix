@@ -218,6 +218,14 @@ pub enum RtcEvent {
         sender_participant_id: Option<String>,
         reason: String,
     },
+    /// Authoritative remote participant joined the active SFU call.
+    ParticipantJoined {
+        participant_id: String,
+    },
+    /// Authoritative remote participant left the active SFU call.
+    ParticipantLeft {
+        participant_id: String,
+    },
     CallNotice {
         room_id: String,
         message: String,
@@ -280,6 +288,14 @@ impl std::fmt::Debug for RtcEvent {
                 .debug_struct("SoundboardPacketRejected")
                 .field("sender_participant_id", sender_participant_id)
                 .field("reason", reason)
+                .finish(),
+            Self::ParticipantJoined { participant_id } => f
+                .debug_struct("ParticipantJoined")
+                .field("participant_id", participant_id)
+                .finish(),
+            Self::ParticipantLeft { participant_id } => f
+                .debug_struct("ParticipantLeft")
+                .field("participant_id", participant_id)
                 .finish(),
             Self::CallNotice { room_id, message } => f
                 .debug_struct("CallNotice")

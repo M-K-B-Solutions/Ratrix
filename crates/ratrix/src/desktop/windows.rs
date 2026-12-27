@@ -86,6 +86,7 @@ fn build_tray_icon(has_unread: bool) -> Result<Icon, tray_icon::BadIcon> {
 pub fn start_windows_host(
     bg_runtime: &tokio::runtime::Runtime,
     use_registered_aumid: bool,
+    ringtone_settings: tokio::sync::watch::Receiver<(f32, bool)>,
 ) -> (
     DesktopBridge,
     Option<ForegroundTrayInit>,
@@ -185,7 +186,8 @@ pub fn start_windows_host(
 
     let evt_tx_media = endpoints.evt_tx.clone();
     let cmd_handle = bg_runtime.spawn(async move {
-        let mut media_host = DesktopMediaHost::new(evt_tx_media);
+        let mut media_host =
+            DesktopMediaHost::with_ringtone_settings(evt_tx_media, ringtone_settings);
         while let Ok(cmd) = endpoints.cmd_rx.recv_async().await {
             match cmd {
                 // Tooltip, unread-dot, and dynamic primary menu item updates are applied
