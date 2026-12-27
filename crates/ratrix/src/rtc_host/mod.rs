@@ -26,7 +26,7 @@ use ratrix_core::{
 use ratrix_media::{
     decode_soundboard_audio, start_platform_audio_device_watcher, AudioDeviceDirection,
     AudioDeviceWatcherHandle, GlobalPttSession, HardwareCapabilities, PttEvent,
-    StaticHardwareProbe, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
+    StaticHardwareProbe, SyntheticCaptureConfig, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
 };
 use ratrix_rtc::{
     create_rtc_bridge, probe_livekit_runtime_encoders, run_rtc_actor, sender_audio_key,
@@ -55,9 +55,10 @@ use audio_and_ptt::{
 };
 use capture_host::{
     apply_selection_from_config, clear_discovered_targets, clear_portal_restore_token,
-    ensure_runtime_encoders_reconciled, needs_lazy_target_discovery, refresh_targets,
-    view_command_needs_runtime_encoders, CaptureSelectionState, LazyRuntimeEncoders,
-    PlatformScreenshareProvider, RuntimeEncoderReconcileCtx,
+    clear_synthetic_capture, ensure_runtime_encoders_reconciled, needs_lazy_target_discovery,
+    refresh_targets, set_synthetic_capture, view_command_needs_runtime_encoders,
+    CaptureSelectionState, LazyRuntimeEncoders, PlatformScreenshareProvider,
+    RuntimeEncoderReconcileCtx,
 };
 use soundboard::{
     spawn_soundboard_open, DecodedClipLru, DecodedPlayJob, LazySoundboardSlot,
@@ -493,6 +494,7 @@ async fn run_rtc_host_loop(
                             volume_prefs_flush_deadline = None;
                         }
                         clear_portal_restore_token(&selection);
+                        clear_synthetic_capture(&selection);
                         clear_discovered_targets(&selection);
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
@@ -813,14 +815,36 @@ async fn run_rtc_host_loop(
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
                         clear_portal_restore_token(&selection);
+                        clear_synthetic_capture(&selection);
                         apply_selection_from_config(&selection, &cfg);
                         rtc_bridge.send(RtcCommand::StartScreenshare(to_screenshare_config(&cfg)));
+                    }
+                    RtcViewCommand::StartSyntheticScreenshare {
+                        config,
+                        width,
+                        height,
+                        fps,
+                    } => {
+                        clear_portal_restore_token(&selection);
+                        set_synthetic_capture(
+                            &selection,
+                            SyntheticCaptureConfig {
+                                width,
+                                height,
+                                fps,
+                                ..Default::default()
+                            },
+                        );
+                        rtc_bridge.send(RtcCommand::StartScreenshare(to_screenshare_config(
+                            &config,
+                        )));
                     }
                     RtcViewCommand::UpdateScreenshare(cfg) => {
                         if needs_lazy_target_discovery(&selection) {
                             refresh_targets(&selection, &mut ui_state).await;
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
+                        clear_synthetic_capture(&selection);
                         let same_capture_target = lock_unpoisoned(&selection).capture_target_id
                             == cfg.selected_capture_target_id;
                         apply_selection_from_config(&selection, &cfg);
@@ -830,6 +854,7 @@ async fn run_rtc_host_loop(
                     RtcViewCommand::StopScreenshare => {
                         tracing::info!("RTC host dispatching StopScreenshare");
                         clear_portal_restore_token(&selection);
+                        clear_synthetic_capture(&selection);
                         abort_local_preview_forwarder(
                             &mut local_preview_forwarder,
                             Some(&endpoints.evt_tx),
@@ -1054,6 +1079,7 @@ async fn run_rtc_host_loop(
                         if volume_prefs_dirty {
                             flush_volume_prefs_blocking(&store_dir, &prefs).await;
                         }
+                        clear_synthetic_capture(&selection);
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
                         if let Some(mut watcher) = audio_device_watcher.take() {
@@ -1108,6 +1134,7 @@ async fn run_rtc_host_loop(
                             idle_mic_loopback_enabled.store(false, Ordering::Release);
                             ui_state.mic_test_loopback = false;
                             ui_state.local_testing_mic = false;
+                            clear_synthetic_capture(&selection);
                             clear_discovered_targets(&selection);
                             soundboard_lru.clear();
                             abort_all_video_forwarders(&mut video_forwarders);

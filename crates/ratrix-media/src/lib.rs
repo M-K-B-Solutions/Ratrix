@@ -16,6 +16,7 @@ pub mod hardware;
 pub mod screenshare_audio;
 pub mod soundboard_decode;
 pub mod soundboard_mixer;
+pub mod synthetic_capture;
 pub mod traits;
 pub mod voice_note;
 
@@ -77,6 +78,10 @@ pub use soundboard_mixer::{
     FixedStereoOutputResampler, SoundboardMixerEngine, SoundboardPeakLimiter,
     DEFAULT_SOUNDBOARD_MASTER_VOLUME, MAX_SOUNDBOARD_POLYPHONY, SOUNDBOARD_LIMITER_CEILING_DBFS,
     SOUNDBOARD_LIMITER_CEILING_LINEAR, SOUNDBOARD_LIMITER_RELEASE_MS,
+};
+pub use synthetic_capture::{
+    SyntheticCaptureConfig, SyntheticScreenCapture, DEFAULT_SYNTHETIC_FPS,
+    DEFAULT_SYNTHETIC_HEIGHT, DEFAULT_SYNTHETIC_WIDTH,
 };
 pub use traits::{
     AppAudioCaptureRequest, AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor,

@@ -22,6 +22,7 @@
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
 mod desktop;
+mod perf_control;
 mod prefs;
 mod rtc_host;
 mod session_store;
@@ -352,6 +353,11 @@ fn main() {
         start_desktop_host(&bg_runtime, install_method.uses_registered_windows_aumid());
     let (initial_update_status, update_bridge, post_exit_update_slot, updater_handle) =
         start_updater_host(&bg_runtime, store_dir, auto_check_updates, install_method);
+    let (perf_control_rx, perf_control_handle) =
+        match perf_control::start_perf_control_poller_from_env(&bg_runtime) {
+            Some((rx, handle)) => (Some(rx), Some(handle)),
+            None => (None, None),
+        };
 
     tracing::info!("Launching foreground GPUI shell (Layout A default)");
     ratrix_ui::shell::run_app_with_updater(
@@ -389,6 +395,7 @@ fn main() {
             #[cfg(not(target_os = "linux"))]
             activation_token_sink: None,
             perf_state_sink: build_perf_state_sink_from_env(),
+            perf_control_rx,
             ..Default::default()
         },
         Some(initial_update_status),
@@ -412,8 +419,11 @@ fn main() {
     drop(rtc_cmd_tx);
     drop(desktop_cmd_tx);
 
-    // Never let a slow background update check (curl) block process exit.
+    // Never let a slow background update check (curl) or perf control poller block process exit.
     updater_handle.abort();
+    if let Some(handle) = perf_control_handle {
+        handle.abort();
+    }
 
     let shutdown_start = std::time::Instant::now();
     let pre_core_deadline = shutdown_start + SHUTDOWN_PRE_CORE_BUDGET;
@@ -531,6 +541,8 @@ mod tests {
 
     #[test]
     fn perf_state_sink_appends_valid_jsonl_and_ignores_unwritable_path() {
+        use std::borrow::Cow;
+
         use ratrix_ui::{PerfStateSnapshot, PERF_STATE_SCHEMA_V};
 
         let unique = format!(
@@ -550,9 +562,9 @@ mod tests {
             schema_v: PERF_STATE_SCHEMA_V,
             ts_ms: 1000,
             pid: 99,
-            auth: "logged_out",
-            sync: "offline",
-            call: "idle",
+            auth: Cow::Borrowed("logged_out"),
+            sync: Cow::Borrowed("offline"),
+            call: Cow::Borrowed("idle"),
             active_room_encrypted: false,
             local_share_active: false,
             local_share_res: None,
@@ -564,12 +576,14 @@ mod tests {
             remote_audio_subscribed_count: 0,
             fullscreen: false,
             popout_active: false,
+            in_tray: false,
             shutting_down: false,
         };
         let mut second = first.clone();
         second.ts_ms = 2000;
-        second.auth = "logged_in";
-        second.sync = "syncing";
+        second.auth = Cow::Borrowed("logged_in");
+        second.sync = Cow::Borrowed("syncing");
+        second.in_tray = true;
 
         sink(&first);
         sink(&second);
@@ -578,8 +592,10 @@ mod tests {
         let lines: Vec<&str> = contents.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"auth\":\"logged_out\""));
+        assert!(lines[0].contains("\"in_tray\":false"));
         assert!(lines[1].contains("\"auth\":\"logged_in\""));
         assert!(lines[1].contains("\"sync\":\"syncing\""));
+        assert!(lines[1].contains("\"in_tray\":true"));
 
         // Passing a directory path fails cleanly without panicking.
         assert!(build_perf_state_sink_for_path(dir.clone()).is_none());

@@ -7243,6 +7243,8 @@ dependencies = [
  "ratrix-core",
  "ratrix-theme",
  "raw-window-handle",
+ "serde",
+ "serde_json",
  "tracing",
  "unicode-segmentation",
  "yuv",

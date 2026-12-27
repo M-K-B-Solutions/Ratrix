@@ -19,6 +19,7 @@ pub mod lightbox;
 pub mod media_assets;
 pub mod mention_autocomplete;
 pub mod modals;
+pub mod perf_control;
 pub mod perf_state;
 pub mod quick_jump;
 mod repaint_gate;
@@ -42,6 +43,10 @@ pub use foreground_tray::{
     TrayVisual, TrayVisualDelta,
 };
 pub use modals::settings_modal::SettingsTab;
+pub use perf_control::{
+    parse_perf_control_line, PerfControlCommand, DEFAULT_PERF_SCREENSHARE_FPS,
+    DEFAULT_PERF_SCREENSHARE_HEIGHT, DEFAULT_PERF_SCREENSHARE_WIDTH, PERF_CONTROL_CHANNEL_CAPACITY,
+};
 pub use perf_state::{PerfStateSinkFn, PerfStateSnapshot, PERF_STATE_SCHEMA_V};
 pub use rtc_bridge::{
     create_rtc_view_bridge, create_ui_video_slot, RtcViewBridge, RtcViewCommand, RtcViewEvent,

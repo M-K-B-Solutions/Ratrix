@@ -1076,6 +1076,7 @@ fn main() {
         window_always_on_top_fn: None,
         activation_token_sink: None,
         perf_state_sink: None,
+        perf_control_rx: None,
     };
 
     let session_bootstrap = SessionBootstrapInfo {

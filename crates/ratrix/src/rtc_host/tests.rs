@@ -1214,3 +1214,69 @@ fn voice_profile_sync_updates_audio_selection_aec_enabled() {
     sync_audio_selection_voice_profile(&sel, VoiceProfile::StudioPure);
     assert!(!lock_unpoisoned(&sel).aec_enabled);
 }
+
+#[tokio::test]
+async fn platform_screenshare_provider_uses_synthetic_capture_when_armed_and_stops_cleanly() {
+    use ratrix_rtc::{
+        FrameRatePreset, ResolutionPreset, ResolvedScreensharePlan, ScreenshareCaptureProvider,
+        ScreenshareConfig,
+    };
+
+    assert!(view_command_needs_runtime_encoders(
+        &RtcViewCommand::StartSyntheticScreenshare {
+            config: UiScreenshareConfig::default(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        }
+    ));
+
+    let selection = Arc::new(StdMutex::new(CaptureSelectionState::default()));
+    set_synthetic_capture(
+        &selection,
+        SyntheticCaptureConfig {
+            width: 320,
+            height: 180,
+            fps: 60,
+            queue_capacity: 4,
+        },
+    );
+    let provider = PlatformScreenshareProvider::new(Arc::clone(&selection));
+
+    let plan = ResolvedScreensharePlan {
+        config: ScreenshareConfig {
+            resolution: ResolutionPreset::P1080,
+            fps: FrameRatePreset::Fps60,
+            include_system_audio: false,
+            ..Default::default()
+        },
+        selected_encoder: ratrix_media::software_fallback_encoder(),
+        fallback_reason: None,
+    };
+
+    let mut streams = provider
+        .start_capture(&plan)
+        .await
+        .expect("synthetic capture start");
+    assert!(
+        lock_unpoisoned(&selection).synthetic_capture.is_none(),
+        "synthetic capture override must be consumed once on start"
+    );
+
+    let f0 = tokio::time::timeout(std::time::Duration::from_secs(2), streams.video.recv())
+        .await
+        .expect("first synthetic frame")
+        .expect("frame present");
+    let f1 = tokio::time::timeout(std::time::Duration::from_secs(2), streams.video.recv())
+        .await
+        .expect("second synthetic frame")
+        .expect("frame present");
+    assert_eq!(f0.format(), PixelFormat::Bgra);
+    assert_eq!(f0.width(), 320);
+    assert_eq!(f0.height(), 180);
+    assert_ne!(f0.as_bytes(), f1.as_bytes());
+
+    if let Some(mut stopper) = streams.stopper.take() {
+        stopper.stop_async().await;
+    }
+}

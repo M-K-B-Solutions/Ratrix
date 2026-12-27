@@ -1654,6 +1654,22 @@ impl RatrixShell {
                     "User action dispatched"
                 );
             }
+            RtcViewCommand::StartSyntheticScreenshare {
+                config,
+                width,
+                height,
+                fps,
+            } => {
+                tracing::debug!(
+                    action = "StartSyntheticScreenshare",
+                    codec = ?config.codec,
+                    resolution = ?config.resolution,
+                    width,
+                    height,
+                    fps,
+                    "Perf automation action dispatched"
+                );
+            }
             RtcViewCommand::StopScreenshare => {
                 tracing::debug!(action = "StopScreenshare", "User action dispatched");
             }

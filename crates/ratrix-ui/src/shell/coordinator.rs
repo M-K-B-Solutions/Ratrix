@@ -11,7 +11,7 @@ use gpui::{
     prelude::*, px, size, App, AsyncApp, Bounds, Context, Global, KeyBinding, Pixels, QuitMode,
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId, WindowOptions, WindowVisibility,
 };
-use ratrix_core::{AppState, AuthState, CoreCommand, CoreEvent, UiBridge};
+use ratrix_core::{AppState, AuthState, CoreCommand, CoreEvent, SecretString, UiBridge};
 
 use crate::{
     components::text_input::bind_text_input_keys,
@@ -22,15 +22,17 @@ use crate::{
     },
     foreground_tray::{ForegroundTraySlot, TrayUpdate},
     modals::settings_modal::SettingsTab,
+    perf_control::PerfControlCommand,
     perf_state::{build_perf_state_snapshot, PerfStateEmitter, PerfStateSinkFn},
     rtc_bridge::{
-        is_local_preview_stream_key, local_preview_stream_key, RtcViewBridge, RtcViewCommand,
-        RtcViewEvent, UiMicMeter, UiRtcState, UiVideoFrameReceiver,
+        is_local_preview_stream_key, local_preview_stream_key, recommended_bitrate_bps,
+        RtcViewBridge, RtcViewCommand, RtcViewEvent, UiFrameRatePreset, UiMicMeter,
+        UiResolutionPreset, UiRtcState, UiScreenshareConfig, UiVideoCodec, UiVideoFrameReceiver,
     },
     viewport_report::RemoteViewportAggregator,
     views::{
-        call_stage::ScreenshareAudioWarningState,
-        login_view::{is_allowed_browser_url, SessionBootstrapInfo},
+        call_stage::{CallStageOverride, ScreenshareAudioWarningState},
+        login_view::{is_allowed_browser_url, validate_login_form_detailed, SessionBootstrapInfo},
         stream_popout::{
             format_popout_window_title, resolve_always_on_top_support,
             should_show_popout_placeholder, StreamPopoutView, WindowAlwaysOnTopFn,
@@ -319,6 +321,9 @@ pub(super) struct ForegroundCoordinator {
     pub(super) active_ringtone: Option<RingtoneKind>,
     pub(super) active_window: Option<WindowHandle<RatrixShell>>,
     pub(super) main_window_visible: bool,
+    pub(super) in_tray: bool,
+    pub(super) pending_perf_select_room: Option<String>,
+    pub(super) pending_perf_join_call_room: Option<String>,
     pub(super) popout_window: Option<WindowHandle<StreamPopoutView>>,
     pub(super) popped_out_stream_key: Option<(String, String)>,
     pub(super) preferred_active_video_stream: Option<(String, String)>,
@@ -362,6 +367,7 @@ pub struct ShellLaunchOptions {
     pub window_always_on_top_fn: Option<WindowAlwaysOnTopFn>,
     pub activation_token_sink: Option<ActivationTokenSinkFn>,
     pub perf_state_sink: Option<PerfStateSinkFn>,
+    pub perf_control_rx: Option<flume::Receiver<PerfControlCommand>>,
 }
 
 impl Default for ShellLaunchOptions {
@@ -377,6 +383,7 @@ impl Default for ShellLaunchOptions {
             window_always_on_top_fn: None,
             activation_token_sink: None,
             perf_state_sink: None,
+            perf_control_rx: None,
         }
     }
 }
@@ -427,6 +434,7 @@ impl ForegroundCoordinator {
         let rtc = &self.latest_rtc_state;
         let fullscreen = self.stage_fullscreen;
         let popout_active = self.popped_out_stream_key.is_some();
+        let in_tray = self.in_tray;
         let shutting_down = self.quitting;
         let _ = self.perf_state_emitter.maybe_emit(|| {
             build_perf_state_snapshot(
@@ -437,6 +445,7 @@ impl ForegroundCoordinator {
                 remote_video_attached_count,
                 fullscreen,
                 popout_active,
+                in_tray,
                 shutting_down,
             )
         });
@@ -725,8 +734,405 @@ pub(super) fn hide_main_window_to_tray(cx: &mut App) {
         let coord = cx.global_mut::<ForegroundCoordinator>();
         coord.active_window = None;
         coord.main_window_visible = false;
+        coord.in_tray = true;
         coord.publish_tray_state();
         coord.maybe_emit_perf_state();
+    }
+}
+
+/// Shared graceful quit handler for both `DesktopEvent::QuitRequested` and `PerfControlCommand::Quit`.
+pub(super) fn handle_quit_requested(cx: &mut App) {
+    let _ = close_popout_window_internally(cx);
+    let active_window = cx
+        .try_global::<ForegroundCoordinator>()
+        .and_then(|coord| coord.active_window);
+    if let Some(handle) = active_window {
+        let _ = handle.update(cx, |shell, window, cx| {
+            shell.flush_main_room_draft();
+            shell.cancel_main_room_draft();
+            shell.clear_gpu_resources(Some(window), cx);
+        });
+    }
+    dispatch_app_quit_shutdown(cx);
+}
+
+fn build_perf_screenshare_config(
+    width: u32,
+    height: u32,
+    fps: u32,
+    rtc: &UiRtcState,
+) -> UiScreenshareConfig {
+    let resolution = if width <= 1280 && height <= 720 {
+        UiResolutionPreset::P720
+    } else if width <= 1920 && height <= 1080 {
+        UiResolutionPreset::P1080
+    } else if width <= 2560 && height <= 1440 {
+        UiResolutionPreset::P1440
+    } else {
+        UiResolutionPreset::Native
+    };
+    let fps_preset = if fps <= 15 {
+        UiFrameRatePreset::Fps15
+    } else if fps <= 30 {
+        UiFrameRatePreset::Fps30
+    } else {
+        UiFrameRatePreset::Fps60
+    };
+    let codec = rtc
+        .graphics_prefs
+        .default_screenshare_codec
+        .filter(|&c| rtc.hardware.is_codec_selectable(c))
+        .or_else(|| {
+            rtc.hardware
+                .is_codec_selectable(UiVideoCodec::H264)
+                .then_some(UiVideoCodec::H264)
+        })
+        .or_else(|| rtc.hardware.selectable_codecs().into_iter().next())
+        .unwrap_or(UiVideoCodec::H264);
+
+    UiScreenshareConfig {
+        codec,
+        resolution,
+        fps: fps_preset,
+        max_bitrate_bps: recommended_bitrate_bps(resolution, fps_preset),
+        simulcast: false,
+        preferred_backend: rtc.graphics_prefs.default_encoder_backend,
+        include_system_audio: false,
+        selected_capture_target_id: None,
+        selected_audio_target_id: None,
+    }
+}
+
+fn dispatch_perf_join_call(room_id: String, cx: &mut App) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    let (active_window, ui_bridge, rtc_bridge, needs_select) = {
+        let coord = cx.global::<ForegroundCoordinator>();
+        (
+            coord.active_window,
+            coord.ui_bridge.clone(),
+            coord.rtc_bridge.clone(),
+            coord.latest_state.active_room_id != room_id,
+        )
+    };
+    if needs_select {
+        ui_bridge.send(CoreCommand::SelectRoom(room_id.clone()));
+    }
+    if let Some(handle) = active_window {
+        let room_for_shell = room_id.clone();
+        let updated = handle.update(cx, |shell, _window, cx| {
+            shell.join_call_in_room(room_for_shell);
+            cx.notify();
+        });
+        if updated.is_ok() {
+            return;
+        }
+    }
+    rtc_bridge.send(RtcViewCommand::JoinCall { room_id });
+}
+
+fn flush_pending_perf_room_actions(cx: &mut App) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    let (select_ready, join_ready, ui_bridge) = {
+        let coord = cx.global_mut::<ForegroundCoordinator>();
+        let select_ready = coord
+            .pending_perf_select_room
+            .as_deref()
+            .is_some_and(|rid| coord.latest_state.rooms.iter().any(|r| r.id == rid))
+            .then(|| coord.pending_perf_select_room.take())
+            .flatten();
+        let join_ready = coord
+            .pending_perf_join_call_room
+            .as_deref()
+            .is_some_and(|rid| coord.latest_state.rooms.iter().any(|r| r.id == rid))
+            .then(|| coord.pending_perf_join_call_room.take())
+            .flatten();
+        (select_ready, join_ready, coord.ui_bridge.clone())
+    };
+    if let Some(room_id) = select_ready {
+        ui_bridge.send(CoreCommand::SelectRoom(room_id));
+    }
+    if let Some(room_id) = join_ready {
+        dispatch_perf_join_call(room_id, cx);
+    }
+}
+
+fn handle_perf_control_command(cmd: PerfControlCommand, cx: &mut App) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    match cmd {
+        PerfControlCommand::Login {
+            homeserver_url,
+            username,
+            password,
+        } => {
+            let validated =
+                match validate_login_form_detailed(&homeserver_url, &username, &password, None) {
+                    Ok(v) => v,
+                    Err((field, err)) => {
+                        tracing::warn!(
+                            ?field,
+                            %err,
+                            "Ignoring invalid perf control login command"
+                        );
+                        return;
+                    }
+                };
+            let (bootstrap, ui_bridge) = {
+                let coord = cx.global::<ForegroundCoordinator>();
+                (coord.session_bootstrap.clone(), coord.ui_bridge.clone())
+            };
+            let store_dir = bootstrap.store_dir.clone();
+            let resolver = Arc::clone(&bootstrap.resolve_or_create_passphrase);
+            let keyring_available = bootstrap.keyring_available;
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |_cx: &mut AsyncApp| {
+                let passphrase = if keyring_available {
+                    match bg.spawn(async move { resolver() }).await {
+                        Ok(pw) => pw,
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                "OS keyring unavailable during perf control login; using ephemeral session store passphrase"
+                            );
+                            format!("ratrix-perf-ephemeral-{}", std::process::id())
+                        }
+                    }
+                } else {
+                    tracing::info!(
+                        "OS keyring unavailable in perf automation environment; using ephemeral session store passphrase"
+                    );
+                    format!("ratrix-perf-ephemeral-{}", std::process::id())
+                };
+                ui_bridge.send(CoreCommand::Login {
+                    homeserver_url: validated.homeserver_url,
+                    username: validated.username,
+                    password: validated.password,
+                    store_dir,
+                    store_passphrase: SecretString::new(passphrase),
+                });
+            })
+            .detach();
+        }
+        PerfControlCommand::SelectRoom { room_id } => {
+            let room_id = room_id.trim().to_owned();
+            if room_id.is_empty() {
+                tracing::warn!("Ignoring perf control select_room with empty room_id");
+                return;
+            }
+            let (already_synced, ui_bridge) = {
+                let coord = cx.global_mut::<ForegroundCoordinator>();
+                let synced = coord.latest_state.rooms.iter().any(|r| r.id == room_id);
+                if !synced {
+                    coord.pending_perf_select_room = Some(room_id.clone());
+                } else {
+                    coord.pending_perf_select_room = None;
+                }
+                (synced, coord.ui_bridge.clone())
+            };
+            if already_synced {
+                ui_bridge.send(CoreCommand::SelectRoom(room_id));
+            }
+        }
+        PerfControlCommand::JoinCall { room_id } => {
+            let room_id = room_id.trim().to_owned();
+            if room_id.is_empty() {
+                tracing::warn!("Ignoring perf control join_call with empty room_id");
+                return;
+            }
+            let already_synced = {
+                let coord = cx.global_mut::<ForegroundCoordinator>();
+                let synced = coord.latest_state.rooms.iter().any(|r| r.id == room_id);
+                if !synced {
+                    coord.pending_perf_join_call_room = Some(room_id.clone());
+                } else {
+                    coord.pending_perf_join_call_room = None;
+                }
+                synced
+            };
+            if already_synced {
+                dispatch_perf_join_call(room_id, cx);
+            }
+        }
+        PerfControlCommand::LeaveCall => {
+            let active_window = cx.global::<ForegroundCoordinator>().active_window;
+            if let Some(handle) = active_window {
+                let updated = handle.update(cx, |shell, window, cx| {
+                    shell.disconnect_call(window, cx);
+                });
+                if updated.is_ok() {
+                    return;
+                }
+            }
+            let _ = close_popout_window_internally(cx);
+            let coord = cx.global_mut::<ForegroundCoordinator>();
+            coord.outgoing_ringing_room_id = None;
+            coord.screenshare_audio_warning.dismiss();
+            coord.rtc_bridge.send(RtcViewCommand::LeaveCall);
+            sync_coordinator_ringtone(coord);
+        }
+        PerfControlCommand::StartScreenshare {
+            width,
+            height,
+            fps,
+            synthetic,
+        } => {
+            let (rtc_bridge, config) = {
+                let coord = cx.global::<ForegroundCoordinator>();
+                (
+                    coord.rtc_bridge.clone(),
+                    build_perf_screenshare_config(width, height, fps, &coord.latest_rtc_state),
+                )
+            };
+            if synthetic {
+                rtc_bridge.send(RtcViewCommand::StartSyntheticScreenshare {
+                    config,
+                    width,
+                    height,
+                    fps,
+                });
+            } else {
+                rtc_bridge.send(RtcViewCommand::StartScreenshare(config));
+            }
+        }
+        PerfControlCommand::StopScreenshare => {
+            cx.global::<ForegroundCoordinator>()
+                .rtc_bridge
+                .send(RtcViewCommand::StopScreenshare);
+        }
+        PerfControlCommand::WatchRemoteStream => {
+            let (target, active_window, rtc_bridge) = {
+                let coord = cx.global::<ForegroundCoordinator>();
+                let preferred = coord
+                    .latest_rtc_state
+                    .participants
+                    .values()
+                    .find(|p| p.has_screenshare_video && !p.screenshare_video_subscribed)
+                    .or_else(|| {
+                        coord
+                            .latest_rtc_state
+                            .participants
+                            .values()
+                            .find(|p| p.has_screenshare_video)
+                    })
+                    .and_then(|p| {
+                        p.published_video_track_id()
+                            .map(|tid| (p.participant_id.clone(), tid.to_owned()))
+                    });
+                (preferred, coord.active_window, coord.rtc_bridge.clone())
+            };
+            let Some((pid, tid)) = target else {
+                tracing::warn!(
+                    "Perf control watch_remote_stream: no remote screenshare video stream published"
+                );
+                return;
+            };
+            if let Some(handle) = active_window {
+                let pid_for_shell = pid.clone();
+                let tid_for_shell = tid.clone();
+                let updated = handle.update(cx, |shell, window, cx| {
+                    shell.call_stage_override = CallStageOverride::Expanded;
+                    let key = (pid_for_shell.clone(), tid_for_shell.clone());
+                    if shell.available_video_streams.contains(&key) {
+                        shell.active_video_stream = Some(key);
+                        shell.sync_video_viewport_visibility(window, cx);
+                    }
+                    shell.set_remote_video_watching(pid_for_shell, tid_for_shell, true, window, cx);
+                    cx.notify();
+                });
+                if updated.is_ok() {
+                    return;
+                }
+            }
+            rtc_bridge.send(RtcViewCommand::SetRemoteScreenshareWatching {
+                participant_id: pid,
+                video_track_id: tid,
+                subscribed: true,
+            });
+        }
+        PerfControlCommand::StopWatchingRemoteStream => {
+            let (target, popped_out, active_window) = {
+                let coord = cx.global::<ForegroundCoordinator>();
+                let from_popout = coord
+                    .popped_out_stream_key
+                    .as_ref()
+                    .filter(|k| !is_local_preview_stream_key(k))
+                    .cloned();
+                let from_attached = coord
+                    .attached_video_streams
+                    .keys()
+                    .find(|k| !is_local_preview_stream_key(k))
+                    .cloned();
+                let from_participant = coord
+                    .latest_rtc_state
+                    .participants
+                    .values()
+                    .find(|p| p.is_watching_screenshare_video())
+                    .and_then(|p| {
+                        p.published_video_track_id()
+                            .map(|tid| (p.participant_id.clone(), tid.to_owned()))
+                    });
+                let key = from_popout.or(from_attached).or(from_participant);
+                let is_popout = key.is_some() && coord.popped_out_stream_key == key;
+                (key, is_popout, coord.active_window)
+            };
+            let Some((pid, tid)) = target else {
+                tracing::debug!(
+                    "Perf control stop_watching_remote_stream: no watched remote stream active"
+                );
+                return;
+            };
+            if popped_out {
+                stop_watching_popout_stream(Some((pid, tid)), cx);
+                return;
+            }
+            if let Some(handle) = active_window {
+                let pid_for_shell = pid.clone();
+                let tid_for_shell = tid.clone();
+                let updated = handle.update(cx, |shell, window, cx| {
+                    shell.set_remote_video_watching(
+                        pid_for_shell,
+                        tid_for_shell,
+                        false,
+                        window,
+                        cx,
+                    );
+                });
+                if updated.is_ok() {
+                    return;
+                }
+                unsubscribe_remote_stream_without_main(pid, tid, true, cx);
+                return;
+            }
+            unsubscribe_remote_stream_without_main(pid, tid, false, cx);
+        }
+        PerfControlCommand::HideToTray => {
+            if !cx.global::<ForegroundCoordinator>().can_hide_to_tray() {
+                tracing::warn!(
+                    minimize_to_tray = cx
+                        .global::<ForegroundCoordinator>()
+                        .latest_state
+                        .system
+                        .minimize_to_tray_on_close,
+                    tray_available = cx
+                        .global::<ForegroundCoordinator>()
+                        .desktop_bridge
+                        .tray_available,
+                    "Perf control hide_to_tray skipped because hide-to-tray is unavailable"
+                );
+            }
+            hide_main_window_to_tray(cx);
+        }
+        PerfControlCommand::ShowFromTray => {
+            open_or_focus_main_window(cx, None);
+        }
+        PerfControlCommand::Quit => {
+            handle_quit_requested(cx);
+        }
     }
 }
 
@@ -995,10 +1401,13 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             }
         });
         if updated.is_ok() {
-            if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
+            if cx.has_global::<ForegroundCoordinator>() {
+                let coord = cx.global_mut::<ForegroundCoordinator>();
+                coord.in_tray = false;
                 coord
                     .rtc_bridge
                     .send(RtcViewCommand::SetTrayVideoPaused(false));
+                coord.maybe_emit_perf_state();
             }
             return;
         }
@@ -1240,6 +1649,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
                         .rtc_bridge
                         .send(RtcViewCommand::SetTrayVideoPaused(false));
                     coord.main_window_visible = true;
+                    coord.in_tray = false;
                     coord.publish_tray_state();
                     coord.maybe_emit_perf_state();
                 }
@@ -1386,6 +1796,7 @@ pub fn run_app_with_updater(
         let desktop_evt_rx = desktop_bridge.evt_rx.clone();
         let rtc_evt_rx = rtc_bridge.evt_rx.clone();
         let update_evt_rx = update_bridge.as_ref().map(|b| b.evt_rx.clone());
+        let perf_control_rx = options.perf_control_rx;
 
         let mut initial_viewport_aggregator = RemoteViewportAggregator::default();
         let now_init = Instant::now();
@@ -1405,6 +1816,9 @@ pub fn run_app_with_updater(
             active_ringtone: None,
             active_window: None,
             main_window_visible: false,
+            in_tray: false,
+            pending_perf_select_room: None,
+            pending_perf_join_call_room: None,
             popout_window: None,
             popped_out_stream_key: None,
             preferred_active_video_stream: None,
@@ -1550,6 +1964,7 @@ pub fn run_app_with_updater(
                                     shell.apply_state_snapshot(next_state, window, cx);
                                 });
                             }
+                            flush_pending_perf_room_actions(cx);
                         });
                     }
                     CoreEvent::AttachmentDownloaded {
@@ -2070,18 +2485,7 @@ pub fn run_app_with_updater(
                         hide_main_window_to_tray(cx);
                     }
                     DesktopEvent::QuitRequested => {
-                        let _ = close_popout_window_internally(cx);
-                        let active_window = cx
-                            .try_global::<ForegroundCoordinator>()
-                            .and_then(|coord| coord.active_window);
-                        if let Some(handle) = active_window {
-                            let _ = handle.update(cx, |shell, window, cx| {
-                                shell.flush_main_room_draft();
-                                shell.cancel_main_room_draft();
-                                shell.clear_gpu_resources(Some(window), cx);
-                            });
-                        }
-                        dispatch_app_quit_shutdown(cx);
+                        handle_quit_requested(cx);
                     }
                     DesktopEvent::AttachmentSaved { filename, .. } => {
                         let active_window = cx
@@ -2346,6 +2750,9 @@ pub fn run_app_with_updater(
                     coord.active_window = None;
                     coord.main_window_visible = false;
                     coord.stage_fullscreen = false;
+                    if plan.publish_tray_hidden || plan.enter_tray_idle {
+                        coord.in_tray = true;
+                    }
                     coord
                         .viewport_aggregator
                         .set_main_visibility(None, false, Instant::now());
@@ -2361,9 +2768,13 @@ pub fn run_app_with_updater(
                 }
                 if plan.publish_tray_hidden {
                     coord.main_window_visible = false;
+                    coord.in_tray = true;
                     coord.publish_tray_state();
                 }
-                if plan.clear_active_window || plan.clear_popped_out_stream_key {
+                if plan.clear_active_window
+                    || plan.clear_popped_out_stream_key
+                    || plan.publish_tray_hidden
+                {
                     coord.maybe_emit_perf_state();
                 }
                 (
@@ -2480,6 +2891,17 @@ pub fn run_app_with_updater(
             }
         })
         .detach();
+
+        if let Some(perf_control_rx) = perf_control_rx {
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                while let Ok(cmd) = perf_control_rx.recv_async().await {
+                    cx.update(|cx| {
+                        handle_perf_control_command(cmd, cx);
+                    });
+                }
+            })
+            .detach();
+        }
 
         open_or_focus_main_window(cx, None);
     });

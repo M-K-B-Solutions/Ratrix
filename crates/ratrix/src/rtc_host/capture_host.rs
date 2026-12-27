@@ -15,7 +15,8 @@ use ratrix_media::{
     PixelFormat, PlatformAppAudioCapture, PlatformScreenCapture, RawAudioFrame,
     ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource, ScreenCaptureTarget,
     ScreenshareAudioCapturer, ScreenshareAudioConfig, ScreenshareAudioHandle,
-    DEFAULT_AUDIO_QUEUE_CAPACITY, DEFAULT_VIDEO_QUEUE_CAPACITY,
+    SyntheticCaptureConfig, SyntheticScreenCapture, DEFAULT_AUDIO_QUEUE_CAPACITY,
+    DEFAULT_VIDEO_QUEUE_CAPACITY,
 };
 use ratrix_rtc::{
     reconcile_hardware_with_runtime_encoders, CapturedScreenshareAudio, ResolvedScreensharePlan,
@@ -40,8 +41,20 @@ pub(super) struct CaptureSelectionState {
     pub(super) audio_target_id: Option<String>,
     pub(super) restore_token: Option<String>,
     pub(super) reuse_restore_token_once: bool,
+    pub(super) synthetic_capture: Option<SyntheticCaptureConfig>,
     pub(super) capture_targets: Vec<CaptureTargetDescriptor>,
     pub(super) audio_targets: Vec<AppAudioTargetDescriptor>,
+}
+
+pub(super) fn clear_synthetic_capture(selection: &StdMutex<CaptureSelectionState>) {
+    lock_unpoisoned(selection).synthetic_capture = None;
+}
+
+pub(super) fn set_synthetic_capture(
+    selection: &StdMutex<CaptureSelectionState>,
+    cfg: SyntheticCaptureConfig,
+) {
+    lock_unpoisoned(selection).synthetic_capture = Some(cfg);
 }
 
 pub(super) fn clear_portal_restore_token(selection: &StdMutex<CaptureSelectionState>) {
@@ -182,50 +195,66 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
         &self,
         plan: &ResolvedScreensharePlan,
     ) -> Result<ratrix_rtc::CapturedScreenshareStreams, RtcError> {
-        let (target, restore_token) = self.resolve_video_target();
-        let had_restore_token = restore_token.is_some();
-        let video_req = ScreenCaptureRequest {
-            target: target.clone(),
-            cursor_mode: CursorMode::Embedded,
-            preferred_format: PixelFormat::Nv12,
-            target_fps: plan.config.fps.as_u32(),
-            restore_token,
-            persist_restore_token: true,
-            queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
-        };
+        let synthetic_cfg = lock_unpoisoned(&self.selection).synthetic_capture.take();
+        let mut video_sess = if let Some(syn_cfg) = synthetic_cfg {
+            tracing::info!(
+                width = syn_cfg.width,
+                height = syn_cfg.height,
+                fps = syn_cfg.fps,
+                "Starting opt-in synthetic BGRA screenshare capture"
+            );
+            SyntheticScreenCapture::start(syn_cfg).map_err(|err| {
+                RtcError::Transport(format!("synthetic capture start failed: {err}"))
+            })?
+        } else {
+            let (target, restore_token) = self.resolve_video_target();
+            let had_restore_token = restore_token.is_some();
+            let video_req = ScreenCaptureRequest {
+                target: target.clone(),
+                cursor_mode: CursorMode::Embedded,
+                preferred_format: PixelFormat::Nv12,
+                target_fps: plan.config.fps.as_u32(),
+                restore_token,
+                persist_restore_token: true,
+                queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
+            };
 
-        let mut video_sess = match self.screen_capture.start_capture(video_req).await {
-            Ok(sess) => sess,
-            Err(err) if had_restore_token && !matches!(err, MediaError::Cancelled) => {
-                tracing::warn!(
-                    %err,
-                    "Screen capture failed with cached portal restore_token; retrying with fresh picker"
-                );
-                clear_portal_restore_token(&self.selection);
-                let retry_req = ScreenCaptureRequest {
-                    target,
-                    cursor_mode: CursorMode::Embedded,
-                    preferred_format: PixelFormat::Nv12,
-                    target_fps: plan.config.fps.as_u32(),
-                    restore_token: None,
-                    persist_restore_token: true,
-                    queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
-                };
-                self.screen_capture
-                    .start_capture(retry_req)
-                    .await
-                    .map_err(|e| RtcError::Transport(format!("screen capture start failed: {e}")))?
-            }
-            Err(err) => {
-                return Err(RtcError::Transport(format!(
-                    "screen capture start failed: {err}"
-                )));
-            }
-        };
+            let sess = match self.screen_capture.start_capture(video_req).await {
+                Ok(sess) => sess,
+                Err(err) if had_restore_token && !matches!(err, MediaError::Cancelled) => {
+                    tracing::warn!(
+                        %err,
+                        "Screen capture failed with cached portal restore_token; retrying with fresh picker"
+                    );
+                    clear_portal_restore_token(&self.selection);
+                    let retry_req = ScreenCaptureRequest {
+                        target,
+                        cursor_mode: CursorMode::Embedded,
+                        preferred_format: PixelFormat::Nv12,
+                        target_fps: plan.config.fps.as_u32(),
+                        restore_token: None,
+                        persist_restore_token: true,
+                        queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
+                    };
+                    self.screen_capture
+                        .start_capture(retry_req)
+                        .await
+                        .map_err(|e| {
+                            RtcError::Transport(format!("screen capture start failed: {e}"))
+                        })?
+                }
+                Err(err) => {
+                    return Err(RtcError::Transport(format!(
+                        "screen capture start failed: {err}"
+                    )));
+                }
+            };
 
-        if let Some(tok) = video_sess.metadata().restore_token.clone() {
-            lock_unpoisoned(&self.selection).restore_token = Some(tok);
-        }
+            if let Some(tok) = sess.metadata().restore_token.clone() {
+                lock_unpoisoned(&self.selection).restore_token = Some(tok);
+            }
+            sess
+        };
 
         let Some(vrx) = video_sess.take_receiver() else {
             let _ = video_sess.stop().await;
@@ -380,6 +409,7 @@ pub(crate) fn view_command_needs_runtime_encoders(cmd: &RtcViewCommand) -> bool 
     matches!(
         cmd,
         RtcViewCommand::StartScreenshare(_)
+            | RtcViewCommand::StartSyntheticScreenshare { .. }
             | RtcViewCommand::UpdateScreenshare(_)
             | RtcViewCommand::RefreshCaptureTargets
             | RtcViewCommand::ProbeRuntimeEncoders

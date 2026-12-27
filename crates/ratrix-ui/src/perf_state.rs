@@ -1,15 +1,17 @@
-//! Opt-in, zero-dependency performance state telemetry types for `scripts/perf_baseline.py`.
+//! Opt-in performance state telemetry types for `scripts/perf_baseline.py`.
 //!
 //! `PerfStateSnapshot` mirrors the minimal phase-relevant fields from `AppState`, `UiRtcState`,
 //! and `ForegroundCoordinator`. `PerfStateEmitter` owns an optional host-provided sink callback
 //! (`PerfStateSinkFn`) plus the last emitted snapshot, comparing all fields except `ts_ms` so
 //! unchanged updates (telemetry ticks, pointer moves) perform zero I/O.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratrix_core::{AuthState, SyncLifecycle};
+use serde::{Deserialize, Serialize};
 
 use crate::rtc_bridge::{UiCallConnectionState, UiResolutionPreset, UiRtcState};
 
@@ -20,14 +22,14 @@ pub const PERF_STATE_SCHEMA_V: u32 = 1;
 pub type PerfStateSinkFn = Arc<dyn Fn(&PerfStateSnapshot) + Send + Sync + 'static>;
 
 /// Compact, phase-relevant snapshot serialized as one JSONL line for `perf_baseline.py`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerfStateSnapshot {
     pub schema_v: u32,
     pub ts_ms: u64,
     pub pid: u32,
-    pub auth: &'static str,
-    pub sync: &'static str,
-    pub call: &'static str,
+    pub auth: Cow<'static, str>,
+    pub sync: Cow<'static, str>,
+    pub call: Cow<'static, str>,
     pub active_room_encrypted: bool,
     pub local_share_active: bool,
     pub local_share_res: Option<String>,
@@ -39,6 +41,8 @@ pub struct PerfStateSnapshot {
     pub remote_audio_subscribed_count: usize,
     pub fullscreen: bool,
     pub popout_active: bool,
+    #[serde(default)]
+    pub in_tray: bool,
     pub shutting_down: bool,
 }
 
@@ -61,12 +65,13 @@ impl PerfStateSnapshot {
             && self.remote_audio_subscribed_count == other.remote_audio_subscribed_count
             && self.fullscreen == other.fullscreen
             && self.popout_active == other.popout_active
+            && self.in_tray == other.in_tray
             && self.shutting_down == other.shutting_down
     }
 
     /// Serializes this snapshot as a single JSON object line ending with `\n`.
     pub fn to_jsonl_line(&self) -> String {
-        let mut out = String::with_capacity(288);
+        let mut out = String::with_capacity(304);
         out.push_str("{\"schema_v\":");
         let _ = write!(out, "{}", self.schema_v);
         out.push_str(",\"ts_ms\":");
@@ -74,11 +79,11 @@ impl PerfStateSnapshot {
         out.push_str(",\"pid\":");
         let _ = write!(out, "{}", self.pid);
         out.push_str(",\"auth\":");
-        push_json_str(&mut out, self.auth);
+        push_json_str(&mut out, &self.auth);
         out.push_str(",\"sync\":");
-        push_json_str(&mut out, self.sync);
+        push_json_str(&mut out, &self.sync);
         out.push_str(",\"call\":");
-        push_json_str(&mut out, self.call);
+        push_json_str(&mut out, &self.call);
         out.push_str(",\"active_room_encrypted\":");
         out.push_str(if self.active_room_encrypted {
             "true"
@@ -117,6 +122,8 @@ impl PerfStateSnapshot {
         out.push_str(if self.fullscreen { "true" } else { "false" });
         out.push_str(",\"popout_active\":");
         out.push_str(if self.popout_active { "true" } else { "false" });
+        out.push_str(",\"in_tray\":");
+        out.push_str(if self.in_tray { "true" } else { "false" });
         out.push_str(",\"shutting_down\":");
         out.push_str(if self.shutting_down { "true" } else { "false" });
         out.push_str("}\n");
@@ -134,6 +141,7 @@ pub fn build_perf_state_snapshot(
     remote_video_attached_count: usize,
     fullscreen: bool,
     popout_active: bool,
+    in_tray: bool,
     shutting_down: bool,
 ) -> PerfStateSnapshot {
     let ts_ms = SystemTime::now()
@@ -174,9 +182,9 @@ pub fn build_perf_state_snapshot(
         schema_v: PERF_STATE_SCHEMA_V,
         ts_ms,
         pid: std::process::id(),
-        auth: auth_tag(auth),
-        sync: sync_tag(sync),
-        call: call_tag(&rtc.connection),
+        auth: Cow::Borrowed(auth_tag(auth)),
+        sync: Cow::Borrowed(sync_tag(sync)),
+        call: Cow::Borrowed(call_tag(&rtc.connection)),
         active_room_encrypted,
         local_share_active,
         local_share_res,
@@ -188,6 +196,7 @@ pub fn build_perf_state_snapshot(
         remote_audio_subscribed_count,
         fullscreen,
         popout_active,
+        in_tray,
         shutting_down,
     }
 }
@@ -290,9 +299,9 @@ mod tests {
             schema_v: PERF_STATE_SCHEMA_V,
             ts_ms,
             pid: 4242,
-            auth: "logged_out",
-            sync: "offline",
-            call: "idle",
+            auth: Cow::Borrowed("logged_out"),
+            sync: Cow::Borrowed("offline"),
+            call: Cow::Borrowed("idle"),
             active_room_encrypted: false,
             local_share_active: false,
             local_share_res: None,
@@ -304,6 +313,7 @@ mod tests {
             remote_audio_subscribed_count: 0,
             fullscreen: false,
             popout_active: false,
+            in_tray: false,
             shutting_down: false,
         }
     }
@@ -315,7 +325,7 @@ mod tests {
         assert!(line_null.ends_with('\n'));
         assert_eq!(
             line_null.trim_end(),
-            "{\"schema_v\":1,\"ts_ms\":1234,\"pid\":4242,\"auth\":\"logged_out\",\"sync\":\"offline\",\"call\":\"idle\",\"active_room_encrypted\":false,\"local_share_active\":false,\"local_share_res\":null,\"local_share_fps\":null,\"remote_video_published_count\":0,\"remote_video_subscribed_count\":0,\"remote_video_attached_count\":0,\"remote_audio_published_count\":0,\"remote_audio_subscribed_count\":0,\"fullscreen\":false,\"popout_active\":false,\"shutting_down\":false}"
+            "{\"schema_v\":1,\"ts_ms\":1234,\"pid\":4242,\"auth\":\"logged_out\",\"sync\":\"offline\",\"call\":\"idle\",\"active_room_encrypted\":false,\"local_share_active\":false,\"local_share_res\":null,\"local_share_fps\":null,\"remote_video_published_count\":0,\"remote_video_subscribed_count\":0,\"remote_video_attached_count\":0,\"remote_audio_published_count\":0,\"remote_audio_subscribed_count\":0,\"fullscreen\":false,\"popout_active\":false,\"in_tray\":false,\"shutting_down\":false}"
         );
 
         let mut s_escaped = sample_snapshot(5678);
@@ -324,13 +334,43 @@ mod tests {
         s_escaped.local_share_fps = Some(60);
         s_escaped.fullscreen = true;
         s_escaped.popout_active = true;
+        s_escaped.in_tray = true;
         s_escaped.shutting_down = true;
         let line_escaped = s_escaped.to_jsonl_line();
         assert!(line_escaped.contains("\"local_share_res\":\"1080p\\\"\\\\\\n\\t\\u0001\""));
         assert!(line_escaped.contains("\"local_share_fps\":60"));
         assert!(line_escaped.contains("\"fullscreen\":true"));
         assert!(line_escaped.contains("\"popout_active\":true"));
+        assert!(line_escaped.contains("\"in_tray\":true"));
         assert!(line_escaped.contains("\"shutting_down\":true"));
+    }
+
+    #[test]
+    fn in_tray_serde_default_and_round_trip() {
+        // Legacy JSONL payload omitting `in_tray` must deserialize with `in_tray == false`.
+        let legacy_json = "{\"schema_v\":1,\"ts_ms\":1234,\"pid\":4242,\"auth\":\"logged_in\",\"sync\":\"syncing\",\"call\":\"idle\",\"active_room_encrypted\":true,\"local_share_active\":false,\"local_share_res\":null,\"local_share_fps\":null,\"remote_video_published_count\":0,\"remote_video_subscribed_count\":0,\"remote_video_attached_count\":0,\"remote_audio_published_count\":0,\"remote_audio_subscribed_count\":0,\"fullscreen\":false,\"popout_active\":false,\"shutting_down\":false}";
+        let parsed_legacy: PerfStateSnapshot =
+            serde_json::from_str(legacy_json).expect("legacy JSON without in_tray must parse");
+        assert!(!parsed_legacy.in_tray);
+        assert_eq!(parsed_legacy.auth, "logged_in");
+
+        // Round-trip via both `to_jsonl_line()` and `serde_json::to_string()` preserves `in_tray`.
+        let mut tray_snap = sample_snapshot(9001);
+        tray_snap.auth = Cow::Borrowed("logged_in");
+        tray_snap.sync = Cow::Borrowed("syncing");
+        tray_snap.in_tray = true;
+
+        let jsonl = tray_snap.to_jsonl_line();
+        let from_jsonl: PerfStateSnapshot =
+            serde_json::from_str(jsonl.trim_end()).expect("jsonl line must parse via serde_json");
+        assert_eq!(from_jsonl, tray_snap);
+        assert!(from_jsonl.in_tray);
+
+        let via_serde = serde_json::to_string(&tray_snap).expect("serialize snapshot");
+        let round_tripped: PerfStateSnapshot =
+            serde_json::from_str(&via_serde).expect("deserialize snapshot");
+        assert_eq!(round_tripped, tray_snap);
+        assert!(round_tripped.in_tray);
     }
 
     #[test]
@@ -356,18 +396,26 @@ mod tests {
         changed.fullscreen = true;
         assert!(emitter.maybe_emit(|| changed));
 
+        let mut tray_hidden = sample_snapshot(350);
+        tray_hidden.fullscreen = true;
+        tray_hidden.in_tray = true;
+        assert!(emitter.maybe_emit(|| tray_hidden));
+
         let mut changed2 = sample_snapshot(400);
         changed2.fullscreen = true;
+        changed2.in_tray = false;
         changed2.remote_video_attached_count = 1;
         changed2.remote_audio_published_count = 1;
         changed2.remote_audio_subscribed_count = 1;
         assert!(emitter.maybe_emit(|| changed2));
 
         let seen = recorded.lock().unwrap();
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), 4);
         assert_eq!(seen[0].ts_ms, 100);
         assert!(seen[1].fullscreen);
-        assert_eq!(seen[2].remote_video_attached_count, 1);
-        assert_eq!(seen[2].remote_audio_subscribed_count, 1);
+        assert!(seen[2].in_tray);
+        assert!(!seen[3].in_tray);
+        assert_eq!(seen[3].remote_video_attached_count, 1);
+        assert_eq!(seen[3].remote_audio_subscribed_count, 1);
     }
 }

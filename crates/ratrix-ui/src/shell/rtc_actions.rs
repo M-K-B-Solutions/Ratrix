@@ -541,6 +541,7 @@ impl RatrixShell {
             let fallback = if cx.has_global::<ForegroundCoordinator>() {
                 let coord = cx.global_mut::<ForegroundCoordinator>();
                 coord.attached_video_streams.remove(&key);
+                coord.maybe_emit_perf_state();
                 coord
                     .attached_video_streams
                     .iter()

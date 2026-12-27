@@ -1589,6 +1589,14 @@ pub enum RtcViewCommand {
     /// once resolved) because a view listing encoder capabilities was opened (P01 T1-1).
     ProbeRuntimeEncoders,
     StartScreenshare(UiScreenshareConfig),
+    /// Opt-in perf automation screenshare using an animated synthetic BGRA producer
+    /// (never exposed in normal UI; only dispatched by `RATRIX_PERF_CONTROL_FILE`).
+    StartSyntheticScreenshare {
+        config: UiScreenshareConfig,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
     UpdateScreenshare(UiScreenshareConfig),
     StopScreenshare,
     SetScreenshareAudioEnabled {
