@@ -329,7 +329,8 @@ struct HarmonicVoice {
 fn synthesize_cue(cue: CallCue) -> Vec<f32> {
     match cue {
         CallCue::UserJoin => {
-            // Crisp uplifting 2-note fifth chime: E5 (659.25 Hz) -> B5 (987.77 Hz), ~240 ms.
+            // Crisp uplifting 2-note fifth chime: E5 (659.25 Hz) -> B5 (987.77 Hz), 290 ms
+            // (60 ms raised-cosine release tail + 25 ms trailing digital silence pad).
             let voices = [
                 HarmonicVoice {
                     start_ms: 0.0,
@@ -340,28 +341,29 @@ fn synthesize_cue(cue: CallCue) -> Vec<f32> {
                     harmonics: [1.0, 0.28, 0.08],
                     decay_ms: [95.0, 48.0, 24.0],
                     attack_ms: 4.0,
-                    release_ms: 28.0,
+                    release_ms: 35.0,
                     pan: -0.14,
                     stereo_detune_hz: 0.7,
                 },
                 HarmonicVoice {
                     start_ms: 72.0,
-                    duration_ms: 168.0,
+                    duration_ms: 193.0,
                     freq_start_hz: 987.77,
                     freq_end_hz: 987.77,
                     gain: 1.0,
                     harmonics: [1.0, 0.30, 0.10],
-                    decay_ms: [115.0, 52.0, 26.0],
+                    decay_ms: [105.0, 48.0, 24.0],
                     attack_ms: 3.5,
-                    release_ms: 35.0,
+                    release_ms: 60.0,
                     pan: 0.14,
                     stereo_detune_hz: 0.9,
                 },
             ];
-            render_voices(240.0, &voices, 4_600.0, CUE_TARGET_PEAK_LINEAR)
+            render_voices(290.0, &voices, 4_600.0, CUE_TARGET_PEAK_LINEAR)
         }
         CallCue::UserLeave => {
-            // Gentle falling 2-note fourth chime: A4 (440.0 Hz) -> E4 (329.63 Hz), ~220 ms.
+            // Gentle falling 2-note fourth chime: A4 (440.0 Hz) -> E4 (329.63 Hz), 280 ms
+            // (60 ms raised-cosine release tail + 25 ms trailing digital silence pad).
             let voices = [
                 HarmonicVoice {
                     start_ms: 0.0,
@@ -378,22 +380,22 @@ fn synthesize_cue(cue: CallCue) -> Vec<f32> {
                 },
                 HarmonicVoice {
                     start_ms: 68.0,
-                    duration_ms: 152.0,
+                    duration_ms: 187.0,
                     freq_start_hz: 329.63,
                     freq_end_hz: 329.63,
                     gain: 0.85,
                     harmonics: [1.0, 0.18, 0.03],
-                    decay_ms: [100.0, 42.0, 18.0],
+                    decay_ms: [95.0, 42.0, 18.0],
                     attack_ms: 5.0,
-                    release_ms: 38.0,
+                    release_ms: 60.0,
                     pan: -0.12,
                     stereo_detune_hz: 0.5,
                 },
             ];
-            render_voices(220.0, &voices, 2_900.0, CUE_TARGET_PEAK_LINEAR * 0.92)
+            render_voices(280.0, &voices, 2_900.0, CUE_TARGET_PEAK_LINEAR * 0.92)
         }
         CallCue::MicMute => {
-            // Brief, tactile damped low woodblock/switch click (~90 ms, downward micro-sweep).
+            // Brief, tactile damped low woodblock/switch click (115 ms incl. 27 ms trailing silence pad).
             let voices = [
                 HarmonicVoice {
                     start_ms: 0.0,
@@ -404,7 +406,7 @@ fn synthesize_cue(cue: CallCue) -> Vec<f32> {
                     harmonics: [1.0, 0.22, 0.06],
                     decay_ms: [28.0, 14.0, 8.0],
                     attack_ms: 2.0,
-                    release_ms: 18.0,
+                    release_ms: 24.0,
                     pan: -0.06,
                     stereo_detune_hz: 0.4,
                 },
@@ -422,10 +424,10 @@ fn synthesize_cue(cue: CallCue) -> Vec<f32> {
                     stereo_detune_hz: 0.0,
                 },
             ];
-            render_voices(90.0, &voices, 2_400.0, CUE_TARGET_PEAK_LINEAR * 0.90)
+            render_voices(115.0, &voices, 2_400.0, CUE_TARGET_PEAK_LINEAR * 0.90)
         }
         CallCue::MicUnmute => {
-            // Brief, crisp upward marimba/switch tap (~105 ms, slightly brighter).
+            // Brief, crisp upward marimba/switch tap (130 ms incl. 28 ms trailing silence pad).
             let voices = [
                 HarmonicVoice {
                     start_ms: 0.0,
@@ -436,7 +438,7 @@ fn synthesize_cue(cue: CallCue) -> Vec<f32> {
                     harmonics: [1.0, 0.30, 0.10],
                     decay_ms: [36.0, 18.0, 10.0],
                     attack_ms: 1.8,
-                    release_ms: 20.0,
+                    release_ms: 28.0,
                     pan: 0.08,
                     stereo_detune_hz: 0.6,
                 },
@@ -449,15 +451,16 @@ fn synthesize_cue(cue: CallCue) -> Vec<f32> {
                     harmonics: [1.0, 0.18, 0.05],
                     decay_ms: [26.0, 14.0, 8.0],
                     attack_ms: 2.0,
-                    release_ms: 18.0,
+                    release_ms: 26.0,
                     pan: -0.08,
                     stereo_detune_hz: 0.7,
                 },
             ];
-            render_voices(105.0, &voices, 4_800.0, CUE_TARGET_PEAK_LINEAR * 0.95)
+            render_voices(130.0, &voices, 4_800.0, CUE_TARGET_PEAK_LINEAR * 0.95)
         }
         CallCue::DeafenOn => {
-            // Warm two-step muted descending chord (~180 ms: D5+A4 -> A4+E4).
+            // Warm two-step muted descending chord (230 ms: D5+A4 -> A4+E4,
+            // 58 ms raised-cosine release tail + 24 ms trailing digital silence pad).
             let voices = [
                 HarmonicVoice {
                     start_ms: 0.0,
@@ -487,35 +490,36 @@ fn synthesize_cue(cue: CallCue) -> Vec<f32> {
                 },
                 HarmonicVoice {
                     start_ms: 62.0,
-                    duration_ms: 118.0,
+                    duration_ms: 144.0,
                     freq_start_hz: 440.0, // A4
                     freq_end_hz: 440.0,
                     gain: 0.75,
                     harmonics: [1.0, 0.16, 0.03],
-                    decay_ms: [75.0, 32.0, 14.0],
+                    decay_ms: [72.0, 32.0, 14.0],
                     attack_ms: 4.0,
-                    release_ms: 30.0,
+                    release_ms: 58.0,
                     pan: 0.15,
                     stereo_detune_hz: 0.4,
                 },
                 HarmonicVoice {
                     start_ms: 62.0,
-                    duration_ms: 118.0,
+                    duration_ms: 144.0,
                     freq_start_hz: 329.63, // E4
                     freq_end_hz: 329.63,
                     gain: 0.70,
                     harmonics: [1.0, 0.15, 0.02],
-                    decay_ms: [80.0, 34.0, 14.0],
+                    decay_ms: [76.0, 34.0, 14.0],
                     attack_ms: 4.0,
-                    release_ms: 30.0,
+                    release_ms: 58.0,
                     pan: -0.15,
                     stereo_detune_hz: 0.4,
                 },
             ];
-            render_voices(180.0, &voices, 2_700.0, CUE_TARGET_PEAK_LINEAR * 0.94)
+            render_voices(230.0, &voices, 2_700.0, CUE_TARGET_PEAK_LINEAR * 0.94)
         }
         CallCue::DeafenOff => {
-            // Warm two-step opening ascending chord (~180 ms: A4+E4 -> D5+A4).
+            // Warm two-step opening ascending chord (230 ms: A4+E4 -> D5+A4,
+            // 58 ms raised-cosine release tail + 24 ms trailing digital silence pad).
             let voices = [
                 HarmonicVoice {
                     start_ms: 0.0,
@@ -545,32 +549,32 @@ fn synthesize_cue(cue: CallCue) -> Vec<f32> {
                 },
                 HarmonicVoice {
                     start_ms: 60.0,
-                    duration_ms: 120.0,
+                    duration_ms: 146.0,
                     freq_start_hz: 440.0, // A4
                     freq_end_hz: 440.0,
                     gain: 0.72,
                     harmonics: [1.0, 0.26, 0.07],
-                    decay_ms: [80.0, 40.0, 20.0],
+                    decay_ms: [76.0, 38.0, 20.0],
                     attack_ms: 3.5,
-                    release_ms: 30.0,
+                    release_ms: 58.0,
                     pan: -0.16,
                     stereo_detune_hz: 0.7,
                 },
                 HarmonicVoice {
                     start_ms: 60.0,
-                    duration_ms: 120.0,
+                    duration_ms: 146.0,
                     freq_start_hz: 587.33, // D5
                     freq_end_hz: 587.33,
                     gain: 0.85,
                     harmonics: [1.0, 0.30, 0.09],
-                    decay_ms: [88.0, 42.0, 20.0],
+                    decay_ms: [82.0, 40.0, 20.0],
                     attack_ms: 3.5,
-                    release_ms: 32.0,
+                    release_ms: 58.0,
                     pan: 0.16,
                     stereo_detune_hz: 0.8,
                 },
             ];
-            render_voices(180.0, &voices, 4_600.0, CUE_TARGET_PEAK_LINEAR)
+            render_voices(230.0, &voices, 4_600.0, CUE_TARGET_PEAK_LINEAR)
         }
         CallCue::RingIncoming => {
             // Modern warm 4-note arpeggiated bell/marimba motif (~1.1 s motif + ~1.7 s silence = 2.8 s loop).
@@ -971,5 +975,58 @@ mod tests {
             .on_local_disconnected(false, &settings)
             .expect("local leave should play when undeafened");
         assert_eq!(leave.cue, CallCue::UserLeave);
+    }
+
+    #[test]
+    fn non_looping_chime_cues_have_trailing_silence_pad_and_smooth_decay_floor() {
+        let expected_durations_ms = [
+            (CallCue::UserJoin, 290u64),
+            (CallCue::UserLeave, 280u64),
+            (CallCue::DeafenOn, 230u64),
+            (CallCue::DeafenOff, 230u64),
+            (CallCue::MicMute, 115u64),
+            (CallCue::MicUnmute, 130u64),
+        ];
+        let silence_pad_frames = (CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize * 20) / 1_000; // 20 ms
+        let decay_window_frames = (CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize * 10) / 1_000; // 10 ms before pad
+
+        for (cue, expected_ms) in expected_durations_ms {
+            let clip = cue.as_decoded_clip();
+            assert_eq!(
+                clip.duration_ms, expected_ms,
+                "{cue:?} duration mismatch (expected {expected_ms} ms)"
+            );
+            let buf = &clip.samples_48k_stereo;
+            let total_frames = buf.len() / 2;
+            assert!(
+                total_frames > silence_pad_frames + decay_window_frames,
+                "{cue:?} too short for decay + silence check"
+            );
+
+            let overall_peak = buf.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            assert!(overall_peak > 0.05, "{cue:?} peak too low: {overall_peak}");
+
+            // Trailing >= 20 ms digital silence pad must be near-zero (no abrupt clipped tail).
+            let pad_start_sample = (total_frames - silence_pad_frames) * 2;
+            let trailing_peak = buf[pad_start_sample..]
+                .iter()
+                .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            assert!(
+                trailing_peak < 1e-3,
+                "{cue:?} trailing 20 ms silence pad peak too high: {trailing_peak}"
+            );
+
+            // Final 10 ms immediately before the trailing silence pad must have decayed <= -20 dB
+            // (<= 0.1 * overall_peak) before reaching silence.
+            let decay_start_sample = (total_frames - silence_pad_frames - decay_window_frames) * 2;
+            let pre_pad_peak = buf[decay_start_sample..pad_start_sample]
+                .iter()
+                .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            let floor_linear = overall_peak * 0.1; // -20 dB relative to cue peak
+            assert!(
+                pre_pad_peak <= floor_linear,
+                "{cue:?} pre-pad decay peak {pre_pad_peak} exceeds -20 dB floor {floor_linear} (overall_peak={overall_peak})"
+            );
+        }
     }
 }

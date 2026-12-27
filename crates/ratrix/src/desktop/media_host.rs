@@ -31,7 +31,7 @@ const RINGTONE_MAX_DURATION: Duration = Duration::from_secs(65);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 const VOICE_NOTE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const TAIL_DRAIN_DURATION: Duration = Duration::from_millis(60);
+const TAIL_DRAIN_DURATION: Duration = Duration::from_millis(250);
 const VOICE_NOTE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 static NEXT_STAGED_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -641,8 +641,9 @@ async fn play_audio_task_with_device<D: LocalAudioDevice>(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                drained += Duration::from_millis(20);
+                let step = (TAIL_DRAIN_DURATION - drained).min(Duration::from_millis(20));
+                tokio::time::sleep(step).await;
+                drained += step;
             }
             break;
         }

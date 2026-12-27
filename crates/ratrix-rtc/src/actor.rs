@@ -872,7 +872,9 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                             if let Some(mut lb) = rt.mic_loopback_session.take() {
                                                 lb.stop().await;
                                             }
-                                            if let Ok(new_lb) = audio_device.start_playback_output().await {
+                                            if let Ok(new_lb) =
+                                                audio_device.start_playback_output_unregistered().await
+                                            {
                                                 new_lb.set_output_muted(false);
                                                 *lock_unpoisoned(&rt.mic_loopback_tx_slot) = Some(new_lb.frames.clone());
                                                 rt.mic_loopback_session = Some(new_lb);
@@ -1188,7 +1190,10 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     if let Some(rt) = active.as_mut() {
                                         if test_active && loopback {
                                             if rt.mic_loopback_session.is_none() {
-                                                match audio_device.start_playback_output().await {
+                                                match audio_device
+                                                    .start_playback_output_unregistered()
+                                                    .await
+                                                {
                                                     Ok(lb) => {
                                                         // Keep loopback audibly unmuted even if call deafen is on;
                                                         // runs inside Ratrix's own process so SystemLoopback excludes it.

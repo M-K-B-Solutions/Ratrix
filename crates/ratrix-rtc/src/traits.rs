@@ -5,7 +5,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -637,15 +637,19 @@ pub struct LocalPlaybackSession {
     pub frames: FrameSender<RawAudioFrame>,
     stopper: Option<Box<dyn AudioDeviceStopper>>,
     output_muted: Arc<AtomicBool>,
+    callback_count: Arc<AtomicU64>,
+    has_active_cues: Arc<AtomicBool>,
 }
 
 impl LocalPlaybackSession {
     pub fn new(frames: FrameSender<RawAudioFrame>, stopper: Box<dyn AudioDeviceStopper>) -> Self {
-        Self {
+        Self::with_telemetry(
             frames,
-            stopper: Some(stopper),
-            output_muted: Arc::new(AtomicBool::new(false)),
-        }
+            stopper,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     pub fn with_output_mute_flag(
@@ -653,10 +657,28 @@ impl LocalPlaybackSession {
         stopper: Box<dyn AudioDeviceStopper>,
         output_muted: Arc<AtomicBool>,
     ) -> Self {
+        Self::with_telemetry(
+            frames,
+            stopper,
+            output_muted,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn with_telemetry(
+        frames: FrameSender<RawAudioFrame>,
+        stopper: Box<dyn AudioDeviceStopper>,
+        output_muted: Arc<AtomicBool>,
+        callback_count: Arc<AtomicU64>,
+        has_active_cues: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             frames,
             stopper: Some(stopper),
             output_muted,
+            callback_count,
+            has_active_cues,
         }
     }
 
@@ -668,6 +690,19 @@ impl LocalPlaybackSession {
     #[inline]
     pub fn is_output_muted(&self) -> bool {
         self.output_muted.load(Ordering::Acquire)
+    }
+
+    /// Monotonic count of OS audio playback callbacks executed by this session (wait-free).
+    #[inline]
+    pub fn callback_count(&self) -> u64 {
+        self.callback_count.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` while any cue is queued or actively mixing inside this session's
+    /// `LocalCueMixer` (wait-free, cleared inside the RT audio callback once finished).
+    #[inline]
+    pub fn has_active_cues(&self) -> bool {
+        self.has_active_cues.load(Ordering::Acquire)
     }
 
     pub async fn stop(&mut self) {
@@ -731,6 +766,14 @@ pub trait LocalAudioDevice: Send + Sync + 'static {
     fn start_playback_output(
         &self,
     ) -> impl Future<Output = Result<LocalPlaybackSession, RtcError>> + Send;
+
+    /// Opens an auxiliary playback output stream (e.g., mic test loopback) that MUST NOT register
+    /// in the device's `LocalCueProducerSlot` so it can never hijack in-call UI cues.
+    fn start_playback_output_unregistered(
+        &self,
+    ) -> impl Future<Output = Result<LocalPlaybackSession, RtcError>> + Send {
+        self.start_playback_output()
+    }
 }
 
 /// Headless no-op [`LocalAudioDevice`] for unit tests and Docker E2E tests without sound cards.

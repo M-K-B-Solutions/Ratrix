@@ -11,8 +11,10 @@ mod video_preview;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
+    future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex as StdMutex,
@@ -25,10 +27,9 @@ use ratrix_core::{
 };
 use ratrix_media::{
     decode_soundboard_audio, sanitize_cue_sounds_volume, start_platform_audio_device_watcher,
-    AudioChannels, AudioDeviceDirection, AudioDeviceWatcherHandle, CallCue,
-    CallCuePlaybackDecision, CallCueSettings, CallCueTracker, DecodedSoundClip, GlobalPttSession,
-    HardwareCapabilities, PttEvent, RawAudioFrame, StaticHardwareProbe, SyntheticCaptureConfig,
-    CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
+    AudioDeviceDirection, AudioDeviceWatcherHandle, CallCue, CallCuePlaybackDecision,
+    CallCueSettings, CallCueTracker, DecodedSoundClip, GlobalPttSession, HardwareCapabilities,
+    PttEvent, StaticHardwareProbe, SyntheticCaptureConfig, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
 };
 use ratrix_rtc::{
     create_rtc_bridge, probe_livekit_runtime_encoders, run_rtc_actor, sender_audio_key,
@@ -45,7 +46,7 @@ use ratrix_ui::{
     UiMicMeter, UiPttConfig, UiRtcState, UiVideoFrameSender, UiVoiceInputMode,
 };
 use tokio::{
-    sync::{mpsc, oneshot, Semaphore},
+    sync::{mpsc, oneshot, Notify, Semaphore},
     task::JoinHandle,
 };
 
@@ -372,7 +373,7 @@ async fn run_rtc_host_loop(
     let mut call_mod_rx_closed = false;
     let mut cached_room_power_levels: HashMap<String, (i64, i64, i64)> = HashMap::new();
     let mut cue_tracker = CallCueTracker::new();
-    let mut active_one_shot_cue: Option<ActiveOneShotCue> = None;
+    let mut one_shot_cues = OneShotCueController::new_cpal(Arc::clone(&audio_selection));
 
     let mut audio_device_watch_state = AudioDeviceWatchState::from_devices(
         &hardware_caps.audio_inputs,
@@ -557,12 +558,9 @@ async fn run_rtc_host_loop(
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
                         if let Some(decision) = leave_cue {
-                            spawn_one_shot_cues(
-                                &mut active_one_shot_cue,
-                                Arc::clone(&audio_selection),
-                                vec![decision.cue.as_decoded_clip()],
-                                decision.gain,
-                            );
+                            one_shot_cues
+                                .enqueue(vec![decision.cue.as_decoded_clip()], decision.gain)
+                                .await;
                         }
                         abort_all_video_forwarders(&mut video_forwarders);
                         abort_local_preview_forwarder(
@@ -578,35 +576,10 @@ async fn run_rtc_host_loop(
                         rtc_bridge.send(RtcCommand::SetMicMuted(muted));
                     }
                     RtcViewCommand::SetDeafened(deafened) => {
-                        let changed = ui_state.deafened != deafened;
-                        let in_call =
-                            matches!(ui_state.connection, UiCallConnectionState::Connected);
-                        let deaf_cue = if changed && in_call {
-                            CallCueTracker::on_local_deafened_changed(
-                                deafened,
-                                &cue_settings_from_prefs(&prefs),
-                            )
-                        } else {
-                            None
-                        };
-                        if deafened {
-                            // DeafenOn plays right before muting output (with bypass_deafen=true
-                            // so it completes cleanly inside the active call playback stream).
-                            if let Some(decision) = deaf_cue {
-                                play_in_call_cue(decision, audio_device.as_ref());
-                            }
-                            ui_state.deafened = true;
-                            soundboard_slot.set_deafened(true);
-                            rtc_bridge.send(RtcCommand::SetDeafened(true));
-                        } else {
-                            ui_state.deafened = false;
-                            soundboard_slot.set_deafened(false);
-                            rtc_bridge.send(RtcCommand::SetDeafened(false));
-                            // DeafenOff plays right after unmuting output.
-                            if let Some(decision) = deaf_cue {
-                                play_in_call_cue(decision, audio_device.as_ref());
-                            }
-                        }
+                        // Let RtcEvent::StateChanged remain the single authoritative cue trigger
+                        // so simultaneous deafen + auto-mic-mute transitions emit exactly one cue.
+                        soundboard_slot.set_deafened(deafened);
+                        rtc_bridge.send(RtcCommand::SetDeafened(deafened));
                     }
                     RtcViewCommand::SetVoiceProfile(profile) => {
                         let core_profile = to_voice_profile(profile);
@@ -886,12 +859,7 @@ async fn run_rtc_host_loop(
                                     true,
                                     audio_device.as_ref(),
                                 ) {
-                                    spawn_one_shot_cues(
-                                        &mut active_one_shot_cue,
-                                        Arc::clone(&audio_selection),
-                                        vec![clip],
-                                        gain,
-                                    );
+                                    one_shot_cues.enqueue(vec![clip], gain).await;
                                 }
                             } else {
                                 let clips = match preview {
@@ -907,12 +875,7 @@ async fn run_rtc_host_loop(
                                         vec![CallCue::RingIncoming.preview_clip()]
                                     }
                                 };
-                                spawn_one_shot_cues(
-                                    &mut active_one_shot_cue,
-                                    Arc::clone(&audio_selection),
-                                    clips,
-                                    gain,
-                                );
+                                one_shot_cues.enqueue(clips, gain).await;
                             }
                         }
                     }
@@ -1266,7 +1229,7 @@ async fn run_rtc_host_loop(
                             flush_volume_prefs_blocking(&store_dir, &prefs).await;
                         }
                         clear_synthetic_capture(&selection);
-                        stop_one_shot_cue(&mut active_one_shot_cue).await;
+                        one_shot_cues.stop().await;
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
                         if let Some(mut watcher) = audio_device_watcher.take() {
@@ -1324,32 +1287,14 @@ async fn run_rtc_host_loop(
                                 play_in_call_cue(decision, audio_device.as_ref());
                             }
                         } else if is_connected && was_connected {
-                            if ui_state.deafened != was_deafened {
-                                if let Some(decision) = CallCueTracker::on_local_deafened_changed(
-                                    ui_state.deafened,
-                                    &cue_settings,
-                                ) {
-                                    play_in_call_cue(decision, audio_device.as_ref());
-                                }
-                            } else if ui_state.mic_muted != was_mic_muted {
-                                if let Some(decision) = CallCueTracker::on_local_mic_muted_changed(
-                                    ui_state.mic_muted,
-                                    &cue_settings,
-                                ) {
-                                    play_in_call_cue(decision, audio_device.as_ref());
-                                }
-                            } else if matches!(
-                                ui_state.voice_input_mode,
-                                UiVoiceInputMode::PushToTalk { .. }
-                            ) && !ui_state.mic_muted
-                                && ui_state.ptt_pressed != was_ptt_pressed
-                            {
-                                if let Some(decision) = CallCueTracker::on_local_mic_muted_changed(
-                                    !ui_state.ptt_pressed,
-                                    &cue_settings,
-                                ) {
-                                    play_in_call_cue(decision, audio_device.as_ref());
-                                }
+                            if let Some(decision) = resolve_in_call_state_change_cue(
+                                was_deafened,
+                                was_mic_muted,
+                                was_ptt_pressed,
+                                &ui_state,
+                                &cue_settings,
+                            ) {
+                                play_in_call_cue(decision, audio_device.as_ref());
                             }
                         }
 
@@ -1365,12 +1310,9 @@ async fn run_rtc_host_loop(
                             };
                             soundboard_slot.reset().await;
                             if let Some(decision) = leave_cue {
-                                spawn_one_shot_cues(
-                                    &mut active_one_shot_cue,
-                                    Arc::clone(&audio_selection),
-                                    vec![decision.cue.as_decoded_clip()],
-                                    decision.gain,
-                                );
+                                one_shot_cues
+                                    .enqueue(vec![decision.cue.as_decoded_clip()], decision.gain)
+                                    .await;
                             }
                         }
 
@@ -2036,102 +1978,461 @@ pub(super) fn play_in_call_cue_clip(
     cue_sink.play_local_cue(Arc::clone(&clip.samples_48k_stereo), gain, bypass_deafen)
 }
 
-struct ActiveOneShotCue {
-    stop: Arc<AtomicBool>,
-    join: JoinHandle<()>,
-}
-
-async fn stop_one_shot_cue(slot: &mut Option<ActiveOneShotCue>) {
-    if let Some(active) = slot.take() {
-        active.stop.store(true, Ordering::Release);
-        let _ = tokio::time::timeout(Duration::from_millis(500), active.join).await;
+pub(super) fn resolve_in_call_state_change_cue(
+    was_deafened: bool,
+    was_mic_muted: bool,
+    was_ptt_pressed: bool,
+    ui_state: &UiRtcState,
+    cue_settings: &CallCueSettings,
+) -> Option<CallCuePlaybackDecision> {
+    if ui_state.deafened != was_deafened {
+        CallCueTracker::on_local_deafened_changed(ui_state.deafened, cue_settings)
+    } else if ui_state.mic_muted != was_mic_muted {
+        CallCueTracker::on_local_mic_muted_changed(ui_state.mic_muted, cue_settings)
+    } else if matches!(
+        ui_state.voice_input_mode,
+        UiVoiceInputMode::PushToTalk { .. }
+    ) && !ui_state.mic_muted
+        && ui_state.ptt_pressed != was_ptt_pressed
+    {
+        CallCueTracker::on_local_mic_muted_changed(!ui_state.ptt_pressed, cue_settings)
+    } else {
+        None
     }
 }
 
-fn spawn_one_shot_cues(
-    slot: &mut Option<ActiveOneShotCue>,
+#[cfg(target_os = "linux")]
+pub(super) const ONE_SHOT_HARDWARE_DRAIN: Duration = Duration::from_millis(250);
+#[cfg(target_os = "windows")]
+pub(super) const ONE_SHOT_HARDWARE_DRAIN: Duration = Duration::from_millis(200);
+pub(super) const ONE_SHOT_CALLBACK_WARMUP_TIMEOUT: Duration = Duration::from_millis(300);
+pub(super) const ONE_SHOT_IDLE_CLOSE: Duration = Duration::from_millis(300);
+pub(super) const ONE_SHOT_PAIR_GAP: Duration = Duration::from_millis(140);
+const ONE_SHOT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const ONE_SHOT_CUE_SAFETY_MARGIN: Duration = Duration::from_millis(600);
+const ONE_SHOT_MAX_PENDING_FOLLOWUPS: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OneShotCueTimings {
+    pub(super) warmup_timeout: Duration,
+    pub(super) pair_gap: Duration,
+    pub(super) hardware_drain: Duration,
+    pub(super) idle_close: Duration,
+    pub(super) poll_interval: Duration,
+    pub(super) safety_margin: Duration,
+}
+
+impl Default for OneShotCueTimings {
+    fn default() -> Self {
+        Self {
+            warmup_timeout: ONE_SHOT_CALLBACK_WARMUP_TIMEOUT,
+            pair_gap: ONE_SHOT_PAIR_GAP,
+            hardware_drain: ONE_SHOT_HARDWARE_DRAIN,
+            idle_close: ONE_SHOT_IDLE_CLOSE,
+            poll_interval: ONE_SHOT_POLL_INTERVAL,
+            safety_margin: ONE_SHOT_CUE_SAFETY_MARGIN,
+        }
+    }
+}
+
+pub(super) trait OneShotCueSession: Send {
+    fn callback_count(&self) -> u64;
+    fn has_active_cues(&self) -> bool;
+    fn enqueue_cue(&self, samples_48k_stereo: Arc<[f32]>, gain: f32) -> bool;
+    fn stop(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+pub(super) type OneShotOpenFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Box<dyn OneShotCueSession>, RtcError>> + Send + 'a>>;
+
+pub(super) trait OneShotCueBackend: Send + Sync + 'static {
+    fn open_session(&self) -> OneShotOpenFuture<'_>;
+}
+
+struct CpalOneShotCueSession {
+    device: CpalAudioDevice,
+    session: ratrix_rtc::LocalPlaybackSession,
+}
+
+impl OneShotCueSession for CpalOneShotCueSession {
+    fn callback_count(&self) -> u64 {
+        self.session.callback_count()
+    }
+
+    fn has_active_cues(&self) -> bool {
+        self.session.has_active_cues()
+    }
+
+    fn enqueue_cue(&self, samples_48k_stereo: Arc<[f32]>, gain: f32) -> bool {
+        self.device.play_local_cue(samples_48k_stereo, gain, true)
+    }
+
+    fn stop(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.session.stop().await;
+        })
+    }
+}
+
+pub(super) struct CpalOneShotCueBackend {
     audio_selection: Arc<StdMutex<AudioDeviceSelection>>,
+}
+
+impl OneShotCueBackend for CpalOneShotCueBackend {
+    fn open_session(&self) -> OneShotOpenFuture<'_> {
+        let selection = Arc::clone(&self.audio_selection);
+        Box::pin(async move {
+            let device = CpalAudioDevice::with_selection(selection);
+            let session = device.start_playback_output().await?;
+            Ok(Box::new(CpalOneShotCueSession { device, session }) as Box<dyn OneShotCueSession>)
+        })
+    }
+}
+
+struct OneShotCueBatch {
     clips: Vec<Arc<DecodedSoundClip>>,
     gain: f32,
-) {
-    if let Some(prev) = slot.take() {
-        prev.stop.store(true, Ordering::Release);
-        prev.join.abort();
+}
+
+/// Single-owner reusable ephemeral one-shot cue session controller.
+///
+/// Routes one-shot cues through `LocalCueMixer` (bypassing `PlaybackRingReader`'s pre-roll
+/// holdback and `PLAYBACK_MAX_QUEUED_MS` tail cap), reuses the active stream across rapid triggers
+/// without aborting or chopping in-flight cues, drains hardware buffers cleanly after consumption,
+/// and tears the OS audio stream down automatically after a short idle-close window.
+pub(super) struct OneShotCueController<B: OneShotCueBackend = CpalOneShotCueBackend> {
+    backend: Arc<B>,
+    timings: OneShotCueTimings,
+    tx: Option<mpsc::Sender<OneShotCueBatch>>,
+    stop: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl OneShotCueController<CpalOneShotCueBackend> {
+    fn new_cpal(audio_selection: Arc<StdMutex<AudioDeviceSelection>>) -> Self {
+        Self::with_backend(
+            Arc::new(CpalOneShotCueBackend { audio_selection }),
+            OneShotCueTimings::default(),
+        )
     }
-    let clamped_gain = sanitize_cue_sounds_volume(gain);
-    if clips.is_empty() || clamped_gain <= 0.0 {
+}
+
+impl<B: OneShotCueBackend> OneShotCueController<B> {
+    pub(super) fn with_backend(backend: Arc<B>, timings: OneShotCueTimings) -> Self {
+        Self {
+            backend,
+            timings,
+            tx: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(Notify::new()),
+            join: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_worker_active(&self) -> bool {
+        self.join.as_ref().is_some_and(|j| !j.is_finished())
+    }
+
+    pub(super) async fn enqueue(&mut self, clips: Vec<Arc<DecodedSoundClip>>, gain: f32) {
+        let clamped_gain = sanitize_cue_sounds_volume(gain);
+        if clips.is_empty() || clamped_gain <= 0.0 {
+            return;
+        }
+
+        if self.join.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.tx = None;
+            self.join = None;
+        }
+
+        let mut batch = OneShotCueBatch {
+            clips,
+            gain: clamped_gain,
+        };
+
+        if let Some(tx) = self.tx.as_ref() {
+            match tx.try_send(batch) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(_)) => return,
+                Err(mpsc::error::TrySendError::Closed(returned)) => {
+                    batch = returned;
+                    self.tx = None;
+                }
+            }
+        }
+
+        // Previous worker is closing on idle timeout; wait for it to finish stopping its OS stream
+        // before spawning a fresh session so we never race two concurrent PipeWire/WASAPI streams.
+        if let Some(prev_join) = self.join.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), prev_join).await;
+        }
+
+        let (tx, rx) = mpsc::channel::<OneShotCueBatch>(16);
+        let _ = tx.try_send(batch);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        let join = tokio::spawn(run_one_shot_cue_worker(
+            Arc::clone(&self.backend),
+            self.timings,
+            rx,
+            Arc::clone(&stop),
+            Arc::clone(&stop_notify),
+        ));
+        self.tx = Some(tx);
+        self.stop = stop;
+        self.stop_notify = stop_notify;
+        self.join = Some(join);
+    }
+
+    pub(super) async fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+        self.tx = None;
+        if let Some(join) = self.join.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), join).await;
+        }
+    }
+}
+
+impl<B: OneShotCueBackend> Drop for OneShotCueController<B> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+        self.tx = None;
+    }
+}
+
+async fn run_one_shot_cue_worker<B: OneShotCueBackend>(
+    backend: Arc<B>,
+    timings: OneShotCueTimings,
+    mut rx: mpsc::Receiver<OneShotCueBatch>,
+    stop: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+) {
+    let first_batch = match rx.recv().await {
+        Some(b) => b,
+        None => return,
+    };
+    if stop.load(Ordering::Acquire) {
         return;
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_task = Arc::clone(&stop);
-    let join = tokio::spawn(async move {
-        let device = CpalAudioDevice::with_selection(audio_selection);
-        let mut session = match device.start_playback_output().await {
-            Ok(session) => session,
-            Err(err) => {
-                tracing::debug!(%err, "One-shot cue audio output unavailable");
-                return;
+    let mut session = match backend.open_session().await {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::debug!(%err, "One-shot cue audio output unavailable");
+            return;
+        }
+    };
+
+    // Wait for the first OS audio callback (`callback_count > 0`, bounded by `warmup_timeout`)
+    // so cold SUSPENDED -> RUNNING sinks never swallow the opening attack of the cue.
+    let warmup_deadline = tokio::time::Instant::now() + timings.warmup_timeout;
+    while !stop.load(Ordering::Acquire) && session.callback_count() == 0 {
+        let now = tokio::time::Instant::now();
+        if now >= warmup_deadline {
+            break;
+        }
+        let step = timings.poll_interval.min(warmup_deadline - now);
+        tokio::select! {
+            biased;
+            _ = stop_notify.notified() => break,
+            _ = tokio::time::sleep(step) => {}
+        }
+    }
+
+    if stop.load(Ordering::Acquire) {
+        session.stop().await;
+        return;
+    }
+
+    let mut pending_followups: VecDeque<(Arc<DecodedSoundClip>, f32)> = VecDeque::new();
+    let mut cue_safety_deadline: Option<tokio::time::Instant> = None;
+    let mut pair_gap_deadline: Option<tokio::time::Instant> = None;
+    let mut idle_close_deadline: Option<tokio::time::Instant> = None;
+    let mut rx_closed = false;
+
+    let enqueue_batch =
+        |batch: OneShotCueBatch,
+         session: &dyn OneShotCueSession,
+         pending_followups: &mut VecDeque<(Arc<DecodedSoundClip>, f32)>,
+         cue_safety_deadline: &mut Option<tokio::time::Instant>,
+         pair_gap_deadline: &mut Option<tokio::time::Instant>,
+         idle_close_deadline: &mut Option<tokio::time::Instant>| {
+            let mut iter = batch.clips.into_iter();
+            if let Some(first) = iter.next() {
+                if session.enqueue_cue(Arc::clone(&first.samples_48k_stereo), batch.gain) {
+                    let deadline = tokio::time::Instant::now()
+                        + Duration::from_millis(first.duration_ms)
+                        + timings.safety_margin;
+                    *cue_safety_deadline = Some(match *cue_safety_deadline {
+                        Some(prev) => prev.max(deadline),
+                        None => deadline,
+                    });
+                    *pair_gap_deadline = None;
+                    *idle_close_deadline = None;
+                }
+                for extra in iter {
+                    if pending_followups.len() < ONE_SHOT_MAX_PENDING_FOLLOWUPS {
+                        pending_followups.push_back((extra, batch.gain));
+                    }
+                }
             }
         };
 
-        const CHUNK_FRAMES_48K: usize = 960; // 20 ms
-        const PAIR_GAP_CHUNKS: usize = 7; // 140 ms between preview pair cues
-        let mut ticker = tokio::time::interval(Duration::from_millis(20));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
+    enqueue_batch(
+        first_batch,
+        session.as_ref(),
+        &mut pending_followups,
+        &mut cue_safety_deadline,
+        &mut pair_gap_deadline,
+        &mut idle_close_deadline,
+    );
 
-        let mut cursor_global_frames: u64 = 0;
-        for (clip_idx, clip) in clips.iter().enumerate() {
-            if stop_task.load(Ordering::Acquire) {
-                break;
-            }
-            if clip_idx > 0 {
-                for _ in 0..PAIR_GAP_CHUNKS {
-                    if stop_task.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let silence = vec![0.0_f32; CHUNK_FRAMES_48K * 2];
-                    let ts_us = (cursor_global_frames * 1_000_000)
-                        / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
-                    if let Ok(frame) =
-                        RawAudioFrame::new_48khz(AudioChannels::Stereo, silence, ts_us)
-                    {
-                        let _ = session.frames.send_drop_oldest(frame);
-                    }
-                    cursor_global_frames =
-                        cursor_global_frames.saturating_add(CHUNK_FRAMES_48K as u64);
-                    ticker.tick().await;
-                }
-            }
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
 
-            let src = &clip.samples_48k_stereo;
-            let total_frames = src.len() / 2;
-            let mut offset_frames = 0usize;
-            while offset_frames < total_frames && !stop_task.load(Ordering::Acquire) {
-                let take = CHUNK_FRAMES_48K.min(total_frames - offset_frames);
-                let mut chunk = vec![0.0_f32; CHUNK_FRAMES_48K * 2];
-                for i in 0..(take * 2) {
-                    chunk[i] = src[offset_frames * 2 + i] * clamped_gain;
-                }
-                let ts_us =
-                    (cursor_global_frames * 1_000_000) / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
-                if let Ok(frame) = RawAudioFrame::new_48khz(AudioChannels::Stereo, chunk, ts_us) {
-                    if session.frames.send_drop_oldest(frame).is_err() {
-                        break;
-                    }
-                }
-                offset_frames += take;
-                cursor_global_frames = cursor_global_frames.saturating_add(CHUNK_FRAMES_48K as u64);
-                ticker.tick().await;
+        if !rx_closed {
+            while let Ok(batch) = rx.try_recv() {
+                enqueue_batch(
+                    batch,
+                    session.as_ref(),
+                    &mut pending_followups,
+                    &mut cue_safety_deadline,
+                    &mut pair_gap_deadline,
+                    &mut idle_close_deadline,
+                );
             }
         }
 
-        if !stop_task.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-        }
-        session.stop().await;
-    });
+        let now = tokio::time::Instant::now();
+        let active_timed_out = cue_safety_deadline.is_some_and(|d| now >= d);
+        let cues_still_active = session.has_active_cues() && !active_timed_out;
 
-    *slot = Some(ActiveOneShotCue { stop, join });
+        if cues_still_active {
+            let next_poll = now + timings.poll_interval;
+            tokio::select! {
+                biased;
+                _ = stop_notify.notified() => break,
+                maybe_batch = rx.recv(), if !rx_closed => {
+                    match maybe_batch {
+                        Some(batch) => enqueue_batch(
+                            batch,
+                            session.as_ref(),
+                            &mut pending_followups,
+                            &mut cue_safety_deadline,
+                            &mut pair_gap_deadline,
+                            &mut idle_close_deadline,
+                        ),
+                        None => {
+                            rx_closed = true;
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(next_poll) => {}
+            }
+            continue;
+        }
+
+        cue_safety_deadline = None;
+
+        if !pending_followups.is_empty() {
+            let gap_deadline = *pair_gap_deadline.get_or_insert_with(|| now + timings.pair_gap);
+            if now >= gap_deadline {
+                pair_gap_deadline = None;
+                if let Some((clip, gain)) = pending_followups.pop_front() {
+                    if session.enqueue_cue(Arc::clone(&clip.samples_48k_stereo), gain) {
+                        cue_safety_deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_millis(clip.duration_ms)
+                                + timings.safety_margin,
+                        );
+                        idle_close_deadline = None;
+                    }
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = stop_notify.notified() => break,
+                maybe_batch = rx.recv(), if !rx_closed => {
+                    match maybe_batch {
+                        Some(batch) => enqueue_batch(
+                            batch,
+                            session.as_ref(),
+                            &mut pending_followups,
+                            &mut cue_safety_deadline,
+                            &mut pair_gap_deadline,
+                            &mut idle_close_deadline,
+                        ),
+                        None => {
+                            rx_closed = true;
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(gap_deadline) => {}
+            }
+            continue;
+        }
+
+        let close_deadline = *idle_close_deadline
+            .get_or_insert_with(|| now + timings.hardware_drain + timings.idle_close);
+        if now >= close_deadline {
+            if !rx_closed {
+                rx.close();
+                rx_closed = true;
+                let mut raced = false;
+                while let Ok(batch) = rx.try_recv() {
+                    enqueue_batch(
+                        batch,
+                        session.as_ref(),
+                        &mut pending_followups,
+                        &mut cue_safety_deadline,
+                        &mut pair_gap_deadline,
+                        &mut idle_close_deadline,
+                    );
+                    raced = true;
+                }
+                if raced {
+                    continue;
+                }
+            }
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            _ = stop_notify.notified() => break,
+            maybe_batch = rx.recv(), if !rx_closed => {
+                match maybe_batch {
+                    Some(batch) => enqueue_batch(
+                        batch,
+                        session.as_ref(),
+                        &mut pending_followups,
+                        &mut cue_safety_deadline,
+                        &mut pair_gap_deadline,
+                        &mut idle_close_deadline,
+                    ),
+                    None => {
+                        rx_closed = true;
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(close_deadline) => {}
+        }
+    }
+
+    session.stop().await;
 }

@@ -1487,3 +1487,271 @@ fn in_call_call_cue_triggers_route_to_call_playback_without_opening_soundboard()
         "in-call CallCue triggers must NOT lazily open LazySoundboardSlot"
     );
 }
+
+#[test]
+fn deafen_toggle_emits_single_deafen_cue_without_spurious_mic_mute_or_unmute() {
+    use ratrix_rtc::RtcState;
+
+    let settings = CallCueSettings::default();
+    let hw = ratrix_media::HardwareCapabilities::default();
+    let prefs = PersistedRtcPrefs::default();
+
+    // Start connected, undeafened, unmuted.
+    let mut core_state = RtcState::new(hw.clone());
+    core_state.connection = ratrix_rtc::CallConnectionState::Connected;
+    core_state.deafened = false;
+    core_state.mic_muted = false;
+
+    let mut ui_state = UiRtcState::default();
+    merge_core_rtc_state(&mut ui_state, &core_state, &hw, &prefs, &None);
+    assert!(!ui_state.deafened);
+    assert!(!ui_state.mic_muted);
+
+    // 1. SetDeafened(true): RtcActor atomically sets deafened=true AND auto-mutes mic_muted=true.
+    //    Because SetDeafened no longer mutates ui_state.deafened prematurely, StateChanged sees
+    //    deafened flip false->true and emits ONLY DeafenOn (zero spurious MicMute).
+    let was_deafened = ui_state.deafened;
+    let was_mic_muted = ui_state.mic_muted;
+    let was_ptt_pressed = ui_state.ptt_pressed;
+    let _ = core_state.reduce_command(RtcCommand::SetDeafened(true));
+    assert!(core_state.deafened);
+    assert!(core_state.mic_muted);
+    merge_core_rtc_state(&mut ui_state, &core_state, &hw, &prefs, &None);
+
+    let deaf_on = resolve_in_call_state_change_cue(
+        was_deafened,
+        was_mic_muted,
+        was_ptt_pressed,
+        &ui_state,
+        &settings,
+    )
+    .expect("SetDeafened(true) must emit DeafenOn");
+    assert_eq!(deaf_on.cue, CallCue::DeafenOn);
+    assert!(deaf_on.bypass_deafen);
+
+    // Duplicate StateChanged with unchanged deafened/mic_muted emits nothing.
+    assert!(resolve_in_call_state_change_cue(
+        ui_state.deafened,
+        ui_state.mic_muted,
+        ui_state.ptt_pressed,
+        &ui_state,
+        &settings,
+    )
+    .is_none());
+
+    // 2. SetDeafened(false): RtcActor atomically restores deafened=false AND mic_muted=false.
+    //    StateChanged sees deafened flip true->false and emits ONLY DeafenOff (zero spurious MicUnmute).
+    let was_deafened = ui_state.deafened;
+    let was_mic_muted = ui_state.mic_muted;
+    let was_ptt_pressed = ui_state.ptt_pressed;
+    let _ = core_state.reduce_command(RtcCommand::SetDeafened(false));
+    assert!(!core_state.deafened);
+    assert!(!core_state.mic_muted);
+    merge_core_rtc_state(&mut ui_state, &core_state, &hw, &prefs, &None);
+
+    let deaf_off = resolve_in_call_state_change_cue(
+        was_deafened,
+        was_mic_muted,
+        was_ptt_pressed,
+        &ui_state,
+        &settings,
+    )
+    .expect("SetDeafened(false) must emit DeafenOff");
+    assert_eq!(deaf_off.cue, CallCue::DeafenOff);
+    assert!(deaf_off.bypass_deafen);
+
+    // 3. Standalone SetMicMuted(true/false) without deafen change still emits MicMute/MicUnmute.
+    let was_deafened = ui_state.deafened;
+    let was_mic_muted = ui_state.mic_muted;
+    let _ = core_state.reduce_command(RtcCommand::SetMicMuted(true));
+    merge_core_rtc_state(&mut ui_state, &core_state, &hw, &prefs, &None);
+    let mute = resolve_in_call_state_change_cue(
+        was_deafened,
+        was_mic_muted,
+        ui_state.ptt_pressed,
+        &ui_state,
+        &settings,
+    )
+    .expect("standalone mute must emit MicMute");
+    assert_eq!(mute.cue, CallCue::MicMute);
+}
+
+#[tokio::test]
+async fn one_shot_cues_reuse_single_ephemeral_session_across_rapid_triggers_and_teardown_cleanly() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    // Verify production timing budgets keep a single chime total lifetime < 1.2 s.
+    let prod_timings = OneShotCueTimings::default();
+    assert_eq!(prod_timings.warmup_timeout, Duration::from_millis(300));
+    assert_eq!(prod_timings.idle_close, Duration::from_millis(300));
+    #[cfg(target_os = "linux")]
+    assert_eq!(prod_timings.hardware_drain, Duration::from_millis(250));
+    #[cfg(target_os = "windows")]
+    assert_eq!(prod_timings.hardware_drain, Duration::from_millis(200));
+    let single_leave_lifetime =
+        Duration::from_millis(CallCue::UserLeave.as_decoded_clip().duration_ms)
+            + prod_timings.hardware_drain
+            + prod_timings.idle_close
+            + Duration::from_millis(30);
+    assert!(
+        single_leave_lifetime < Duration::from_millis(1_200),
+        "single-cue lifetime {single_leave_lifetime:?} must stay < 1.2 s"
+    );
+
+    #[derive(Default)]
+    struct MockOneShotState {
+        open_count: AtomicUsize,
+        active_sessions: AtomicUsize,
+        stop_count: AtomicUsize,
+        callback_count: AtomicU64,
+        has_active_cues: AtomicBool,
+        enqueued_callback_counts: StdMutex<Vec<u64>>,
+        enqueued_lengths: StdMutex<Vec<usize>>,
+    }
+
+    struct MockSession {
+        state: Arc<MockOneShotState>,
+        stopped: bool,
+    }
+
+    impl OneShotCueSession for MockSession {
+        fn callback_count(&self) -> u64 {
+            self.state.callback_count.load(Ordering::Acquire)
+        }
+
+        fn has_active_cues(&self) -> bool {
+            self.state.has_active_cues.load(Ordering::Acquire)
+        }
+
+        fn enqueue_cue(&self, samples_48k_stereo: Arc<[f32]>, _gain: f32) -> bool {
+            let cb = self.state.callback_count.load(Ordering::Acquire);
+            self.state.enqueued_callback_counts.lock().unwrap().push(cb);
+            self.state
+                .enqueued_lengths
+                .lock()
+                .unwrap()
+                .push(samples_48k_stereo.len());
+            self.state.has_active_cues.store(true, Ordering::Release);
+            true
+        }
+
+        fn stop(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            if !self.stopped {
+                self.stopped = true;
+                self.state.stop_count.fetch_add(1, Ordering::AcqRel);
+                self.state.active_sessions.fetch_sub(1, Ordering::AcqRel);
+            }
+            Box::pin(async {})
+        }
+    }
+
+    struct MockBackend {
+        state: Arc<MockOneShotState>,
+    }
+
+    impl OneShotCueBackend for MockBackend {
+        fn open_session(&self) -> OneShotOpenFuture<'_> {
+            let state = Arc::clone(&self.state);
+            Box::pin(async move {
+                state.open_count.fetch_add(1, Ordering::AcqRel);
+                let live = state.active_sessions.fetch_add(1, Ordering::AcqRel) + 1;
+                assert_eq!(
+                    live, 1,
+                    "one-shot cues must never race two concurrent output sessions"
+                );
+                Ok(Box::new(MockSession {
+                    state,
+                    stopped: false,
+                }) as Box<dyn OneShotCueSession>)
+            })
+        }
+    }
+
+    let state = Arc::new(MockOneShotState::default());
+    let backend = Arc::new(MockBackend {
+        state: Arc::clone(&state),
+    });
+    let fast_timings = OneShotCueTimings {
+        warmup_timeout: Duration::from_millis(200),
+        pair_gap: Duration::from_millis(15),
+        hardware_drain: Duration::from_millis(25),
+        idle_close: Duration::from_millis(30),
+        poll_interval: Duration::from_millis(5),
+        safety_margin: Duration::from_millis(200),
+    };
+
+    let mut controller = OneShotCueController::with_backend(backend, fast_timings);
+
+    // 1. Trigger cue 1 while sink is still cold (callback_count == 0).
+    controller
+        .enqueue(vec![CallCue::UserJoin.as_decoded_clip()], 0.8)
+        .await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(state.open_count.load(Ordering::Acquire), 1);
+    assert!(
+        state.enqueued_lengths.lock().unwrap().is_empty(),
+        "first cue must wait for callback_count > 0 before enqueueing"
+    );
+
+    // Simulate OS audio callback firing -> first cue enqueues immediately.
+    state.callback_count.fetch_add(1, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(state.enqueued_lengths.lock().unwrap().len(), 1);
+    assert_eq!(state.enqueued_callback_counts.lock().unwrap()[0], 1);
+
+    // 2. Rapid overlapping triggers while cue 1 is still active MUST reuse the exact same session
+    //    without aborting/stopping or opening a second stream.
+    controller
+        .enqueue(vec![CallCue::MicMute.as_decoded_clip()], 0.8)
+        .await;
+    controller
+        .enqueue(vec![CallCue::UserLeave.as_decoded_clip()], 0.8)
+        .await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    assert_eq!(
+        state.open_count.load(Ordering::Acquire),
+        1,
+        "rapid triggers must reuse the single ephemeral session"
+    );
+    assert_eq!(
+        state.stop_count.load(Ordering::Acquire),
+        0,
+        "rapid triggers must never abort/stop the active session mid-playback"
+    );
+    assert_eq!(
+        state.enqueued_lengths.lock().unwrap().len(),
+        3,
+        "all 3 overlapping cues must enqueue into LocalCueMixer"
+    );
+
+    // 3. Mark LocalCueMixer drained (`has_active_cues = false`): session stays alive through drain
+    //    + idle-close, then stops cleanly to 0 active sessions and 0 running worker tasks.
+    state.has_active_cues.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        state.stop_count.load(Ordering::Acquire),
+        0,
+        "session must stay alive during post-consumption hardware drain"
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state.stop_count.load(Ordering::Acquire), 1);
+    assert_eq!(state.active_sessions.load(Ordering::Acquire), 0);
+    assert!(
+        !controller.is_worker_active(),
+        "one-shot worker task must exit cleanly once drained"
+    );
+
+    // 4. Subsequent trigger opens a clean new session and Shutdown stops it immediately.
+    controller
+        .enqueue(vec![CallCue::DeafenOn.as_decoded_clip()], 0.8)
+        .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(state.open_count.load(Ordering::Acquire), 2);
+    assert_eq!(state.active_sessions.load(Ordering::Acquire), 1);
+    controller.stop().await;
+    assert_eq!(state.stop_count.load(Ordering::Acquire), 2);
+    assert_eq!(state.active_sessions.load(Ordering::Acquire), 0);
+    assert!(!controller.is_worker_active());
+}

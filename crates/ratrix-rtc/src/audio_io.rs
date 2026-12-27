@@ -1358,6 +1358,11 @@ impl LocalCueMixer {
     }
 
     #[inline]
+    fn has_pending_commands(&self) -> bool {
+        self.cmd_rx.as_ref().is_some_and(|rx| !rx.is_empty())
+    }
+
+    #[inline]
     fn next_frame(&mut self, dst_rate: u32, output_muted: bool) -> (f32, f32) {
         let rate = dst_rate.max(1);
         let step = f64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ) / f64::from(rate);
@@ -1404,34 +1409,58 @@ impl LocalCueMixer {
     }
 }
 
+struct RegisteredLocalCueProducer {
+    gen: u64,
+    producer: rtrb::Producer<LocalCueCommand>,
+    has_active_cues: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct LocalCueProducerSlot {
     next_gen: AtomicU64,
-    producers: Mutex<Vec<(u64, rtrb::Producer<LocalCueCommand>)>>,
+    producers: Mutex<Vec<RegisteredLocalCueProducer>>,
 }
 
 impl LocalCueProducerSlot {
-    fn register(&self, producer: rtrb::Producer<LocalCueCommand>) -> u64 {
+    fn register(
+        &self,
+        producer: rtrb::Producer<LocalCueCommand>,
+        has_active_cues: Arc<AtomicBool>,
+    ) -> u64 {
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let mut guard = self.producers.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|(_, p)| !p.is_abandoned());
-        guard.push((gen, producer));
+        guard.retain(|entry| !entry.producer.is_abandoned());
+        guard.push(RegisteredLocalCueProducer {
+            gen,
+            producer,
+            has_active_cues,
+        });
         gen
     }
 
     fn unregister(&self, gen: u64) {
         let mut guard = self.producers.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|(g, _)| *g != gen);
+        guard.retain(|entry| entry.gen != gen);
     }
 
     fn push(&self, cmd: LocalCueCommand) -> bool {
         let mut guard = self.producers.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|(_, p)| !p.is_abandoned());
-        if let Some((_, prod)) = guard.first_mut() {
-            prod.push(cmd).is_ok()
-        } else {
-            false
+        guard.retain(|entry| !entry.producer.is_abandoned());
+        if let Some(entry) = guard.first_mut() {
+            if entry.producer.push(cmd).is_ok() {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                entry.has_active_cues.store(true, Ordering::SeqCst);
+                return true;
+            }
         }
+        false
+    }
+
+    #[cfg(test)]
+    fn registered_count(&self) -> usize {
+        let mut guard = self.producers.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|entry| !entry.producer.is_abandoned());
+        guard.len()
     }
 }
 
@@ -1816,6 +1845,7 @@ pub(crate) struct PlaybackRingReader {
     output_muted: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
     callback_count: Arc<AtomicU64>,
+    has_active_cues: Arc<AtomicBool>,
     delay_metrics: Arc<AecDelayMetrics>,
     reverse_bus: Option<PlaybackReverseBus>,
     reverse_bus_return: Option<rtrb::Producer<PlaybackReverseBus>>,
@@ -1871,6 +1901,7 @@ impl PlaybackRingReader {
             output_muted,
             underruns,
             callback_count,
+            Arc::new(AtomicBool::new(false)),
             delay_metrics,
             reverse_bus,
             reverse_bus_return,
@@ -1887,6 +1918,7 @@ impl PlaybackRingReader {
         output_muted: Arc<AtomicBool>,
         underruns: Arc<AtomicU64>,
         callback_count: Arc<AtomicU64>,
+        has_active_cues: Arc<AtomicBool>,
         delay_metrics: Arc<AecDelayMetrics>,
         mut reverse_bus: Option<PlaybackReverseBus>,
         reverse_bus_return: Option<rtrb::Producer<PlaybackReverseBus>>,
@@ -1912,11 +1944,30 @@ impl PlaybackRingReader {
             output_muted,
             underruns,
             callback_count,
+            has_active_cues,
             delay_metrics,
             reverse_bus,
             reverse_bus_return,
             cue_mixer,
             cue_mixer_return,
+        }
+    }
+
+    /// Wait-free Dekker sync publishing whether any cue is still active or queued.
+    #[inline]
+    fn sync_has_active_cues(&self) {
+        let Some(mixer) = self.cue_mixer.as_ref() else {
+            self.has_active_cues.store(false, Ordering::Release);
+            return;
+        };
+        if mixer.has_active_cues() || mixer.has_pending_commands() {
+            self.has_active_cues.store(true, Ordering::Release);
+        } else {
+            self.has_active_cues.store(false, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if mixer.has_pending_commands() {
+                self.has_active_cues.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1971,11 +2022,12 @@ impl PlaybackRingReader {
     where
         T: SizedSample + FromSample<f32>,
     {
-        self.callback_count.fetch_add(1, Ordering::Relaxed);
+        self.callback_count.fetch_add(1, Ordering::Release);
         let ch = self.channels;
         let aligned_dst = (dst.len() / ch) * ch;
         if aligned_dst == 0 {
             dst.fill(T::EQUILIBRIUM);
+            self.sync_has_active_cues();
             return 0;
         }
         let total_frames = aligned_dst / ch;
@@ -2006,6 +2058,7 @@ impl PlaybackRingReader {
             } else {
                 dst.fill(T::EQUILIBRIUM);
             }
+            self.sync_has_active_cues();
             return 0;
         }
 
@@ -2035,6 +2088,7 @@ impl PlaybackRingReader {
                 } else {
                     dst.fill(T::EQUILIBRIUM);
                 }
+                self.sync_has_active_cues();
                 return 0;
             }
             self.priming = false;
@@ -2136,6 +2190,7 @@ impl PlaybackRingReader {
             // repeatedly outputting half-filled periods.
             self.priming = true;
         }
+        self.sync_has_active_cues();
         written
     }
 }
@@ -2282,17 +2337,50 @@ impl LocalAudioDevice for CpalAudioDevice {
     }
 
     async fn start_playback_output(&self) -> Result<LocalPlaybackSession, RtcError> {
+        self.start_playback_output_inner(true).await
+    }
+
+    async fn start_playback_output_unregistered(&self) -> Result<LocalPlaybackSession, RtcError> {
+        self.start_playback_output_inner(false).await
+    }
+}
+
+impl CpalAudioDevice {
+    fn prepare_local_cue_registration(
+        &self,
+        register_local_cues: bool,
+        has_active_cues: &Arc<AtomicBool>,
+    ) -> (Option<LocalCueSlotGuard>, Option<LocalCueMixer>) {
+        if register_local_cues {
+            let local_cue_slot = Arc::clone(&self.local_cue_slot);
+            let (cue_prod, cue_cons) =
+                rtrb::RingBuffer::<LocalCueCommand>::new(LOCAL_CUE_CMD_RING_CAP);
+            let cue_gen = local_cue_slot.register(cue_prod, Arc::clone(has_active_cues));
+            (
+                Some(LocalCueSlotGuard {
+                    slot: local_cue_slot,
+                    gen: cue_gen,
+                }),
+                Some(LocalCueMixer::with_consumer(cue_cons)),
+            )
+        } else {
+            (None, None)
+        }
+    }
+
+    async fn start_playback_output_inner(
+        &self,
+        register_local_cues: bool,
+    ) -> Result<LocalPlaybackSession, RtcError> {
         let selection = Arc::clone(&self.selection);
         let aec_playback_bus = Arc::clone(&self.aec_playback_bus);
         let aec_delay_metrics = Arc::clone(&self.aec_delay_metrics);
-        let local_cue_slot = Arc::clone(&self.local_cue_slot);
-        let (cue_prod, cue_cons) = rtrb::RingBuffer::<LocalCueCommand>::new(LOCAL_CUE_CMD_RING_CAP);
-        let cue_gen = local_cue_slot.register(cue_prod);
-        let cue_guard = LocalCueSlotGuard {
-            slot: local_cue_slot,
-            gen: cue_gen,
-        };
-        let cue_mixer = LocalCueMixer::with_consumer(cue_cons);
+        let callback_count = Arc::new(AtomicU64::new(0));
+        let callback_count_worker = Arc::clone(&callback_count);
+        let has_active_cues = Arc::new(AtomicBool::new(false));
+        let has_active_cues_worker = Arc::clone(&has_active_cues);
+        let (cue_guard, cue_mixer) =
+            self.prepare_local_cue_registration(register_local_cues, &has_active_cues);
         let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
@@ -2311,6 +2399,8 @@ impl LocalAudioDevice for CpalAudioDevice {
                     aec_delay_metrics,
                     stop_worker,
                     output_muted_worker,
+                    callback_count_worker,
+                    has_active_cues_worker,
                     cue_mixer,
                     init_tx,
                 );
@@ -2320,13 +2410,15 @@ impl LocalAudioDevice for CpalAudioDevice {
             })?;
 
         match init_rx.recv_async().await {
-            Ok(Ok(())) => Ok(LocalPlaybackSession::with_output_mute_flag(
+            Ok(Ok(())) => Ok(LocalPlaybackSession::with_telemetry(
                 tx,
                 Box::new(ThreadAudioStopper {
                     stop_flag,
                     join: Some(join),
                 }),
                 output_muted,
+                callback_count,
+                has_active_cues,
             )),
             Ok(Err(msg)) => {
                 stop_flag.store(true, Ordering::Release);
@@ -2362,7 +2454,6 @@ struct OpenedOutputStream {
     max_queued_samples: usize,
     underruns: Arc<AtomicU64>,
     xruns: Arc<AtomicU64>,
-    callback_count: Arc<AtomicU64>,
     reverse_bus_return: rtrb::Consumer<PlaybackReverseBus>,
     cue_mixer_return: rtrb::Consumer<LocalCueMixer>,
 }
@@ -2521,10 +2612,13 @@ fn open_input_stream_with_fallback(
     Err("no default input audio device available".to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_open_output_device(
     device: &cpal::Device,
     output_muted: &Arc<AtomicBool>,
     stream_errored: &Arc<AtomicBool>,
+    callback_count: &Arc<AtomicU64>,
+    has_active_cues: &Arc<AtomicBool>,
     delay_metrics: &Arc<AecDelayMetrics>,
     reverse_bus: &mut Option<PlaybackReverseBus>,
     cue_mixer: &mut Option<LocalCueMixer>,
@@ -2545,14 +2639,14 @@ fn try_open_output_device(
     let (cue_ret_prod, mut cue_ret_cons) = rtrb::RingBuffer::<LocalCueMixer>::new(2);
     let underruns = Arc::new(AtomicU64::new(0));
     let xruns = Arc::new(AtomicU64::new(0));
-    let callback_count = Arc::new(AtomicU64::new(0));
     let reader = PlaybackRingReader::with_counters_and_cues(
         consumer,
         dst_rate,
         dst_channels,
         Arc::clone(output_muted),
         Arc::clone(&underruns),
-        Arc::clone(&callback_count),
+        Arc::clone(callback_count),
+        Arc::clone(has_active_cues),
         Arc::clone(delay_metrics),
         reverse_bus.take(),
         Some(ret_prod),
@@ -2598,17 +2692,19 @@ fn try_open_output_device(
         max_queued_samples,
         underruns,
         xruns,
-        callback_count,
         reverse_bus_return: ret_cons,
         cue_mixer_return: cue_ret_cons,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_output_stream_with_fallback(
     host: &cpal::Host,
     preferred_output: Option<&str>,
     output_muted: &Arc<AtomicBool>,
     stream_errored: &Arc<AtomicBool>,
+    callback_count: &Arc<AtomicU64>,
+    has_active_cues: &Arc<AtomicBool>,
     delay_metrics: &Arc<AecDelayMetrics>,
     reverse_bus: &mut Option<PlaybackReverseBus>,
     cue_mixer: &mut Option<LocalCueMixer>,
@@ -2619,6 +2715,8 @@ fn open_output_stream_with_fallback(
             &preferred_dev,
             output_muted,
             stream_errored,
+            callback_count,
+            has_active_cues,
             delay_metrics,
             reverse_bus,
             cue_mixer,
@@ -2651,6 +2749,8 @@ fn open_output_stream_with_fallback(
             &default_dev,
             output_muted,
             stream_errored,
+            callback_count,
+            has_active_cues,
             delay_metrics,
             reverse_bus,
             cue_mixer,
@@ -2674,6 +2774,8 @@ fn open_output_stream_with_fallback(
             &first_valid,
             output_muted,
             stream_errored,
+            callback_count,
+            has_active_cues,
             delay_metrics,
             reverse_bus,
             cue_mixer,
@@ -3184,11 +3286,13 @@ fn run_playback_thread(
     delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: Arc<AtomicBool>,
     output_muted: Arc<AtomicBool>,
-    cue_mixer: LocalCueMixer,
+    callback_count: Arc<AtomicU64>,
+    has_active_cues: Arc<AtomicBool>,
+    cue_mixer: Option<LocalCueMixer>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     #[cfg_attr(target_os = "windows", allow(unused_mut))]
-    let mut held_cue_mixer = Some(cue_mixer);
+    let mut held_cue_mixer = cue_mixer;
     #[cfg(target_os = "linux")]
     {
         if run_playback_thread_pipewire(
@@ -3198,6 +3302,8 @@ fn run_playback_thread(
             Arc::clone(&delay_metrics),
             &stop_flag,
             &output_muted,
+            &callback_count,
+            &has_active_cues,
             &mut held_cue_mixer,
             &init_tx,
         ) {
@@ -3211,6 +3317,8 @@ fn run_playback_thread(
         delay_metrics,
         stop_flag,
         output_muted,
+        callback_count,
+        has_active_cues,
         held_cue_mixer,
         init_tx,
     );
@@ -3225,6 +3333,8 @@ fn run_playback_thread_pipewire(
     delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: &Arc<AtomicBool>,
     output_muted: &Arc<AtomicBool>,
+    callback_count: &Arc<AtomicU64>,
+    has_active_cues: &Arc<AtomicBool>,
     cue_mixer: &mut Option<LocalCueMixer>,
     init_tx: &flume::Sender<Result<(), String>>,
 ) -> bool {
@@ -3246,14 +3356,14 @@ fn run_playback_thread_pipewire(
     let (ret_prod, mut ret_cons) = rtrb::RingBuffer::<PlaybackReverseBus>::new(2);
     let (cue_ret_prod, mut cue_ret_cons) = rtrb::RingBuffer::<LocalCueMixer>::new(2);
     let underruns = Arc::new(AtomicU64::new(0));
-    let callback_count = Arc::new(AtomicU64::new(0));
     let mut reader = PlaybackRingReader::with_counters_and_cues(
         consumer,
         CANONICAL_AUDIO_SAMPLE_RATE_HZ,
         dst_channels,
         Arc::clone(output_muted),
         Arc::clone(&underruns),
-        Arc::clone(&callback_count),
+        Arc::clone(callback_count),
+        Arc::clone(has_active_cues),
         delay_metrics,
         reverse_bus,
         Some(ret_prod),
@@ -3375,6 +3485,8 @@ fn run_playback_thread_cpal(
     delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: Arc<AtomicBool>,
     output_muted: Arc<AtomicBool>,
+    callback_count: Arc<AtomicU64>,
+    has_active_cues: Arc<AtomicBool>,
     mut held_cue_mixer: Option<LocalCueMixer>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
@@ -3388,6 +3500,8 @@ fn run_playback_thread_cpal(
         initial_output.as_deref(),
         &output_muted,
         &stream_errored,
+        &callback_count,
+        &has_active_cues,
         &delay_metrics,
         &mut held_reverse_bus,
         &mut held_cue_mixer,
@@ -3410,10 +3524,9 @@ fn run_playback_thread_cpal(
     let mut max_queued_samples = opened.max_queued_samples;
     let mut underruns = opened.underruns;
     let mut xruns = opened.xruns;
-    let mut callback_count = opened.callback_count;
     let mut reverse_bus_return = opened.reverse_bus_return;
     let mut cue_mixer_return = opened.cue_mixer_return;
-    let mut last_cb_seen = 0u64;
+    let mut last_cb_seen = callback_count.load(Ordering::Relaxed);
     let mut last_cb_progress = Instant::now();
     let mut last_telemetry = Instant::now();
     let mut last_playback_level = ratrix_media::AudioLevel {
@@ -3470,6 +3583,8 @@ fn run_playback_thread_cpal(
                     live_output.as_deref(),
                     &output_muted,
                     &stream_errored,
+                    &callback_count,
+                    &has_active_cues,
                     &delay_metrics,
                     &mut held_reverse_bus,
                     &mut held_cue_mixer,
@@ -3502,10 +3617,9 @@ fn run_playback_thread_cpal(
                     max_queued_samples = o.max_queued_samples;
                     underruns = o.underruns;
                     xruns = o.xruns;
-                    callback_count = o.callback_count;
                     reverse_bus_return = o.reverse_bus_return;
                     cue_mixer_return = o.cue_mixer_return;
-                    last_cb_seen = 0;
+                    last_cb_seen = callback_count.load(Ordering::Relaxed);
                     last_cb_progress = Instant::now();
                     dst_layout = if dst_channels_usize == 1 {
                         AudioChannels::Mono
@@ -4916,6 +5030,7 @@ mod tests {
             std::sync::Arc::clone(&output_muted),
             std::sync::Arc::new(AtomicU64::new(0)),
             std::sync::Arc::new(AtomicU64::new(0)),
+            std::sync::Arc::new(AtomicBool::new(false)),
             std::sync::Arc::new(AecDelayMetrics::default()),
             Some(PlaybackReverseBus::new(rev_prod, None)),
             None,
@@ -4987,6 +5102,7 @@ mod tests {
             std::sync::Arc::clone(&output_muted),
             std::sync::Arc::new(AtomicU64::new(0)),
             std::sync::Arc::new(AtomicU64::new(0)),
+            std::sync::Arc::new(AtomicBool::new(false)),
             std::sync::Arc::new(AecDelayMetrics::default()),
             Some(PlaybackReverseBus::new(rev_prod, None)),
             None,
@@ -5046,5 +5162,156 @@ mod tests {
             rev_peak, 0.0,
             "bypass_deafen UI cues must not leak into AEC3 reverse bus"
         );
+    }
+
+    #[test]
+    fn playback_ring_reader_telemetry_tracks_callbacks_and_clears_has_active_cues_only_after_final_sample(
+    ) {
+        use super::{
+            AecDelayMetrics, LocalCueCommand, LocalCueMixer, LocalCueProducerSlot,
+            PlaybackRingReader,
+        };
+
+        let sample_rate = 48_000;
+        let channels = 2;
+        let cap = aligned_ring_samples(sample_rate, channels, RING_CAPACITY_MS);
+        let (_audio_prod, audio_cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let (cue_prod, cue_cons) = rtrb::RingBuffer::<LocalCueCommand>::new(8);
+        let callback_count = std::sync::Arc::new(AtomicU64::new(0));
+        let has_active_cues = std::sync::Arc::new(AtomicBool::new(false));
+        let slot = LocalCueProducerSlot::default();
+        let _gen = slot.register(cue_prod, std::sync::Arc::clone(&has_active_cues));
+
+        let mut reader = PlaybackRingReader::with_counters_and_cues(
+            audio_cons,
+            sample_rate,
+            channels,
+            std::sync::Arc::new(AtomicBool::new(false)),
+            std::sync::Arc::new(AtomicU64::new(0)),
+            std::sync::Arc::clone(&callback_count),
+            std::sync::Arc::clone(&has_active_cues),
+            std::sync::Arc::new(AecDelayMetrics::default()),
+            None,
+            None,
+            Some(LocalCueMixer::with_consumer(cue_cons)),
+            None,
+        );
+
+        assert_eq!(callback_count.load(Ordering::Acquire), 0);
+        assert!(!has_active_cues.load(Ordering::Acquire));
+
+        let mut out = vec![0.0_f32; 960 * channels];
+        let _ = reader.fill_output(&mut out);
+        assert_eq!(callback_count.load(Ordering::Acquire), 1);
+        assert!(!has_active_cues.load(Ordering::Acquire));
+
+        // 2_400 frames (50 ms @ 48 kHz) = 2 full 960-frame callbacks + 480 frames in the 3rd callback.
+        let cue_pcm: std::sync::Arc<[f32]> = std::sync::Arc::from(vec![0.25_f32; 2_400 * channels]);
+        assert!(slot.push(LocalCueCommand {
+            samples_48k_stereo: std::sync::Arc::clone(&cue_pcm),
+            gain: 1.0,
+            bypass_deafen: true,
+        }));
+        // Enqueue immediately publishes has_active_cues == true before any callback runs.
+        assert!(has_active_cues.load(Ordering::Acquire));
+
+        // Callback 2 consumes frames 0..960 (1440 left).
+        let _ = reader.fill_output(&mut out);
+        assert_eq!(callback_count.load(Ordering::Acquire), 2);
+        assert!(
+            has_active_cues.load(Ordering::Acquire),
+            "has_active_cues must remain true while cue samples remain"
+        );
+
+        // Callback 3 consumes frames 960..1920 (480 left).
+        let _ = reader.fill_output(&mut out);
+        assert_eq!(callback_count.load(Ordering::Acquire), 3);
+        assert!(
+            has_active_cues.load(Ordering::Acquire),
+            "has_active_cues must remain true until the final cue sample is consumed"
+        );
+
+        // Callback 4 consumes frames 1920..2400 (final sample consumed!).
+        let _ = reader.fill_output(&mut out);
+        assert_eq!(callback_count.load(Ordering::Acquire), 4);
+        assert!(
+            !has_active_cues.load(Ordering::Acquire),
+            "has_active_cues must clear once the final cue sample is consumed"
+        );
+
+        // Overlapping cue enqueued mid-playback keeps has_active_cues true until BOTH finish.
+        assert!(slot.push(LocalCueCommand {
+            samples_48k_stereo: std::sync::Arc::clone(&cue_pcm),
+            gain: 0.5,
+            bypass_deafen: true,
+        }));
+        let _ = reader.fill_output(&mut out); // cue 1: 960/2400
+        assert!(has_active_cues.load(Ordering::Acquire));
+        assert!(slot.push(LocalCueCommand {
+            samples_48k_stereo: cue_pcm,
+            gain: 0.5,
+            bypass_deafen: true,
+        }));
+        let _ = reader.fill_output(&mut out); // cue 1: 1920/2400, cue 2: 960/2400
+        assert!(has_active_cues.load(Ordering::Acquire));
+        let _ = reader.fill_output(&mut out); // cue 1 finishes, cue 2: 1920/2400
+        assert!(
+            has_active_cues.load(Ordering::Acquire),
+            "has_active_cues must stay true while overlapping second cue still has samples"
+        );
+        let _ = reader.fill_output(&mut out); // cue 2 finishes
+        assert!(!has_active_cues.load(Ordering::Acquire));
+        assert_eq!(callback_count.load(Ordering::Acquire), 8);
+    }
+
+    #[test]
+    fn unregistered_loopback_playback_does_not_register_or_steal_local_cue_slot() {
+        use super::CpalAudioDevice;
+        use ratrix_media::CallCue;
+
+        let device = CpalAudioDevice::default();
+        let pb1_active = std::sync::Arc::new(AtomicBool::new(false));
+        let lb1_active = std::sync::Arc::new(AtomicBool::new(false));
+        let lb2_active = std::sync::Arc::new(AtomicBool::new(false));
+        let pb2_active = std::sync::Arc::new(AtomicBool::new(false));
+
+        // 1. Main call playback registers in local_cue_slot.
+        let (pb1_guard, pb1_mixer) = device.prepare_local_cue_registration(true, &pb1_active);
+        assert!(pb1_guard.is_some());
+        assert!(pb1_mixer.is_some());
+        assert_eq!(device.local_cue_slot.registered_count(), 1);
+
+        // 2. Starting unregistered mic loopback MUST NOT register in local_cue_slot.
+        let (lb1_guard, lb1_mixer) = device.prepare_local_cue_registration(false, &lb1_active);
+        assert!(lb1_guard.is_none());
+        assert!(lb1_mixer.is_none());
+        assert_eq!(device.local_cue_slot.registered_count(), 1);
+
+        // 3. Simulate RebindAudioOutputDevice: loopback reopens BEFORE main playback stops/reopens.
+        let (lb2_guard, lb2_mixer) = device.prepare_local_cue_registration(false, &lb2_active);
+        assert!(lb2_guard.is_none());
+        assert!(lb2_mixer.is_none());
+        drop(pb1_guard);
+        drop(pb1_mixer);
+        assert_eq!(device.local_cue_slot.registered_count(), 0);
+
+        let (pb2_guard, mut pb2_mixer) = device.prepare_local_cue_registration(true, &pb2_active);
+        assert!(pb2_guard.is_some());
+        assert_eq!(device.local_cue_slot.registered_count(), 1);
+
+        // 4. In-call cue routes strictly to the rebound main playback stream, never loopback.
+        let cue = CallCue::DeafenOn.samples_48k_stereo();
+        assert!(device.play_local_cue(cue, 0.8, true));
+        assert!(pb2_active.load(Ordering::Acquire));
+        assert!(!lb1_active.load(Ordering::Acquire));
+        assert!(!lb2_active.load(Ordering::Acquire));
+        let mixer = pb2_mixer.as_mut().expect("pb2 mixer");
+        mixer.drain_commands(false);
+        assert!(mixer.has_active_cues());
+
+        // 5. Stopping main playback leaves zero registered cue sinks even while loopback exists.
+        drop(pb2_guard);
+        assert_eq!(device.local_cue_slot.registered_count(), 0);
+        assert!(!device.play_local_cue(CallCue::MicMute.samples_48k_stereo(), 0.8, true));
     }
 }
