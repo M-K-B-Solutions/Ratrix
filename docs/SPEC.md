@@ -81,6 +81,12 @@ All downloaded `mxc://` media is strictly split into two security tiers:
   - Listeners get independent local volume sliders and mute toggles for each participant's voice vs. stream audio.
 - **Live Call & Stream Telemetry HUD:**
   - Real-time compact monospace HUD displaying active codec, resolution, FPS, bitrate, RTT/ping, packet loss, and E2EE lock status.
+- **48 kHz Harmonic Call & UI Cue Sounds:**
+  - Synthesized 48 kHz stereo cues (participant join/leave with burst suppression, mute/unmute, deafen/undeafen, and incoming/outgoing ringtones) mixed wait-free into the active call playback stream (`LocalCueMixer`) during calls and played via RAII one-shot streams out of call, configured under `Settings → Audio`.
+- **DM Ringing & Call History (MSC4075 + MSC4310):**
+  - MatrixRTC DM call ringing with `org.matrix.msc4310.rtc.decline` round-trip, OS notifications when unfocused or in tray, 3-tier DM hop-to-top sorting (`INCOMING CALL` → active call → recency), and monochrome `MISSED CALL` / `CALL DECLINED` / `CALL ENDED` timeline cards with `[CALL BACK]`.
+- **Permission-Gated Group Call Moderation:**
+  - Room v12+-aware `[MUTE IN CALL]` / `[UNMUTE IN CALL]` (with distinct `MOD MUTED` / `SERVER MUTED` indicators) and call-only `[DISCONNECT]` implemented via MatrixRTC `call.member` state-event redaction (preserving room membership and never kicking or permanently demoting power levels). Call moderation controls are excluded in 1:1 DMs.
 
 ### 4.5 Custom Emojis & Stickers (Matrix v1.19 / MSC2545)
 - Parse and render `m.room.image_pack` state events mapping shortcodes (`[a-zA-Z0-9-_]+`) to `mxc://` media URIs with `"usage": ["emoticon"]` or `["sticker"]`.
