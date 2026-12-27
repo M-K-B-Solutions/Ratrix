@@ -802,4 +802,41 @@ mod tests {
         assert!(!tracker.record_frame(grown, 64 * 1024, false, t0 + Duration::from_millis(1_500)));
         assert!(tracker.record_frame(grown, 64 * 1024, false, t0 + Duration::from_millis(2_200)));
     }
+
+    #[test]
+    fn steady_state_60hz_alternating_video_slot_reuse_preserves_generation_without_bumps() {
+        // Simulates double-buffered 60 Hz alternating RenderImage swaps for both 1920x1080 remote
+        // share and 1024x1024 local preview slots: once both slots are warm, 120 consecutive swaps
+        // must reuse the exact preferred slot with 0 next_texture_generation bumps.
+        for &(slot_a, gen_a, slot_b, gen_b) in &[(0usize, 0u64, 1usize, 1u64), (2, 10, 3, 11)] {
+            let mut free_list = vec![slot_a];
+            let mut next_gen = gen_b + 1;
+            let initial_next_gen = next_gen;
+
+            for frame in 0..120usize {
+                let (expected_slot, expected_gen, release_slot) = if frame % 2 == 0 {
+                    (slot_a, gen_a, slot_b)
+                } else {
+                    (slot_b, gen_b, slot_a)
+                };
+                let decision = select_recycled_slot_and_generation(
+                    &mut free_list,
+                    expected_slot,
+                    expected_gen,
+                    &mut next_gen,
+                );
+                assert_eq!(
+                    decision,
+                    SlotReuseDecision {
+                        slot_index: Some(expected_slot),
+                        generation: expected_gen,
+                        preserved_generation: true,
+                    }
+                );
+                assert_eq!(next_gen, initial_next_gen);
+                // Previous front frame is evicted at finish_frame() and returns to free_list.
+                free_list.push(release_slot);
+            }
+        }
+    }
 }

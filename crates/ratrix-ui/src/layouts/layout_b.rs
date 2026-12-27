@@ -21,9 +21,9 @@ use crate::{
     layouts::{
         layout_a::{
             cached_sidebar_room_indices, clear_sidebar_room_list_cache,
-            partition_sidebar_sections_with_unjoined, render_empty_section_note,
-            render_unjoined_space_room_row, resolve_sidebar_space_title,
-            should_show_customize_space_button,
+            compute_shell_sidebar_fingerprint, partition_sidebar_sections_with_unjoined,
+            render_empty_section_note, render_unjoined_space_room_row, resolve_sidebar_space_title,
+            should_show_customize_space_button, SidebarCacheGate,
         },
         shared::{
             clamp_layout_b_drawer_width, count_direct_pending_invites, format_room_label,
@@ -45,10 +45,11 @@ use crate::{
 
 /// Cached GPUI 0.3 view wrapping Layout B's non-focused compact left room rail.
 ///
-/// Subscribes to `RatrixShell` via `cx.observe` so `VideoViewport` 60 Hz `cx.notify()` ticks
-/// never dirty or rebuild the compact room rail.
+/// Subscribes to `RatrixShell` via `cx.observe` gated by [`SidebarCacheGate`] so `VideoViewport`
+/// 60 Hz ticks and unrelated shell/telemetry updates never dirty or rebuild the compact room rail.
 struct CachedLayoutBSidebar {
     shell: WeakEntity<RatrixShell>,
+    gate: SidebarCacheGate,
 }
 
 impl gpui::Render for CachedLayoutBSidebar {
@@ -56,6 +57,8 @@ impl gpui::Render for CachedLayoutBSidebar {
         let Some(shell) = self.shell.upgrade() else {
             return div().into_any_element();
         };
+        let fp = compute_shell_sidebar_fingerprint(shell.read(cx), current_unix_ms());
+        self.gate.record_rendered(fp);
         shell.update(cx, |shell, shell_cx| {
             render_layout_b_sidebar_contents(shell, shell_cx)
         })
@@ -88,11 +91,20 @@ fn get_or_create_layout_b_sidebar(cx: &mut Context<RatrixShell>) -> Entity<Cache
     let shell_weak = shell_entity.downgrade();
     let sidebar = cx.new(move |sidebar_cx| {
         sidebar_cx
-            .observe(&shell_entity, |_, _, cx| {
-                cx.notify();
-            })
+            .observe(
+                &shell_entity,
+                |sidebar: &mut CachedLayoutBSidebar, shell, cx| {
+                    let fp = compute_shell_sidebar_fingerprint(shell.read(cx), current_unix_ms());
+                    if sidebar.gate.observe_fingerprint(fp) {
+                        cx.notify();
+                    }
+                },
+            )
             .detach();
-        CachedLayoutBSidebar { shell: shell_weak }
+        CachedLayoutBSidebar {
+            shell: shell_weak,
+            gate: SidebarCacheGate::new(),
+        }
     });
     LAYOUT_B_CACHED_SIDEBARS.with(|map| {
         map.borrow_mut().insert(shell_id, sidebar.clone());

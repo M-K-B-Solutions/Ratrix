@@ -1666,4 +1666,97 @@ mod tests {
         assert!(atlas.take_dropped_textures());
         Ok(())
     }
+
+    #[test]
+    fn steady_state_60hz_alternating_video_swaps_zero_texture_reallocs_and_gen_bumps()
+    -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let make_key = |id: usize| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+
+        // Exercise both 1920x1080 (remote 1080p share) and 1024x1024 (padded local preview).
+        for &(w, h) in &[(1920i32, 1080i32), (1024i32, 1024i32)] {
+            let atlas = WgpuAtlas::new(
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                wgpu::TextureFormat::Bgra8Unorm,
+            );
+            let size = Size {
+                width: DevicePixels(w),
+                height: DevicePixels(h),
+            };
+            let bytes = vec![0u8; (w as usize) * (h as usize) * 4];
+
+            // Double-buffered warmup: frame 1 and frame 2 overlap during paint before frame 1
+            // is evicted at finish_frame().
+            let tile1 = atlas
+                .get_or_insert_with(make_key(1), &mut || {
+                    Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
+                })?
+                .context("warmup tile 1")?;
+            let gen1 = atlas
+                .get_texture_info(tile1.texture_id)
+                .context("warmup info 1")?
+                .generation;
+
+            let tile2 = atlas
+                .get_or_insert_with(make_key(2), &mut || {
+                    Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
+                })?
+                .context("warmup tile 2")?;
+            let gen2 = atlas
+                .get_texture_info(tile2.texture_id)
+                .context("warmup info 2")?
+                .generation;
+            assert_ne!(tile1.texture_id, tile2.texture_id);
+            atlas.remove(&make_key(1));
+
+            let warmup_next_gen = atlas.state.lock().backend.next_texture_generation;
+            let warmup_dropped = atlas.state.lock().backend.dropped_texture_count;
+            let warmup_hits = atlas.state.lock().backend.recycled_hits;
+            assert_eq!(warmup_hits, 0);
+
+            // 60 steady-state alternating frames (1 s at 60 Hz): 100% recycled slot hits,
+            // 0 texture reallocations, and 0 texture_generation bumps.
+            let steady_frames = 60usize;
+            for frame_id in 3..(3 + steady_frames) {
+                let tile = atlas
+                    .get_or_insert_with(make_key(frame_id), &mut || {
+                        Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
+                    })?
+                    .context("steady-state video tile")?;
+                let info = atlas
+                    .get_texture_info(tile.texture_id)
+                    .context("steady-state info")?;
+                if frame_id % 2 == 1 {
+                    assert_eq!(tile.texture_id, tile1.texture_id);
+                    assert_eq!(info.generation, gen1);
+                } else {
+                    assert_eq!(tile.texture_id, tile2.texture_id);
+                    assert_eq!(info.generation, gen2);
+                }
+                atlas.remove(&make_key(frame_id - 1));
+            }
+
+            let lock = atlas.state.lock();
+            assert_eq!(
+                lock.backend.recycled_hits - warmup_hits,
+                steady_frames as u64,
+                "expected 100% recycled hit rate for {w}x{h}"
+            );
+            assert_eq!(
+                lock.backend.next_texture_generation, warmup_next_gen,
+                "expected 0 texture_generation bumps in steady state for {w}x{h}"
+            );
+            assert_eq!(
+                lock.backend.dropped_texture_count, warmup_dropped,
+                "expected 0 texture drops/reallocations in steady state for {w}x{h}"
+            );
+        }
+        Ok(())
+    }
 }

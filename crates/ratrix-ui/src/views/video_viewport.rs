@@ -11,9 +11,10 @@
 //! `gpui_platform` pairs `gpui_renderer_wgpu` on Linux with unvendored `gpui_renderer_d3d11` on
 //! Windows. Until upstream GPUI exposes a cross-platform planar YUV surface primitive, this
 //! viewport uses the zero-alloc pooled BGRA fast path:
-//! - Reuses pre-allocated BGRA backing buffers via [`VideoBgraBufferPool`] (fixed cap = 3 slots)
+//! - Reuses pre-allocated BGRA backing buffers via [`VideoBgraBufferPool`] (fixed cap = 2 slots)
 //!   without zero-filling active pixels overwritten by SIMD conversion (only zeroing padding
-//!   regions when `padded > content`), releasing all pooled memory on `clear_stream` / `Drop`.
+//!   regions when reusing a pooled buffer with `padded > content`), releasing all pooled memory
+//!   on `clear_stream` / `Drop`.
 //! - Releases decoded `UiVideoFrame` NV12/I420 buffers back to `RemoteVideoBufferPool` immediately
 //!   after conversion (no per-frame `last_raw_frame` retention; only snapshots on `suspend_stream`).
 //! - Retires previous `RenderImage`s deterministically inside `paint()` via `cx.drop_image(...)`
@@ -41,8 +42,9 @@ use crate::{
     viewport_report::quantize_viewport_dim,
 };
 
-/// Fixed upper bound on pooled BGRA frame buffers held by a single [`VideoViewport`].
-pub const BGRA_POOL_MAX_BUFFERS: usize = 3;
+/// Fixed upper bound on pooled BGRA frame buffers held by a single [`VideoViewport`]
+/// (double-buffered; saves ~8.3 MB heap at 1080p compared to 3 slots).
+pub const BGRA_POOL_MAX_BUFFERS: usize = 2;
 
 /// Maximum single BGRA buffer capacity eligible for pooling (`16 MiB`, covers up to 1440p BGRA).
 pub const BGRA_POOL_MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
@@ -136,9 +138,12 @@ impl VideoBgraBufferPool {
         }
     }
 
-    /// Acquires an initialized `Vec<u8>` of exact length `total_bytes`, reusing a pooled buffer
-    /// without re-zeroing already-initialized bytes whenever available.
-    pub(crate) fn acquire(&self, total_bytes: usize) -> Vec<u8> {
+    /// Acquires an initialized `Vec<u8>` of exact length `total_bytes`, returning `(buf, reused)`.
+    ///
+    /// When `reused` is `false`, `buf` is freshly zero-initialized so callers can skip
+    /// [`zero_bgra_padding_regions`] completely. When `reused` is `true`, active pixels are
+    /// overwritten without re-zeroing and only padding regions (if any) need clearing.
+    pub(crate) fn acquire(&self, total_bytes: usize) -> (Vec<u8>, bool) {
         let reused = {
             let mut guard = self
                 .buffers
@@ -157,9 +162,9 @@ impl VideoBgraBufferPool {
             } else {
                 buf.resize(total_bytes, 0);
             }
-            buf
+            (buf, true)
         } else {
-            vec![0u8; total_bytes]
+            (vec![0u8; total_bytes], false)
         }
     }
 
@@ -285,6 +290,7 @@ fn convert_frame_into_bgra_buf(
     padded_h: u32,
     dst_stride: u32,
     active_bytes: usize,
+    needs_padding_zero: bool,
 ) -> Result<(), String> {
     let width = frame.width();
     let height = frame.height();
@@ -339,23 +345,37 @@ fn convert_frame_into_bgra_buf(
             let src_stride = frame.stride(0) as usize;
             let row_bytes = (width as usize) * 4;
             let dst_stride_usize = dst_stride as usize;
-            for row in 0..(height as usize) {
-                let src_start = row * src_stride;
-                let dst_start = row * dst_stride_usize;
-                let src_row = src
-                    .get(src_start..src_start + row_bytes)
-                    .ok_or("BGRA source row out of bounds")?;
-                let dst_row = &mut bgra[dst_start..dst_start + row_bytes];
-                dst_row.copy_from_slice(src_row);
-                let (chunks, _) = dst_row.as_chunks_mut::<4>();
+            if src_stride == dst_stride_usize && row_bytes == dst_stride_usize {
+                let src_slice = src
+                    .get(..active_bytes)
+                    .ok_or("BGRA source plane out of bounds")?;
+                let dst_slice = &mut bgra[..active_bytes];
+                dst_slice.copy_from_slice(src_slice);
+                let (chunks, _) = dst_slice.as_chunks_mut::<4>();
                 for px in chunks {
                     px[3] = 0xFF;
+                }
+            } else {
+                for row in 0..(height as usize) {
+                    let src_start = row * src_stride;
+                    let dst_start = row * dst_stride_usize;
+                    let src_row = src
+                        .get(src_start..src_start + row_bytes)
+                        .ok_or("BGRA source row out of bounds")?;
+                    let dst_row = &mut bgra[dst_start..dst_start + row_bytes];
+                    dst_row.copy_from_slice(src_row);
+                    let (chunks, _) = dst_row.as_chunks_mut::<4>();
+                    for px in chunks {
+                        px[3] = 0xFF;
+                    }
                 }
             }
         }
     }
 
-    zero_bgra_padding_regions(bgra, width, height, padded_w, padded_h);
+    if needs_padding_zero {
+        zero_bgra_padding_regions(bgra, width, height, padded_w, padded_h);
+    }
     Ok(())
 }
 
@@ -382,7 +402,7 @@ pub(crate) fn convert_frame_into_pooled_bgra(
         .checked_mul(height as usize)
         .ok_or_else(|| "active BGRA slice overflow".to_owned())?;
 
-    let mut bgra = pool.acquire(total_bytes);
+    let (mut bgra, reused_dirty) = pool.acquire(total_bytes);
     if let Err(err) = convert_frame_into_bgra_buf(
         frame,
         &mut bgra,
@@ -390,6 +410,7 @@ pub(crate) fn convert_frame_into_pooled_bgra(
         padded_h,
         dst_stride,
         active_bytes,
+        reused_dirty,
     ) {
         pool.release(bgra);
         return Err(err);
@@ -435,6 +456,7 @@ pub fn convert_frame_to_render_image(frame: &UiVideoFrame) -> Result<ConvertedVi
         padded_h,
         dst_stride,
         active_bytes,
+        false,
     )?;
 
     let rgba_buf = RgbaImage::from_raw(padded_w, padded_h, bgra)
@@ -1776,8 +1798,13 @@ mod tests {
         let pool = VideoBgraBufferPool::new();
         let frame_bytes = 1920 * 1080 * 4;
 
-        // First acquire allocates; fill with a non-zero sentinel and release back to pool.
-        let mut b1 = pool.acquire(frame_bytes);
+        // Double-buffered cap keeps transient heap bounded to 2 slots (~8.3 MB saved vs 3 slots).
+        assert_eq!(BGRA_POOL_MAX_BUFFERS, 2);
+
+        // First acquire allocates freshly zeroed memory (`reused == false`); fill with a non-zero
+        // sentinel and release back to pool.
+        let (mut b1, reused1) = pool.acquire(frame_bytes);
+        assert!(!reused1);
         assert_eq!(b1.len(), frame_bytes);
         let ptr1 = b1.as_ptr();
         b1[0] = 0xAB;
@@ -1785,8 +1812,10 @@ mod tests {
         pool.release(b1);
         assert_eq!(pool.len(), 1);
 
-        // Next acquire reuses exact backing allocation WITHOUT zero-filling active bytes.
-        let b2 = pool.acquire(frame_bytes);
+        // Next acquire reuses exact backing allocation (`reused == true`) WITHOUT zero-filling
+        // active bytes.
+        let (b2, reused2) = pool.acquire(frame_bytes);
+        assert!(reused2);
         assert_eq!(b2.as_ptr(), ptr1);
         assert_eq!(b2[0], 0xAB);
         assert_eq!(b2[frame_bytes - 1], 0xCD);

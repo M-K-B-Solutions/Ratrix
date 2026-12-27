@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, relative, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
-    SharedString, StyleRefinement, Window,
+    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
+    SharedString, Window,
 };
 use ratrix_core::{mxid_localpart, AppState, LayoutMode, RoomItem};
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
@@ -988,14 +988,6 @@ pub(crate) fn clear_room_call_participants_cache() {
     });
 }
 
-/// Definite full-bleed layout style for `VideoViewport` when mounted via GPUI 0.3 `Entity::cached`.
-fn video_viewport_cached_style() -> StyleRefinement {
-    let mut style = StyleRefinement::default();
-    style.size.width = Some(relative(1.0).into());
-    style.size.height = Some(relative(1.0).into());
-    style
-}
-
 /// Computes the effective live participant count for `room_id`, merging MatrixRTC signaling and
 /// the local user's active LiveKit SFU session without double-counting.
 pub fn effective_room_call_count(
@@ -1783,12 +1775,7 @@ pub fn render_call_stage(
                     }
                 }),
             )
-            .child(
-                shell
-                    .video_viewport
-                    .clone()
-                    .cached(video_viewport_cached_style()),
-            )
+            .child(shell.video_viewport.clone())
             .when(is_local_preview, |canvas| {
                 canvas
                     .on_mouse_down(

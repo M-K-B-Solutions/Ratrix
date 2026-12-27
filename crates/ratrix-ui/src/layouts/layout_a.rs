@@ -34,10 +34,14 @@ use crate::{
     },
     rtc_bridge::UiRtcState,
     shell::RatrixShell,
-    style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
+    style::{
+        classify_call_quality, mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb,
+        mono_toggle_button,
+    },
     timeline_state::derive_monogram_initials,
     views::call_stage::{
         cached_room_call_participants, clear_room_call_participants_cache, CallParticipantBadge,
+        CallStageOverride,
     },
 };
 
@@ -272,12 +276,305 @@ impl SidebarRoomListCache {
     }
 }
 
+/// Pure invalidation gate for [`CachedLayoutASidebar`] and [`CachedLayoutBSidebar`].
+///
+/// Tracks the last rendered sidebar content fingerprint so unrelated `RatrixShell` notifies
+/// (60 Hz video frames, telemetry HUD updates, mic meter levels, composer typing) do not
+/// call `cx.notify()` on the cached sidebar entity or trigger a GPUI `CachedView` rebuild.
+#[derive(Debug, Default)]
+pub(crate) struct SidebarCacheGate {
+    last_fingerprint: Option<u64>,
+    invalidations: u64,
+    skips: u64,
+}
+
+impl SidebarCacheGate {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records the fingerprint just rendered so the first shell notify compares against it.
+    #[inline]
+    pub(crate) fn record_rendered(&mut self, fingerprint: u64) {
+        self.last_fingerprint = Some(fingerprint);
+    }
+
+    /// Returns `true` (and updates `last_fingerprint`) only when `fingerprint` differs from the
+    /// last rendered/observed sidebar state.
+    #[inline]
+    pub(crate) fn observe_fingerprint(&mut self, fingerprint: u64) -> bool {
+        if self.last_fingerprint == Some(fingerprint) {
+            self.skips = self.skips.saturating_add(1);
+            false
+        } else {
+            self.last_fingerprint = Some(fingerprint);
+            self.invalidations = self.invalidations.saturating_add(1);
+            true
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn invalidations(&self) -> u64 {
+        self.invalidations
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn skips(&self) -> u64 {
+        self.skips
+    }
+}
+
+/// Pure, zero-allocation input snapshot for [`compute_sidebar_cache_fingerprint`].
+pub(crate) struct SidebarFingerprintInputs<'a> {
+    pub state: &'a AppState,
+    pub rtc: &'a UiRtcState,
+    pub local_speaking: bool,
+    pub call_stage_override: CallStageOverride,
+    pub has_active_call_video: bool,
+    pub dm_modal_open: bool,
+    pub create_space_modal_open: bool,
+    pub room_modal_open: bool,
+    pub quick_switcher_open: bool,
+    pub space_header_active: bool,
+    pub voice_details_open: bool,
+    pub open_mixer_participant_id: Option<&'a str>,
+    pub now_ms: u64,
+    pub avatar_state_tag: &'a dyn Fn(&str) -> u8,
+}
+
+/// Computes a deterministic, zero-allocation content fingerprint over every field rendered by
+/// `CachedLayoutASidebar` and `CachedLayoutBSidebar`.
+///
+/// Deliberately excludes video frame ticks, `VideoViewport` state, composer input, timeline
+/// content, and telemetry fields that are not displayed in the sidebar (RTT/quality are only
+/// hashed when the docked mini call bar is actually visible).
+pub(crate) fn compute_sidebar_cache_fingerprint(inputs: &SidebarFingerprintInputs<'_>) -> u64 {
+    let state = inputs.state;
+    let rtc = inputs.rtc;
+    let mut h = DefaultHasher::new();
+
+    std::mem::discriminant(&state.layout).hash(&mut h);
+    state.auth.user_id().hash(&mut h);
+    state.active_space_id.hash(&mut h);
+    state.active_room_id.hash(&mut h);
+
+    if let Some(uid) = state.auth.user_id() {
+        state
+            .known_display_name_for_sender(&state.active_room_id, uid)
+            .hash(&mut h);
+        if let Some(mxc) = state.known_avatar_url_for_user(&state.active_room_id, uid) {
+            mxc.hash(&mut h);
+            (inputs.avatar_state_tag)(mxc).hash(&mut h);
+        }
+    }
+
+    state.spaces.len().hash(&mut h);
+    for space in state.spaces.iter() {
+        space.id.hash(&mut h);
+        space.code.hash(&mut h);
+        space.name.hash(&mut h);
+        space.is_synthetic_dm_bucket.hash(&mut h);
+        space.child_room_ids.len().hash(&mut h);
+        for cid in &space.child_room_ids {
+            cid.hash(&mut h);
+        }
+        if !space.is_synthetic_dm_bucket {
+            if let Some(mxc) = state.space_avatar_url(&space.id) {
+                mxc.hash(&mut h);
+                (inputs.avatar_state_tag)(mxc).hash(&mut h);
+            }
+        }
+    }
+
+    state.rooms.len().hash(&mut h);
+    for room in state.rooms.iter() {
+        room.id.hash(&mut h);
+        room.name.hash(&mut h);
+        room.space_id.hash(&mut h);
+        std::mem::discriminant(&room.kind).hash(&mut h);
+        room.is_direct.hash(&mut h);
+        room.dm_peer_mxid.hash(&mut h);
+        room.is_invited.hash(&mut h);
+        room.unread_count.hash(&mut h);
+        room.last_activity_ts.hash(&mut h);
+        room.active_participants.hash(&mut h);
+        std::mem::discriminant(&state.room_notification_mode_for(&room.id)).hash(&mut h);
+        should_show_room_draft_badge(
+            &room.id,
+            &state.active_room_id,
+            room.is_invited,
+            state.room_draft_for(&room.id),
+        )
+        .hash(&mut h);
+    }
+
+    state.pending_invites.len().hash(&mut h);
+    for inv in &state.pending_invites {
+        inv.room_id.hash(&mut h);
+        inv.name.hash(&mut h);
+        inv.inviter.hash(&mut h);
+        inv.is_direct.hash(&mut h);
+    }
+
+    state.dm_peer_statuses.len().hash(&mut h);
+    for (rid, status) in &state.dm_peer_statuses {
+        rid.hash(&mut h);
+        std::mem::discriminant(status).hash(&mut h);
+    }
+
+    if let Some(inc) = &state.incoming_call {
+        1_u8.hash(&mut h);
+        inc.room_id.hash(&mut h);
+        inc.received_ts_ms.hash(&mut h);
+    } else {
+        0_u8.hash(&mut h);
+    }
+
+    state.knocked_room_ids.len().hash(&mut h);
+    for rid in &state.knocked_room_ids {
+        rid.hash(&mut h);
+    }
+
+    let unjoined = state.unjoined_rooms_for_space(&state.active_space_id);
+    unjoined.len().hash(&mut h);
+    for preview in unjoined {
+        preview.room_id.hash(&mut h);
+        preview.name.hash(&mut h);
+        preview.is_voice.hash(&mut h);
+        std::mem::discriminant(&preview.join_rule).hash(&mut h);
+    }
+
+    state.active_call_members.len().hash(&mut h);
+    for (rid, members) in &state.active_call_members {
+        rid.hash(&mut h);
+        for m in members {
+            if m.is_live_at(inputs.now_ms) {
+                m.user_id.hash(&mut h);
+                m.display_name.hash(&mut h);
+                m.avatar_url.hash(&mut h);
+                state
+                    .known_display_name_for_sender(rid, &m.user_id)
+                    .hash(&mut h);
+                if let Some(mxc) = state.known_avatar_url_for_user(rid, &m.user_id) {
+                    mxc.hash(&mut h);
+                    (inputs.avatar_state_tag)(mxc).hash(&mut h);
+                }
+            }
+        }
+    }
+
+    let call_active = rtc.connection.is_active();
+    std::mem::discriminant(&rtc.connection).hash(&mut h);
+    rtc.active_room_id.hash(&mut h);
+    rtc.mic_muted.hash(&mut h);
+    rtc.mic_force_muted_by_room.hash(&mut h);
+    rtc.deafened.hash(&mut h);
+    rtc.active_screenshare.is_some().hash(&mut h);
+    rtc.local_screenshare_audio_active.hash(&mut h);
+    rtc.local_testing_mic.hash(&mut h);
+    if call_active {
+        inputs.local_speaking.hash(&mut h);
+    }
+    rtc.participants.len().hash(&mut h);
+    for (key, p) in &rtc.participants {
+        key.hash(&mut h);
+        p.participant_id.hash(&mut h);
+        p.user_id.hash(&mut h);
+        p.display_name.hash(&mut h);
+        p.is_speaking.hash(&mut h);
+        p.mic_muted_remotely.hash(&mut h);
+        p.voice_locally_muted().hash(&mut h);
+        p.voice_gain().to_bits().hash(&mut h);
+        p.has_screenshare_video.hash(&mut h);
+        p.screenshare_video_track_ids.hash(&mut h);
+        p.screenshare_video_subscribed.hash(&mut h);
+        p.has_screenshare_audio.hash(&mut h);
+        p.screenshare_audio_subscribed.hash(&mut h);
+        p.screenshare_audio_locally_muted().hash(&mut h);
+        p.screenshare_audio_gain().to_bits().hash(&mut h);
+        p.testing_mic.hash(&mut h);
+        if let Some(ref active_rid) = rtc.active_room_id {
+            state
+                .known_display_name_for_sender(active_rid, &p.participant_id)
+                .hash(&mut h);
+            if let Some(mxc) = state.known_avatar_url_for_user(active_rid, &p.participant_id) {
+                mxc.hash(&mut h);
+                (inputs.avatar_state_tag)(mxc).hash(&mut h);
+            }
+        }
+    }
+
+    let is_voice_room = state
+        .active_room()
+        .is_some_and(|r| r.kind == RoomKind::Voice);
+    let call_vis = CallUiVisibility::compute_with_media(
+        state.layout,
+        call_active,
+        inputs.call_stage_override,
+        inputs.has_active_call_video,
+        &state.active_room_id,
+        rtc.active_room_id.as_deref(),
+        is_voice_room,
+    );
+    call_vis.show_mini_call_bar.hash(&mut h);
+    if call_vis.show_mini_call_bar && call_active {
+        rtc.telemetry.rtt_ms.hash(&mut h);
+        std::mem::discriminant(&classify_call_quality(
+            rtc.telemetry.rtt_ms,
+            rtc.telemetry.packet_loss_pct,
+        ))
+        .hash(&mut h);
+    }
+
+    inputs.dm_modal_open.hash(&mut h);
+    inputs.create_space_modal_open.hash(&mut h);
+    inputs.room_modal_open.hash(&mut h);
+    inputs.quick_switcher_open.hash(&mut h);
+    inputs.space_header_active.hash(&mut h);
+    inputs.voice_details_open.hash(&mut h);
+    inputs.open_mixer_participant_id.hash(&mut h);
+    h.finish()
+}
+
+/// Computes the sidebar cache fingerprint directly from a live [`RatrixShell`].
+pub(crate) fn compute_shell_sidebar_fingerprint(shell: &RatrixShell, now_ms: u64) -> u64 {
+    let state = shell.state();
+    let rtc = shell.rtc_state();
+    let active_space_id = &state.active_space_id;
+    let space_header_active = shell.is_space_header_actions_menu_open(active_space_id)
+        || shell.is_space_settings_modal_open();
+    let avatar_state_tag = |mxc: &str| shell.media_assets.state_tag(mxc);
+    compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
+        state,
+        rtc,
+        local_speaking: shell.mic_meter().gate_open,
+        call_stage_override: shell.call_stage_override,
+        has_active_call_video: shell.has_active_call_video(),
+        dm_modal_open: shell.is_dm_modal_open(),
+        create_space_modal_open: shell.is_create_space_modal_open(),
+        room_modal_open: shell.is_room_modal_open(),
+        quick_switcher_open: shell.is_quick_jump_open(),
+        space_header_active,
+        voice_details_open: shell.voice_details_popover.is_some(),
+        open_mixer_participant_id: shell
+            .participant_mixer_popover
+            .as_ref()
+            .map(|p| p.participant_id.as_str()),
+        now_ms,
+        avatar_state_tag: &avatar_state_tag,
+    })
+}
+
 /// Cached GPUI 0.3 view wrapping Layout A's non-focused Space Rail + Room Tree + Bottom User Bar.
 ///
-/// Subscribes to `RatrixShell` via `cx.observe` so `VideoViewport` 60 Hz `cx.notify()` ticks
-/// never dirty or rebuild this subtree.
+/// Subscribes to `RatrixShell` via `cx.observe` gated by [`SidebarCacheGate`] so `VideoViewport`
+/// 60 Hz ticks and unrelated shell/telemetry updates never dirty or rebuild this subtree.
 struct CachedLayoutASidebar {
     shell: WeakEntity<RatrixShell>,
+    gate: SidebarCacheGate,
 }
 
 impl gpui::Render for CachedLayoutASidebar {
@@ -285,6 +582,8 @@ impl gpui::Render for CachedLayoutASidebar {
         let Some(shell) = self.shell.upgrade() else {
             return div().into_any_element();
         };
+        let fp = compute_shell_sidebar_fingerprint(shell.read(cx), current_unix_ms());
+        self.gate.record_rendered(fp);
         shell.update(cx, |shell, shell_cx| {
             render_layout_a_sidebar_contents(shell, shell_cx)
         })
@@ -341,11 +640,20 @@ fn get_or_create_layout_a_sidebar(cx: &mut Context<RatrixShell>) -> Entity<Cache
     let shell_weak = shell_entity.downgrade();
     let sidebar = cx.new(move |sidebar_cx| {
         sidebar_cx
-            .observe(&shell_entity, |_, _, cx| {
-                cx.notify();
-            })
+            .observe(
+                &shell_entity,
+                |sidebar: &mut CachedLayoutASidebar, shell, cx| {
+                    let fp = compute_shell_sidebar_fingerprint(shell.read(cx), current_unix_ms());
+                    if sidebar.gate.observe_fingerprint(fp) {
+                        cx.notify();
+                    }
+                },
+            )
             .detach();
-        CachedLayoutASidebar { shell: shell_weak }
+        CachedLayoutASidebar {
+            shell: shell_weak,
+            gate: SidebarCacheGate::new(),
+        }
     });
     LAYOUT_A_CACHED_SIDEBARS.with(|map| {
         map.borrow_mut().insert(shell_id, sidebar.clone());
@@ -2165,5 +2473,197 @@ mod tests {
             .collect();
         assert_eq!(ids_call, vec!["!dm-alice:hs", "!dm-bob:hs"]);
         assert!(cache.revision() > rev_before_call);
+    }
+
+    #[test]
+    fn cached_sidebar_gate_skips_unrelated_video_and_telemetry_ticks_and_invalidates_on_sidebar_change(
+    ) {
+        use ratrix_core::{AppState, AuthState, LayoutMode, RoomKind, SessionMeta};
+
+        use super::{
+            compute_sidebar_cache_fingerprint, SidebarCacheGate, SidebarFingerprintInputs,
+        };
+        use crate::{
+            rtc_bridge::{UiCallConnectionState, UiCallTelemetry, UiRtcState},
+            views::call_stage::CallStageOverride,
+        };
+
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@me:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "DEVME".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.active_space_id = "!space:hs".to_owned();
+        state.active_room_id = "!voice:hs".to_owned();
+        let mut voice_room = make_room("Voice", RoomKind::Voice, false, false);
+        voice_room.id = "!voice:hs".to_owned();
+        voice_room.space_id = "!space:hs".to_owned();
+        let mut chat_room = make_room("General", RoomKind::Text, false, false);
+        chat_room.id = "!chat:hs".to_owned();
+        chat_room.space_id = "!space:hs".to_owned();
+        state.rooms = Arc::new(vec![voice_room, chat_room]);
+
+        let mut rtc = UiRtcState {
+            connection: UiCallConnectionState::Connected,
+            active_room_id: Some("!voice:hs".to_owned()),
+            ..Default::default()
+        };
+        let avatar_tag = |_: &str| 0u8;
+
+        // Verify both Layout A and Layout B cached sidebar gates stay completely clean across
+        // 60 simulated video-frame / shell / telemetry ticks while viewing the active call room.
+        for layout in [LayoutMode::LayoutA, LayoutMode::LayoutB] {
+            state.layout = layout;
+            let mut gate = SidebarCacheGate::new();
+
+            // 60 Hz video ticks + changing video/audio telemetry (FPS/bitrate) MUST NOT
+            // invalidate the cached sidebar in either layout. In Layout B (`show_mini_call_bar`
+            // is false), even RTT/loss changes MUST NOT invalidate the sidebar.
+            rtc.telemetry.rtt_ms = Some(20);
+            let initial_fp = compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
+                state: &state,
+                rtc: &rtc,
+                local_speaking: false,
+                call_stage_override: CallStageOverride::Auto,
+                has_active_call_video: true,
+                dm_modal_open: false,
+                create_space_modal_open: false,
+                room_modal_open: false,
+                quick_switcher_open: false,
+                space_header_active: false,
+                voice_details_open: false,
+                open_mixer_participant_id: None,
+                now_ms: 10_000,
+                avatar_state_tag: &avatar_tag,
+            });
+            gate.record_rendered(initial_fp);
+
+            for tick in 0..60u32 {
+                rtc.telemetry = UiCallTelemetry {
+                    rtt_ms: if layout == LayoutMode::LayoutB {
+                        Some(20 + tick)
+                    } else {
+                        Some(20)
+                    },
+                    packet_loss_pct: if layout == LayoutMode::LayoutB {
+                        (tick % 5) as f32 * 0.1
+                    } else {
+                        0.0
+                    },
+                    fps: 60.0 - (tick % 3) as f32,
+                    video_bitrate_kbps: 4_000 + tick * 25,
+                    audio_bitrate_kbps: 64 + (tick % 4),
+                    ..Default::default()
+                };
+                let fp = compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
+                    state: &state,
+                    rtc: &rtc,
+                    local_speaking: false,
+                    call_stage_override: CallStageOverride::Auto,
+                    has_active_call_video: true,
+                    dm_modal_open: false,
+                    create_space_modal_open: false,
+                    room_modal_open: false,
+                    quick_switcher_open: false,
+                    space_header_active: false,
+                    voice_details_open: false,
+                    open_mixer_participant_id: None,
+                    now_ms: 10_000 + u64::from(tick) * 16,
+                    avatar_state_tag: &avatar_tag,
+                });
+                assert!(
+                    !gate.observe_fingerprint(fp),
+                    "sidebar must not invalidate on unrelated tick {tick} in {layout:?}"
+                );
+            }
+            assert_eq!(gate.invalidations(), 0);
+            assert_eq!(gate.skips(), 60);
+
+            // Unread badge change in a sidebar room MUST invalidate immediately.
+            Arc::make_mut(&mut state.rooms)[1].unread_count = 3;
+            let unread_fp = compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
+                state: &state,
+                rtc: &rtc,
+                local_speaking: false,
+                call_stage_override: CallStageOverride::Auto,
+                has_active_call_video: true,
+                dm_modal_open: false,
+                create_space_modal_open: false,
+                room_modal_open: false,
+                quick_switcher_open: false,
+                space_header_active: false,
+                voice_details_open: false,
+                open_mixer_participant_id: None,
+                now_ms: 11_000,
+                avatar_state_tag: &avatar_tag,
+            });
+            assert!(gate.observe_fingerprint(unread_fp));
+            assert_eq!(gate.invalidations(), 1);
+            Arc::make_mut(&mut state.rooms)[1].unread_count = 0;
+
+            // Toggling local speaking state in an active call MUST invalidate immediately.
+            let speaking_fp = compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
+                state: &state,
+                rtc: &rtc,
+                local_speaking: true,
+                call_stage_override: CallStageOverride::Auto,
+                has_active_call_video: true,
+                dm_modal_open: false,
+                create_space_modal_open: false,
+                room_modal_open: false,
+                quick_switcher_open: false,
+                space_header_active: false,
+                voice_details_open: false,
+                open_mixer_participant_id: None,
+                now_ms: 11_016,
+                avatar_state_tag: &avatar_tag,
+            });
+            assert!(gate.observe_fingerprint(speaking_fp));
+            assert_eq!(gate.invalidations(), 2);
+        }
+
+        // In Layout A when viewing a DIFFERENT room than the active call, the docked mini call
+        // bar IS visible so an RTT change MUST invalidate the sidebar.
+        state.layout = LayoutMode::LayoutA;
+        state.active_room_id = "!chat:hs".to_owned();
+        let mut mini_gate = SidebarCacheGate::new();
+        rtc.telemetry.rtt_ms = Some(25);
+        let fp_a = compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
+            state: &state,
+            rtc: &rtc,
+            local_speaking: false,
+            call_stage_override: CallStageOverride::Auto,
+            has_active_call_video: false,
+            dm_modal_open: false,
+            create_space_modal_open: false,
+            room_modal_open: false,
+            quick_switcher_open: false,
+            space_header_active: false,
+            voice_details_open: false,
+            open_mixer_participant_id: None,
+            now_ms: 12_000,
+            avatar_state_tag: &avatar_tag,
+        });
+        mini_gate.record_rendered(fp_a);
+        rtc.telemetry.rtt_ms = Some(48);
+        let fp_b = compute_sidebar_cache_fingerprint(&SidebarFingerprintInputs {
+            state: &state,
+            rtc: &rtc,
+            local_speaking: false,
+            call_stage_override: CallStageOverride::Auto,
+            has_active_call_video: false,
+            dm_modal_open: false,
+            create_space_modal_open: false,
+            room_modal_open: false,
+            quick_switcher_open: false,
+            space_header_active: false,
+            voice_details_open: false,
+            open_mixer_participant_id: None,
+            now_ms: 13_000,
+            avatar_state_tag: &avatar_tag,
+        });
+        assert!(mini_gate.observe_fingerprint(fp_b));
     }
 }
