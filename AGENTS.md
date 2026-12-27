@@ -29,13 +29,26 @@ Full specification reference: `@docs/SPEC.md`
 
 ## Performance & Resource-Leak Prevention Invariants
 
-Every future slice and PR MUST enforce:
-1. **Bounded caches only:** Explicit max entries/bytes on every in-memory cache, `cx.drop_image(...)` on every evicted `Arc<RenderImage>`, and a deterministic eviction unit test.
-2. **Single-owner task/timer cancellation:** Store every Tokio task, ringtone loop, or debounce timer in an explicit handle (`JoinHandle` / `AbortHandle` / cancellation token) and cancel it on logout, room switch, call end, and tray hide.
-3. **Zero per-event OS handles:** Never open per-cue PipeWire/WASAPI streams or allocate per-frame GPU resources; wrap all OS media handles in RAII drop guards.
-4. **Day-1 `close_to_tray` teardown hook:** Any new texture, canvas, or audio buffer subsystem must release its resources in the tray-hide teardown path (`closed_to_tray` `vram_mb.max <= 5.0 MB`).
-5. **Mandatory pre-merge hands-free perf gate:** Run `python3 scripts/perf_baseline.py --auto --sample-seconds 5 --settle-seconds 3 --compare <latest-baseline> --fail-on-regression` on `integrate/vX.Y.Z` before fast-forwarding `main`.
-6. **Gate on real memory, not shared-mapping noise:** Raw `rss_mb` spikes driven by kernel shared/file hugepages (`shared_clean_mb` + `file_pmd_mapped_mb` >= 70% of RSS delta with `pss_mb` and `private_dirty_mb` passing) are downgraded to `INFO` (`shared-mapping-noise`); real `pss_mb`, `private_dirty_mb`, `heap_plus_anon_mb`, VRAM, FD, and thread regressions fail hard.
+Treat **CPU cycles, RAM (`PSS`/`Private_Dirty`/`heap_plus_anon`), and VRAM** as hard engineering constraints alongside correctness. Every slice and PR MUST enforce:
+
+- **CPU Cycles & Idle Discipline:**
+  - Target `~0%` idle CPU: zero busy loops, zero unnecessary polling timers, and zero full-window GPUI re-renders when state has not changed.
+  - Debounce and coalesce sync, UI, and telemetry ticks instead of processing redundant updates.
+  - Keep audio RT callbacks (`fill_output` / capture) 100% wait-free and allocation-free (no locks, I/O, or heap allocations on the audio thread).
+  - Avoid per-frame CPU pixel copies/conversions on hot video paths; prefer direct GPU, NV12, or SIMD paths.
+- **Memory (`PSS`, `Private_Dirty`, `heap_plus_anon`) Discipline:**
+  - Pre-allocate and reuse frame and audio buffers instead of allocating per frame or per event.
+  - Bound every in-memory cache with explicit max entry and byte limits, and ship a deterministic eviction unit test.
+  - Drop or shrink transient call, screenshare, and modal buffers immediately on teardown—never lazily on next open.
+  - Store every Tokio task, ringtone loop, or debounce timer in a single-owner handle (`JoinHandle` / `AbortHandle` / cancellation token) and cancel it on logout, room switch, call end, and tray hide.
+  - Gate on real memory, not shared-mapping noise: raw `rss_mb` spikes driven by kernel shared/file hugepages (`shared_clean_mb` + `file_pmd_mapped_mb` >= 70% of RSS delta with `pss_mb` and `private_dirty_mb` passing) downgrade to `INFO` (`shared-mapping-noise`); real `pss_mb`, `private_dirty_mb`, `heap_plus_anon_mb`, VRAM, FD, and thread regressions fail hard.
+- **VRAM & GPU Handle Discipline:**
+  - Call `cx.drop_image(...)` on every evicted, replaced, or cleared `Arc<RenderImage>`.
+  - Release GPU textures, video pools, staging buffers, and NVENC/NVDEC surfaces immediately when a stream or call stops (zero sticky VRAM delta post-disconnect).
+  - Hook every new texture, canvas, or audio buffer subsystem into the day-1 `close_to_tray` teardown path to preserve `0.0 MB` VRAM teardown (`closed_to_tray` `vram_mb.max <= 5.0 MB` hard gate).
+  - Zero per-event OS handles: never open extra PipeWire/WASAPI streams or unmanaged threads (mix in-call cues into the active playback stream); wrap all OS media handles in RAII drop guards.
+- **Mandatory Pre-Merge Verification:**
+  - Every change touching UI render loops, sync, audio, video, or media MUST pass `python3 scripts/perf_baseline.py --auto --sample-seconds 5 --settle-seconds 3 --compare <latest-baseline> --fail-on-regression` on `integrate/vX.Y.Z` before fast-forwarding `main` (checking CPU%, `PSS`, `Private_Dirty`, `VRAM`, threads, FDs, and `closed_to_tray`).
 
 ## Mandatory "Test or Build a Tool" Rule
 

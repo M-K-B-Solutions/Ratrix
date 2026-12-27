@@ -8,12 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.4.14] - 2026-12-27
 
-48 kHz harmonic call and UI cue sounds with audio preferences, MSC4075 + MSC4310 DM ringing with top-of-DM promotion and call history cards, and an automated 13-phase performance harness with hardened regression gates.
+48 kHz harmonic call and UI cue sounds with wait-free in-call mixing and audio preferences, MSC4075 + MSC4310 DM ringing with top-of-DM promotion and call history cards, and an automated 13-phase performance harness with hardened regression gates.
 
 ### Added
-- **48 kHz Harmonic Call & UI Cue Sounds (`2f5e86a`):** Synthesized 48 kHz stereo cues for participant join/leave (with 1.5 s join-burst suppression and deafen-awareness), local mute/unmute and deafen/undeafen feedback, modern harmonic incoming/outgoing ringtones, and a monochrome **Call & UI Sounds** section in Settings → Audio with volume, toggles, and `[TEST]` buttons.
-- **DM Ringing (MSC4075 + MSC4310), Top-of-DM Promotion & Call History Cards (`e7d058d`, `b47504a`):** Added `org.matrix.msc4310.rtc.decline` round-trip (stopping caller ringback and dismissing callee's other devices), OS desktop notifications for incoming rings when unfocused or in tray, hide-to-tray outgoing ringback handoff, 3-tier DM hop-to-top sorting (incoming ring → active call → recency) with `INCOMING CALL` badge, and monochrome `MISSED CALL` / `CALL DECLINED` / `CALL ENDED · MM:SS` timeline cards with `[CALL BACK]`.
-- **Automated 13-Phase Performance Harness & Hardened Regression Gates (`69ea33b`, `24f5493`, `92a3c4d`, `2b43ee0`):** Added opt-in `RATRIX_PERF_CONTROL_FILE` JSONL bridge, `in_tray` telemetry, smoothed synthetic `1920x1080@60` capture (preserving full 1080p60 resolution), hands-free `perf_baseline.py --auto` mode with `closed_to_tray` / `reopened_from_tray` phases, backward-compatible `--compare`, hardened `--fail-on-regression` gates (`pss_mb`, `private_dirty_mb`, `heap_plus_anon_mb`, `closed_to_tray` VRAM teardown, Linux shared-mapping RSS noise downgrade), and codified anti-leak invariants in `AGENTS.md`.
+- **48 kHz Harmonic Call & UI Cue Sounds (`2f5e86a`):** Synthesized 48 kHz stereo cues for participant join/leave (with 1.5 s burst suppression and deafen-aware routing), local mute/unmute and deafen/undeafen feedback, modern harmonic incoming/outgoing ringtones, RAII one-shot out-of-call playback, and a monochrome Settings → Audio **Call & UI Sounds** section (`[TEST]` previews, volume, toggles).
+- **DM Ringing (MSC4075 + MSC4310), Top-of-DM Promotion & Call History Cards (`e7d058d`, `b47504a`):** Added `org.matrix.msc4310.rtc.decline` round-trip (clearing caller ringback and callee's other devices), OS notifications when unfocused or in tray, hide-to-tray outgoing ringback handoff, 3-tier DM hop-to-top sorting (`INCOMING CALL` → active call → recency), and monochrome `MISSED CALL` / `CALL DECLINED` / `CALL ENDED · MM:SS` timeline cards with `[CALL BACK]`.
+- **Automated 13-Phase Performance Harness & Regression Gates (`69ea33b`, `24f5493`, `92a3c4d`, `2b43ee0`):** Added opt-in `RATRIX_PERF_CONTROL_FILE` JSONL bridge, `in_tray` telemetry, smoothed synthetic `1920x1080@60` capture (`MaintainResolution` preservation + live `OutboundRtp` telemetry), `perf_baseline.py --auto` with `closed_to_tray` / `reopened_from_tray` phases and live `vram=` output, generalized backward-compatible `--compare`, and hardened `--fail-on-regression` gates (`pss_mb`, `private_dirty_mb`, `heap_plus_anon_mb`, `closed_to_tray` VRAM teardown, and shared-mapping RSS / allocator-split downgrades).
+
+### Fixed
+- **Wait-Free In-Call Cue Mixing (`96443f9`):** Added a wait-free RT-safe `LocalCueMixer` inside `PlaybackRingReader::fill_output` to mix in-call cues directly into the active call playback stream, eliminating the extra PipeWire/WASAPI stream during calls while keeping out-of-call cues on RAII one-shot playback.
+- **Hide-to-Tray Outgoing Ringback Sync (`b47504a`):** Synced shell ringtone state to the coordinator on hide-to-tray so outgoing ringback hands off cleanly.
 
 ## [0.4.13] - 2026-12-27
 
