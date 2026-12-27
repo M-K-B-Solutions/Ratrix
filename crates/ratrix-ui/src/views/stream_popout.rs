@@ -1,11 +1,14 @@
 //! Standalone pop-out remote screenshare window, right-click context menu, and
 //! cross-OS `Keep Always on Top` capability gating (`SPEC.md` §4.4).
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, SharedString, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, SharedString, Task, Window,
 };
 use ratrix_theme::{palette, spacing, typography};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -34,6 +37,180 @@ pub const POPOUT_MIN_HEIGHT: f32 = 202.0;
 pub const POPOUT_CONTEXT_MENU_WIDTH: f32 = 356.0;
 pub const POPOUT_CONTEXT_MENU_HEIGHT_WITH_AUDIO: f32 = 264.0;
 pub const POPOUT_CONTEXT_MENU_HEIGHT_NO_AUDIO: f32 = 204.0;
+
+/// Duration of pointer inactivity before the pop-out `[DOCK BACK]` overlay auto-hides.
+pub const POPOUT_CHROME_IDLE_TIMEOUT: Duration = Duration::from_millis(2_250);
+
+/// Minimum spacing between idle timer task respawns during high-refresh (144 Hz+) mouse motion.
+pub const POPOUT_CHROME_REARM_THROTTLE: Duration = Duration::from_millis(250);
+
+/// Action emitted by [`PopoutChromeState`] for the GPUI view to apply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PopoutChromeAction {
+    pub needs_notify: bool,
+    pub arm_timer: Option<Duration>,
+    pub cancel_timer: bool,
+}
+
+/// Pure, cross-platform auto-hide state machine for the pop-out `[DOCK BACK]` overlay.
+///
+/// Never relies on root-div `.on_hover(...)` (which drops `MouseExited` on Wayland/X11/Win32);
+/// instead gates visibility on `window.is_window_hovered()`, reveals on `.on_mouse_move(...)`,
+/// pins while directly hovering the `[DOCK BACK]` button, and hides after [`POPOUT_CHROME_IDLE_TIMEOUT`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PopoutChromeState {
+    visible: bool,
+    hovering_dock_btn: bool,
+    idle_deadline: Option<Instant>,
+    last_rearm_at: Option<Instant>,
+}
+
+impl PopoutChromeState {
+    #[inline]
+    pub const fn is_dock_visible(&self, window_hovered: bool, context_menu_open: bool) -> bool {
+        window_hovered && !context_menu_open && (self.visible || self.hovering_dock_btn)
+    }
+
+    #[inline]
+    pub const fn is_hovering_dock_btn(&self) -> bool {
+        self.hovering_dock_btn
+    }
+
+    #[inline]
+    pub const fn idle_deadline(&self) -> Option<Instant> {
+        self.idle_deadline
+    }
+
+    pub fn reset(&mut self) -> bool {
+        let had_state = self.visible || self.hovering_dock_btn || self.idle_deadline.is_some();
+        self.visible = false;
+        self.hovering_dock_btn = false;
+        self.idle_deadline = None;
+        self.last_rearm_at = None;
+        had_state
+    }
+
+    /// Enforces `window.is_window_hovered()` on every render.
+    ///
+    /// Returns `true` when `!window_hovered` cleared active state (caller must cancel any idle task).
+    pub fn on_render_window_hover(&mut self, window_hovered: bool) -> bool {
+        if window_hovered {
+            return false;
+        }
+        self.reset()
+    }
+
+    /// Handles pointer motion over the pop-out canvas with 250 ms re-arm throttling.
+    pub fn on_mouse_move(
+        &mut self,
+        now: Instant,
+        window_hovered: bool,
+        context_menu_open: bool,
+    ) -> PopoutChromeAction {
+        if !window_hovered || context_menu_open {
+            let was_visible = self.visible || self.hovering_dock_btn;
+            self.reset();
+            return PopoutChromeAction {
+                needs_notify: was_visible,
+                arm_timer: None,
+                cancel_timer: true,
+            };
+        }
+
+        let was_visible = self.visible;
+        self.visible = true;
+        if self.hovering_dock_btn {
+            self.idle_deadline = None;
+            return PopoutChromeAction {
+                needs_notify: !was_visible,
+                arm_timer: None,
+                cancel_timer: true,
+            };
+        }
+
+        let should_rearm = !was_visible
+            || self.idle_deadline.is_none()
+            || self.last_rearm_at.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= POPOUT_CHROME_REARM_THROTTLE
+            });
+        if should_rearm {
+            self.last_rearm_at = Some(now);
+            self.idle_deadline = Some(now + POPOUT_CHROME_IDLE_TIMEOUT);
+            PopoutChromeAction {
+                needs_notify: !was_visible,
+                arm_timer: Some(POPOUT_CHROME_IDLE_TIMEOUT),
+                cancel_timer: false,
+            }
+        } else {
+            PopoutChromeAction {
+                needs_notify: false,
+                arm_timer: None,
+                cancel_timer: false,
+            }
+        }
+    }
+
+    /// Tracks hover exclusively on the small `[DOCK BACK]` button container.
+    pub fn on_dock_btn_hover(
+        &mut self,
+        hovered: bool,
+        now: Instant,
+        window_hovered: bool,
+        context_menu_open: bool,
+    ) -> PopoutChromeAction {
+        if !window_hovered || context_menu_open {
+            let was_visible = self.visible || self.hovering_dock_btn;
+            self.reset();
+            return PopoutChromeAction {
+                needs_notify: was_visible,
+                arm_timer: None,
+                cancel_timer: true,
+            };
+        }
+        if self.hovering_dock_btn == hovered {
+            return PopoutChromeAction::default();
+        }
+        self.hovering_dock_btn = hovered;
+        if hovered {
+            let was_visible = self.visible;
+            self.visible = true;
+            self.idle_deadline = None;
+            PopoutChromeAction {
+                needs_notify: !was_visible,
+                arm_timer: None,
+                cancel_timer: true,
+            }
+        } else {
+            self.last_rearm_at = Some(now);
+            self.idle_deadline = Some(now + POPOUT_CHROME_IDLE_TIMEOUT);
+            PopoutChromeAction {
+                needs_notify: false,
+                arm_timer: Some(POPOUT_CHROME_IDLE_TIMEOUT),
+                cancel_timer: false,
+            }
+        }
+    }
+
+    /// Invoked when the single-owner idle timer expires; returns `true` if visibility changed.
+    pub fn on_idle_timeout(&mut self, now: Instant, window_hovered: bool) -> bool {
+        if !window_hovered {
+            let was_visible = self.visible || self.hovering_dock_btn;
+            self.reset();
+            return was_visible;
+        }
+        if self.hovering_dock_btn {
+            self.idle_deadline = None;
+            return false;
+        }
+        if self.idle_deadline.is_some_and(|deadline| now < deadline) {
+            return false;
+        }
+        let was_visible = self.visible;
+        self.visible = false;
+        self.idle_deadline = None;
+        was_visible
+    }
+}
 
 /// Platform-neutral native window handle extracted safely via `raw-window-handle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,9 +309,16 @@ pub struct StreamPopoutView {
     always_on_top_fn: Option<WindowAlwaysOnTopFn>,
     always_on_top_error: Option<String>,
     context_menu_pos: Option<(f32, f32)>,
-    hovering_canvas: bool,
+    chrome: PopoutChromeState,
+    chrome_idle_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     pub(crate) _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl Drop for StreamPopoutView {
+    fn drop(&mut self) {
+        self.chrome_idle_task = None;
+    }
 }
 
 impl Focusable for StreamPopoutView {
@@ -177,9 +361,31 @@ impl StreamPopoutView {
             always_on_top_fn,
             always_on_top_error: None,
             context_menu_pos: None,
-            hovering_canvas: false,
+            chrome: PopoutChromeState::default(),
+            chrome_idle_task: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: Vec::new(),
+        }
+    }
+
+    fn apply_chrome_action(&mut self, action: PopoutChromeAction, cx: &mut Context<Self>) {
+        if action.cancel_timer {
+            self.chrome_idle_task = None;
+        }
+        if let Some(wait) = action.arm_timer {
+            let bg = cx.background_executor().clone();
+            self.chrome_idle_task = Some(cx.spawn(async move |this, cx| {
+                bg.timer(wait).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.chrome_idle_task = None;
+                    if view.chrome.on_idle_timeout(Instant::now(), true) {
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        if action.needs_notify {
+            cx.notify();
         }
     }
 
@@ -227,12 +433,16 @@ impl StreamPopoutView {
     }
 
     pub fn clear_gpu_resources(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.chrome.reset();
+        self.chrome_idle_task = None;
         self.video_viewport.update(cx, |vp, cx| {
             vp.clear_stream(window, cx);
         });
     }
 
     pub fn open_context_menu(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        self.chrome.reset();
+        self.chrome_idle_task = None;
         self.context_menu_pos = Some((x, y));
         cx.notify();
     }
@@ -479,11 +689,13 @@ impl StreamPopoutView {
                                     mono_ghost_button("popout-ctx-dock-back", "[DOCK BACK]")
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .on_click(|_, _, cx| {
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.chrome.reset();
+                                            this.chrome_idle_task = None;
                                             // GPUI cannot update (or close) a window while it is
                                             // dispatching an event to it, so wait until it is done.
                                             cx.defer(crate::shell::dock_back_popout_window);
-                                        }),
+                                        })),
                                 )
                                 .child({
                                     let stop_key = self.stream_key.clone();
@@ -509,8 +721,15 @@ impl StreamPopoutView {
 
 impl Render for StreamPopoutView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let window_hovered = window.is_window_hovered();
+        if !window_hovered {
+            self.chrome.on_render_window_hover(false);
+            self.chrome_idle_task = None;
+        }
         let menu_overlay = self.render_context_menu(window, cx);
-        let show_hover_dock = self.hovering_canvas && self.context_menu_pos.is_none();
+        let show_hover_dock = self
+            .chrome
+            .is_dock_visible(window_hovered, self.context_menu_pos.is_some());
 
         div()
             .id("stream-popout-root")
@@ -520,11 +739,13 @@ impl Render for StreamPopoutView {
             .size_full()
             .bg(mono_rgb(palette::BG_VOID))
             .overflow_hidden()
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if this.hovering_canvas != *hovered {
-                    this.hovering_canvas = *hovered;
-                    cx.notify();
-                }
+            .on_mouse_move(cx.listener(|this, _ev: &MouseMoveEvent, window, cx| {
+                let action = this.chrome.on_mouse_move(
+                    Instant::now(),
+                    window.is_window_hovered(),
+                    this.context_menu_pos.is_some(),
+                );
+                this.apply_chrome_action(action, cx);
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" && this.close_context_menu(cx) {
@@ -554,10 +775,24 @@ impl Render for StreamPopoutView {
                             mono_ghost_button("popout-hover-dock-btn", "[DOCK BACK]")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.defer(crate::shell::dock_back_popout_window);
-                                }),
+                                .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                                    let action = this.chrome.on_dock_btn_hover(
+                                        *hovered,
+                                        Instant::now(),
+                                        window.is_window_hovered(),
+                                        this.context_menu_pos.is_some(),
+                                    );
+                                    this.apply_chrome_action(action, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.chrome.reset();
+                                        this.chrome_idle_task = None;
+                                        cx.defer(crate::shell::dock_back_popout_window);
+                                    }),
+                                ),
                         ),
                 )
             })
@@ -626,5 +861,59 @@ mod tests {
         assert!(!should_show_popout_placeholder(Some(&k2), Some(&k1)));
         assert!(!should_show_popout_placeholder(Some(&k1), None));
         assert!(!should_show_popout_placeholder(None, Some(&k1)));
+    }
+
+    #[test]
+    fn popout_chrome_state_machine_auto_hides_pins_on_button_and_gates_on_window_hover() {
+        use super::{PopoutChromeState, POPOUT_CHROME_IDLE_TIMEOUT, POPOUT_CHROME_REARM_THROTTLE};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut st = PopoutChromeState::default();
+
+        // Starts hidden.
+        assert!(!st.is_dock_visible(true, false));
+
+        // Mouse move inside hovered window reveals overlay and arms idle timer.
+        let mv1 = st.on_mouse_move(t0, true, false);
+        assert!(mv1.needs_notify);
+        assert_eq!(mv1.arm_timer, Some(POPOUT_CHROME_IDLE_TIMEOUT));
+        assert!(st.is_dock_visible(true, false));
+        assert!(st.idle_deadline().is_some());
+
+        // High-refresh motion within 250 ms throttle window does not respawn or notify.
+        let mv_fast = st.on_mouse_move(t0 + Duration::from_millis(16), true, false);
+        assert!(!mv_fast.needs_notify && mv_fast.arm_timer.is_none());
+
+        // Motion after throttle window refreshes deadline without redundant notify.
+        let t_rearm = t0 + POPOUT_CHROME_REARM_THROTTLE;
+        let mv_rearm = st.on_mouse_move(t_rearm, true, false);
+        assert!(!mv_rearm.needs_notify);
+        assert_eq!(mv_rearm.arm_timer, Some(POPOUT_CHROME_IDLE_TIMEOUT));
+
+        // Idle timeout expiry hides overlay cleanly.
+        assert!(!st.on_idle_timeout(t_rearm + Duration::from_millis(500), true));
+        assert!(st.is_dock_visible(true, false));
+        assert!(st.on_idle_timeout(t_rearm + POPOUT_CHROME_IDLE_TIMEOUT, true));
+        assert!(!st.is_dock_visible(true, false));
+
+        // Hovering [DOCK BACK] button pins visible and cancels timer.
+        let t_btn = t_rearm + POPOUT_CHROME_IDLE_TIMEOUT + Duration::from_millis(100);
+        let _ = st.on_mouse_move(t_btn, true, false);
+        let hover_on = st.on_dock_btn_hover(true, t_btn + Duration::from_millis(20), true, false);
+        assert!(hover_on.cancel_timer);
+        assert!(st.is_hovering_dock_btn());
+        assert!(st.is_dock_visible(true, false));
+        assert!(!st.on_idle_timeout(t_btn + Duration::from_secs(10), true));
+        assert!(st.is_dock_visible(true, false));
+
+        // Context menu suppresses overlay even while hovered.
+        assert!(!st.is_dock_visible(true, true));
+
+        // `!window.is_window_hovered()` immediately hides & clears button hover.
+        assert!(!st.is_dock_visible(false, false));
+        assert!(st.on_render_window_hover(false));
+        assert!(!st.is_hovering_dock_btn());
+        assert!(!st.is_dock_visible(true, false));
     }
 }

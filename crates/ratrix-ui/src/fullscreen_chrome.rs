@@ -47,6 +47,30 @@ pub enum FullscreenChromeTimerOutcome {
     StopPinned,
 }
 
+/// Distinct floating fullscreen Call Stage chrome regions tracked via a zero-allocation bitmask.
+///
+/// Using per-region bits prevents moving from region A into adjacent region B from racing
+/// `false` (leave A) after `true` (enter B) and accidentally unpinning chrome while still hovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FullscreenChromeRegion {
+    CanvasOverlay = 0,
+    TopBar = 1,
+    TelemetryStrip = 2,
+    AudioWarn = 3,
+    MicWarn = 4,
+    RtcError = 5,
+    MultiStreamBar = 6,
+    BottomBar = 7,
+}
+
+impl FullscreenChromeRegion {
+    #[inline]
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+}
+
 /// Pure, deadline-driven visibility controller for fullscreen Call Stage chrome.
 ///
 /// A single timer task sleeps until `idle_deadline`, avoiding task spawning and redundant
@@ -54,7 +78,7 @@ pub enum FullscreenChromeTimerOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullscreenChromeState {
     chrome_visible: bool,
-    hovering_chrome: bool,
+    hovered_regions: u16,
     idle_deadline: Option<Instant>,
     last_rearm_at: Option<Instant>,
     idle_timer_gen: u64,
@@ -65,7 +89,7 @@ impl Default for FullscreenChromeState {
     fn default() -> Self {
         Self {
             chrome_visible: true,
-            hovering_chrome: false,
+            hovered_regions: 0,
             idle_deadline: None,
             last_rearm_at: None,
             idle_timer_gen: 0,
@@ -81,13 +105,18 @@ impl FullscreenChromeState {
     }
 
     #[inline]
+    pub const fn hovered_regions_mask(&self) -> u16 {
+        self.hovered_regions
+    }
+
+    #[inline]
     pub const fn is_hovering_chrome(&self) -> bool {
-        self.hovering_chrome
+        self.hovered_regions != 0
     }
 
     #[inline]
     pub const fn is_pinned(&self, pin: FullscreenChromePinContext) -> bool {
-        self.hovering_chrome || pin.pins_visible()
+        self.hovered_regions != 0 || pin.pins_visible()
     }
 
     #[inline]
@@ -102,7 +131,7 @@ impl FullscreenChromeState {
         pin: FullscreenChromePinContext,
     ) -> FullscreenChromeAction {
         self.chrome_visible = true;
-        self.hovering_chrome = false;
+        self.hovered_regions = 0;
         self.idle_timer_gen = self.idle_timer_gen.wrapping_add(1);
         if self.is_pinned(pin) {
             self.idle_deadline = None;
@@ -126,7 +155,7 @@ impl FullscreenChromeState {
     /// Resets all transient fullscreen chrome state when exiting fullscreen.
     pub fn on_exit_fullscreen(&mut self) {
         self.chrome_visible = true;
-        self.hovering_chrome = false;
+        self.hovered_regions = 0;
         self.idle_deadline = None;
         self.last_rearm_at = None;
         self.idle_timer_gen = self.idle_timer_gen.wrapping_add(1);
@@ -186,19 +215,26 @@ impl FullscreenChromeState {
         }
     }
 
-    /// Tracks hover over interactive floating fullscreen chrome containers.
-    pub fn on_hover_chrome(
+    /// Tracks hover over a specific interactive floating fullscreen chrome region.
+    pub fn on_hover_region(
         &mut self,
+        region: FullscreenChromeRegion,
         hovered: bool,
         now: Instant,
         pin: FullscreenChromePinContext,
     ) -> FullscreenChromeAction {
-        if self.hovering_chrome == hovered {
+        let was_hovering = self.hovered_regions != 0;
+        if hovered {
+            self.hovered_regions |= region.bit();
+        } else {
+            self.hovered_regions &= !region.bit();
+        }
+        let now_hovering = self.hovered_regions != 0;
+        if was_hovering == now_hovering {
             return FullscreenChromeAction::default();
         }
         let was_visible = self.chrome_visible;
-        self.hovering_chrome = hovered;
-        if hovered {
+        if now_hovering {
             self.chrome_visible = true;
             self.idle_deadline = None;
             return FullscreenChromeAction {
@@ -222,6 +258,54 @@ impl FullscreenChromeState {
             needs_notify: false,
             start_timer,
         }
+    }
+
+    /// Gates fullscreen hover state against `window.is_window_hovered()`.
+    ///
+    /// When the pointer leaves the window (e.g. onto another monitor where GPUI may not deliver
+    /// `MouseExited`), clears all hovered region bits immediately and arms the idle timer so
+    /// chrome cannot stay stuck visible.
+    pub fn on_window_hover_changed(
+        &mut self,
+        window_hovered: bool,
+        now: Instant,
+        pin: FullscreenChromePinContext,
+    ) -> FullscreenChromeAction {
+        if window_hovered {
+            return FullscreenChromeAction::default();
+        }
+        let had_hover = self.hovered_regions != 0;
+        self.hovered_regions = 0;
+        if self.is_pinned(pin) {
+            self.idle_deadline = None;
+            return FullscreenChromeAction::default();
+        }
+        if !self.chrome_visible {
+            return FullscreenChromeAction::default();
+        }
+        if had_hover || self.idle_deadline.is_none() {
+            self.idle_deadline = Some(now + FULLSCREEN_CHROME_IDLE_TIMEOUT);
+            self.last_rearm_at = Some(now);
+        }
+        let start_timer = !self.timer_loop_running;
+        if start_timer {
+            self.idle_timer_gen = self.idle_timer_gen.wrapping_add(1);
+            self.timer_loop_running = true;
+        }
+        FullscreenChromeAction {
+            needs_notify: false,
+            start_timer,
+        }
+    }
+
+    /// Backwards-compatible single-region hover helper (delegates to [`FullscreenChromeRegion::TopBar`]).
+    pub fn on_hover_chrome(
+        &mut self,
+        hovered: bool,
+        now: Instant,
+        pin: FullscreenChromePinContext,
+    ) -> FullscreenChromeAction {
+        self.on_hover_region(FullscreenChromeRegion::TopBar, hovered, now, pin)
     }
 
     /// Ensures the idle timer is armed if chrome is currently unpinned while in fullscreen
@@ -404,5 +488,70 @@ mod tests {
             st.on_timer_tick(gen2, t0 + Duration::from_secs(20), pin),
             FullscreenChromeTimerOutcome::Stale
         );
+    }
+
+    #[test]
+    fn bitmask_hover_prevents_adjacent_bar_race_and_window_leave_clears_all_bits() {
+        let t0 = Instant::now();
+        let pin = unpinned_video();
+        let mut st = FullscreenChromeState::default();
+        let _ = st.on_enter_fullscreen(t0, pin);
+
+        // Hover region A (TopBar), then enter adjacent region B (MultiStreamBar) before leaving A.
+        let _ = st.on_hover_region(
+            FullscreenChromeRegion::TopBar,
+            true,
+            t0 + Duration::from_millis(100),
+            pin,
+        );
+        assert!(st.is_hovering_chrome());
+        assert_eq!(
+            st.hovered_regions_mask(),
+            FullscreenChromeRegion::TopBar.bit()
+        );
+
+        let _ = st.on_hover_region(
+            FullscreenChromeRegion::MultiStreamBar,
+            true,
+            t0 + Duration::from_millis(120),
+            pin,
+        );
+        assert_eq!(
+            st.hovered_regions_mask(),
+            FullscreenChromeRegion::TopBar.bit() | FullscreenChromeRegion::MultiStreamBar.bit()
+        );
+
+        // Leaving region A while still inside region B MUST keep chrome hovered & pinned.
+        let leave_a = st.on_hover_region(
+            FullscreenChromeRegion::TopBar,
+            false,
+            t0 + Duration::from_millis(130),
+            pin,
+        );
+        assert!(!leave_a.start_timer);
+        assert!(st.is_hovering_chrome());
+        assert_eq!(
+            st.hovered_regions_mask(),
+            FullscreenChromeRegion::MultiStreamBar.bit()
+        );
+
+        // Pointer leaves window to another monitor (`!window.is_window_hovered()`):
+        // clears all hovered region bits immediately and arms/refreshes the idle timer.
+        let leave_win = st.on_window_hover_changed(false, t0 + Duration::from_secs(2), pin);
+        assert!(!st.is_hovering_chrome());
+        assert_eq!(st.hovered_regions_mask(), 0);
+        assert!(!leave_win.needs_notify);
+
+        // After idle timeout elapses, chrome hides cleanly.
+        let gen = st.idle_timer_gen();
+        assert_eq!(
+            st.on_timer_tick(
+                gen,
+                t0 + Duration::from_secs(2) + FULLSCREEN_CHROME_IDLE_TIMEOUT,
+                pin
+            ),
+            FullscreenChromeTimerOutcome::Hide
+        );
+        assert!(!st.is_visible(pin));
     }
 }

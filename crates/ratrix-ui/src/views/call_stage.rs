@@ -15,6 +15,7 @@ use ratrix_core::{mxid_localpart, AppState, LayoutMode, RoomItem};
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
 use crate::{
+    fullscreen_chrome::FullscreenChromeRegion,
     layouts::shared::resolve_call_room_display_name,
     rtc_bridge::{
         is_local_preview_stream_key, RtcViewCommand, UiAudioStreamKind, UiCallConnectionState,
@@ -408,6 +409,7 @@ pub struct CallParticipantBadge {
     pub is_speaking: bool,
     pub is_muted: bool,
     pub is_deafened: bool,
+    pub is_server_muted: bool,
     pub mic_muted_remotely: bool,
     pub voice_locally_muted: bool,
     pub voice_override_badge: Option<String>,
@@ -438,6 +440,20 @@ pub fn cap_sidebar_call_participants(
             participants.len() - max_visible,
         )
     }
+}
+
+#[inline]
+fn is_user_server_muted_in_room(state: &AppState, room_id: &str, user_id: &str) -> bool {
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        return false;
+    }
+    state.room_members_for(room_id).is_some_and(|snap| {
+        snap.members
+            .iter()
+            .find(|m| m.user_id == uid)
+            .is_some_and(|m| snap.is_member_muted(m))
+    })
 }
 
 fn resolve_call_participant_display_name(
@@ -506,6 +522,7 @@ pub fn collect_call_participants(
         is_speaking: local_speaking && !rtc.mic_muted && !rtc.local_testing_mic,
         is_muted: rtc.mic_muted || rtc.deafened,
         is_deafened: rtc.deafened,
+        is_server_muted: rtc.mic_force_muted_by_room,
         mic_muted_remotely: rtc.mic_muted,
         voice_locally_muted: false,
         voice_override_badge: None,
@@ -551,6 +568,7 @@ pub fn collect_call_participants(
             is_speaking: p.is_speaking && !p.testing_mic,
             is_muted: p.mic_muted_remotely || p.audio.voice_muted,
             is_deafened: false,
+            is_server_muted: false,
             mic_muted_remotely: p.mic_muted_remotely,
             voice_locally_muted: p.voice_locally_muted(),
             voice_override_badge: format_remote_voice_override_badge(
@@ -625,6 +643,9 @@ pub fn collect_room_call_participants(
                 badge.avatar_url = state
                     .known_avatar_url_for_user(room_id, uid)
                     .map(str::to_owned);
+                if !badge.is_local {
+                    badge.is_server_muted = is_user_server_muted_in_room(state, room_id, uid);
+                }
             }
         }
         if let Some(uid) = own_user_id {
@@ -651,6 +672,11 @@ pub fn collect_room_call_participants(
                         .map(str::to_owned)
                 });
             let is_local = own_user_id == Some(member.user_id.as_str());
+            let is_server_muted = if is_local {
+                rtc.mic_force_muted_by_room
+            } else {
+                is_user_server_muted_in_room(state, room_id, &member.user_id)
+            };
             out.push(CallParticipantBadge {
                 key: format!("sig-{}", member.user_id),
                 user_id: Some(member.user_id),
@@ -662,6 +688,7 @@ pub fn collect_room_call_participants(
                 is_speaking: false,
                 is_muted: false,
                 is_deafened: false,
+                is_server_muted,
                 mic_muted_remotely: false,
                 voice_locally_muted: false,
                 voice_override_badge: None,
@@ -695,6 +722,7 @@ pub fn collect_room_call_participants(
                         .map(str::to_owned)
                 });
             let is_local = own_user_id == Some(member.user_id.as_str());
+            let is_server_muted = is_user_server_muted_in_room(state, room_id, &member.user_id);
             CallParticipantBadge {
                 key: format!("sig-{}", member.user_id),
                 user_id: Some(member.user_id),
@@ -706,6 +734,7 @@ pub fn collect_room_call_participants(
                 is_speaking: false,
                 is_muted: false,
                 is_deafened: false,
+                is_server_muted,
                 mic_muted_remotely: false,
                 voice_locally_muted: false,
                 voice_override_badge: None,
@@ -738,6 +767,7 @@ fn compute_call_participants_fingerprint(
     std::mem::discriminant(&rtc.connection).hash(&mut h);
     rtc.active_room_id.hash(&mut h);
     rtc.mic_muted.hash(&mut h);
+    rtc.mic_force_muted_by_room.hash(&mut h);
     rtc.deafened.hash(&mut h);
     rtc.active_screenshare.is_some().hash(&mut h);
     rtc.local_screenshare_audio_active.hash(&mut h);
@@ -766,6 +796,7 @@ fn compute_call_participants_fingerprint(
             state
                 .known_avatar_url_for_user(active_rid, &p.participant_id)
                 .hash(&mut h);
+            is_user_server_muted_in_room(state, active_rid, &p.user_id).hash(&mut h);
         }
     }
     state.active_call_members.len().hash(&mut h);
@@ -782,6 +813,7 @@ fn compute_call_participants_fingerprint(
                 state
                     .known_avatar_url_for_user(rid, &m.user_id)
                     .hash(&mut h);
+                is_user_server_muted_in_room(state, rid, &m.user_id).hash(&mut h);
             }
         }
     }
@@ -1118,13 +1150,20 @@ pub fn render_compact_audio_call_bar(
                 .or_else(|| Some(mxid_localpart(uid).to_owned()))
         })
         .unwrap_or_else(|| "You".to_owned());
-    let participants = collect_call_participants(
+    let mut participants = collect_call_participants(
         active_room_id,
         rtc,
         own_mxid,
         &local_display_name,
         shell.mic_meter().gate_open,
     );
+    for p in &mut participants {
+        if !p.is_local {
+            if let Some(ref uid) = p.user_id {
+                p.is_server_muted = is_user_server_muted_in_room(app_state, active_room_id, uid);
+            }
+        }
+    }
     let (status_label, status_color) = match rtc.connection {
         UiCallConnectionState::Connected => ("● LIVE", semantic_rgb(semantic::OK_FG)),
         UiCallConnectionState::Reconnecting => ("● RECONN", semantic_rgb(semantic::WARN_FG)),
@@ -1225,14 +1264,38 @@ pub fn render_compact_audio_call_bar(
                             .child("TESTING MIC"),
                     )
                 })
-                .when(show_remote_muted, |chip| {
+                .when(p.is_server_muted, |chip| {
+                    chip.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(3.0))
+                            .bg(semantic_rgb(semantic::DANGER_BG))
+                            .border_1()
+                            .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(semantic_rgb(semantic::DANGER_FG))
+                            .child("MOD MUTED"),
+                    )
+                })
+                .when(!p.is_server_muted && show_remote_muted, |chip| {
                     chip.child(
                         div()
                             .flex_shrink_0()
                             .font_family(typography::FONT_TABULAR_MONO)
                             .text_size(px(typography::TEXT_2XS))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(semantic_rgb(semantic::DANGER_FG))
+                            .font_weight(if p.is_local {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if p.is_local {
+                                semantic_rgb(semantic::DANGER_FG)
+                            } else {
+                                mono_rgb(palette::TEXT_MUTED)
+                            })
                             .child("MUTED"),
                     )
                 })
@@ -1600,8 +1663,13 @@ pub fn render_call_stage(
             fullscreen_canvas_overlay_left = Some(
                 div()
                     .id("stage-fs-canvas-overlay")
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.set_fullscreen_chrome_hovered(*hovered, cx);
+                    .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                        this.set_fullscreen_chrome_hovered(
+                            FullscreenChromeRegion::CanvasOverlay,
+                            *hovered,
+                            window,
+                            cx,
+                        );
                     }))
                     .flex()
                     .items_center()
@@ -1640,8 +1708,13 @@ pub fn render_call_stage(
                 fullscreen_canvas_overlay_left = Some(
                     div()
                         .id("stage-fs-canvas-overlay")
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.set_fullscreen_chrome_hovered(*hovered, cx);
+                        .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                            this.set_fullscreen_chrome_hovered(
+                                FullscreenChromeRegion::CanvasOverlay,
+                                *hovered,
+                                window,
+                                cx,
+                            );
                         }))
                         .min_w_0()
                         .overflow_hidden()
@@ -1985,12 +2058,18 @@ pub fn render_call_stage(
             .iter()
             .map(|p| {
                 let glyph = if p.is_speaking { "●" } else { "○" };
+                let is_server_muted = rtc
+                    .active_room_id
+                    .as_deref()
+                    .is_some_and(|rid| is_user_server_muted_in_room(app_state, rid, &p.user_id));
                 let mut tags: Vec<&'static str> = Vec::with_capacity(3);
-                tags.push(if p.mic_muted_remotely {
-                    "Mic Off"
-                } else {
-                    "Voice"
-                });
+                if !is_server_muted {
+                    tags.push(if p.mic_muted_remotely {
+                        "Mic Off"
+                    } else {
+                        "Voice"
+                    });
+                }
                 if p.has_screenshare_video {
                     tags.push("Screen");
                 }
@@ -2154,10 +2233,32 @@ pub fn render_call_stage(
                             .gap(px(spacing::SPACE_1))
                             .child(
                                 div()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                    .child(SharedString::from(tags.join(" · "))),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_1))
+                                    .when(is_server_muted, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px(px(3.0))
+                                                .bg(semantic_rgb(semantic::DANGER_BG))
+                                                .border_1()
+                                                .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(semantic_rgb(semantic::DANGER_FG))
+                                                .child("Server Muted"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .child(SharedString::from(tags.join(" · "))),
+                                    ),
                             )
                             .when_some(voice_ovr, |row, label| {
                                 row.child(mono_inline_audio_badge(
@@ -2393,8 +2494,13 @@ pub fn render_call_stage(
     let header_bar = div()
         .id("stage-fs-top-bar")
         .when(in_stage_fullscreen, |bar| {
-            bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.set_fullscreen_chrome_hovered(*hovered, cx);
+            bar.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                this.set_fullscreen_chrome_hovered(
+                    FullscreenChromeRegion::TopBar,
+                    *hovered,
+                    window,
+                    cx,
+                );
             }))
         })
         .w_full()
@@ -2593,8 +2699,13 @@ pub fn render_call_stage(
         div()
             .id("stage-fs-telemetry-strip")
             .when(in_stage_fullscreen, |bar| {
-                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                bar.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    this.set_fullscreen_chrome_hovered(
+                        FullscreenChromeRegion::TelemetryStrip,
+                        *hovered,
+                        window,
+                        cx,
+                    );
                 }))
             })
             .w_full()
@@ -2648,8 +2759,13 @@ pub fn render_call_stage(
         div()
             .id("stage-fs-audio-warn")
             .when(in_stage_fullscreen, |bar| {
-                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                bar.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    this.set_fullscreen_chrome_hovered(
+                        FullscreenChromeRegion::AudioWarn,
+                        *hovered,
+                        window,
+                        cx,
+                    );
                 }))
             })
             .w_full()
@@ -2715,8 +2831,13 @@ pub fn render_call_stage(
         div()
             .id("stage-mic-unavail-warn")
             .when(in_stage_fullscreen, |bar| {
-                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                bar.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    this.set_fullscreen_chrome_hovered(
+                        FullscreenChromeRegion::MicWarn,
+                        *hovered,
+                        window,
+                        cx,
+                    );
                 }))
             })
             .w_full()
@@ -2764,8 +2885,13 @@ pub fn render_call_stage(
         div()
             .id("stage-fs-rtc-err")
             .when(in_stage_fullscreen, |bar| {
-                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                bar.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    this.set_fullscreen_chrome_hovered(
+                        FullscreenChromeRegion::RtcError,
+                        *hovered,
+                        window,
+                        cx,
+                    );
                 }))
             })
             .w_full()
@@ -2849,8 +2975,13 @@ pub fn render_call_stage(
         div()
             .id("stage-fs-multi-stream-bar")
             .when(in_stage_fullscreen, |bar| {
-                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                bar.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    this.set_fullscreen_chrome_hovered(
+                        FullscreenChromeRegion::MultiStreamBar,
+                        *hovered,
+                        window,
+                        cx,
+                    );
                 }))
             })
             .w_full()
@@ -2871,8 +3002,13 @@ pub fn render_call_stage(
     let bottom_control_bar = div()
         .id("stage-fs-bottom-bar")
         .when(in_stage_fullscreen, |bar| {
-            bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.set_fullscreen_chrome_hovered(*hovered, cx);
+            bar.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                this.set_fullscreen_chrome_hovered(
+                    FullscreenChromeRegion::BottomBar,
+                    *hovered,
+                    window,
+                    cx,
+                );
             }))
         })
         .min_h(px(spacing::CALL_CONTROL_BAR_HEIGHT))
@@ -2896,25 +3032,38 @@ pub fn render_call_stage(
                 .min_w_0()
                 .when(show_primary_call_controls, |row| {
                     let mod_muted = rtc.mic_force_muted_by_room;
-                    let mic_muted_effective = rtc.mic_muted || mod_muted;
-                    row.child(
+                    row.child(if mod_muted {
+                        div()
+                            .id("stage-mic-btn")
+                            .cursor_not_allowed()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_1))
+                            .bg(semantic_rgb(semantic::DANGER_BG))
+                            .border_1()
+                            .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                            .text_color(semantic_rgb(semantic::DANGER_FG))
+                            .opacity(0.85)
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                            .font_weight(FontWeight::BOLD)
+                            .whitespace_nowrap()
+                            .child("SERVER MUTED")
+                            .into_any_element()
+                    } else {
                         semantic_danger_toggle_button(
                             "stage-mic-btn",
-                            if mod_muted {
-                                "Muted (Mod)"
-                            } else if rtc.mic_muted {
-                                "Muted"
-                            } else {
-                                "Mic"
-                            },
-                            mic_muted_effective,
+                            if rtc.mic_muted { "Muted" } else { "Mic" },
+                            rtc.mic_muted,
                         )
-                        .when(!mod_muted, |btn| {
-                            btn.on_click(cx.listener(move |this, _, _, _| {
-                                this.dispatch_rtc(RtcViewCommand::SetMicMuted(!rtc.mic_muted));
-                            }))
-                        }),
-                    )
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch_rtc(RtcViewCommand::SetMicMuted(!rtc.mic_muted));
+                        }))
+                        .into_any_element()
+                    })
                     .when(mod_muted, |r| {
                         r.child(
                             div()
@@ -4260,5 +4409,117 @@ mod tests {
             cache.get_or_compute_for_arc("!voice:hs", &app_arc, &rtc_joined_arc, true, 15_048);
         assert!(cache.revision() > rev_before_speak);
         assert!(fourth.iter().any(|p| p.is_local && p.is_speaking));
+    }
+
+    #[test]
+    fn server_muted_badge_projection_and_fingerprint_invalidation() {
+        use std::sync::Arc;
+
+        use ratrix_core::{
+            AppState, AuthState, RoomMemberItem, RoomMemberMembership, RoomMemberRole,
+            RoomMembersSnapshot, SessionMeta,
+        };
+
+        use super::RoomCallParticipantsCache;
+        use crate::rtc_bridge::{UiCallConnectionState, UiParticipantAudio, UiParticipantState};
+
+        let mut cache = RoomCallParticipantsCache::new();
+        let mut app = AppState::empty_logged_out();
+        app.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@me:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "DEVME".to_owned(),
+            cross_signing_ready: true,
+        });
+        Arc::make_mut(&mut app.room_members).insert(
+            "!voice:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![RoomMemberItem {
+                    user_id: "@bob:hs".to_owned(),
+                    display_name: "Bob".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 0,
+                    role: RoomMemberRole::Member,
+                }],
+                events_default: 0,
+                users_default: 0,
+                call_member_level: 0,
+                call_member_explicit: true,
+                ..Default::default()
+            }),
+        );
+
+        let mut rtc = UiRtcState {
+            connection: UiCallConnectionState::Connected,
+            active_room_id: Some("!voice:hs".to_owned()),
+            ..Default::default()
+        };
+        rtc.participants.insert(
+            "@bob:hs".to_owned(),
+            UiParticipantState {
+                participant_id: "@bob:hs".to_owned(),
+                user_id: "@bob:hs".to_owned(),
+                device_id: "DEVB".to_owned(),
+                display_name: "Bob".to_owned(),
+                audio: UiParticipantAudio::default(),
+                is_speaking: false,
+                mic_muted_remotely: false,
+                has_screenshare_video: false,
+                screenshare_video_track_ids: Vec::new(),
+                screenshare_video_subscribed: false,
+                has_screenshare_audio: false,
+                screenshare_audio_track_ids: Vec::new(),
+                screenshare_audio_subscribed: false,
+                e2ee_key_installed: true,
+                testing_mic: false,
+            },
+        );
+
+        let app_arc = Arc::new(app.clone());
+        let rtc_arc = Arc::new(rtc.clone());
+        let badges0 = cache.get_or_compute_for_arc("!voice:hs", &app_arc, &rtc_arc, false, 10_000);
+        assert!(badges0.iter().all(|b| !b.is_server_muted));
+        let rev0 = cache.revision();
+
+        // Server-muting local user via `mic_force_muted_by_room` invalidates fingerprint & sets badge.
+        let mut rtc_local_mod_muted = rtc.clone();
+        rtc_local_mod_muted.mic_force_muted_by_room = true;
+        let rtc_local_arc = Arc::new(rtc_local_mod_muted);
+        let badges1 =
+            cache.get_or_compute_for_arc("!voice:hs", &app_arc, &rtc_local_arc, false, 10_016);
+        assert!(cache.revision() > rev0);
+        assert!(badges1.iter().any(|b| b.is_local && b.is_server_muted));
+        assert!(badges1.iter().any(|b| !b.is_local && !b.is_server_muted));
+        let rev1 = cache.revision();
+
+        // Server-muting remote peer via RoomMembersSnapshot PL drop invalidates fingerprint & sets badge.
+        let mut app_bob_muted = app;
+        Arc::make_mut(&mut app_bob_muted.room_members).insert(
+            "!voice:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![RoomMemberItem {
+                    user_id: "@bob:hs".to_owned(),
+                    display_name: "Bob".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: -1,
+                    role: RoomMemberRole::Member,
+                }],
+                events_default: 0,
+                users_default: 0,
+                call_member_level: 0,
+                call_member_explicit: true,
+                ..Default::default()
+            }),
+        );
+        let app_bob_arc = Arc::new(app_bob_muted);
+        let badges2 =
+            cache.get_or_compute_for_arc("!voice:hs", &app_bob_arc, &rtc_arc, false, 10_032);
+        assert!(cache.revision() > rev1);
+        assert!(badges2.iter().any(|b| b.is_local && !b.is_server_muted));
+        assert!(badges2
+            .iter()
+            .any(|b| b.user_id.as_deref() == Some("@bob:hs") && b.is_server_muted));
     }
 }

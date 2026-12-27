@@ -14,7 +14,9 @@ use ratrix_core::{
 
 use crate::{
     desktop_bridge::{DesktopCommand, RingtoneKind},
-    fullscreen_chrome::{FullscreenChromePinContext, FullscreenChromeTimerOutcome},
+    fullscreen_chrome::{
+        FullscreenChromePinContext, FullscreenChromeRegion, FullscreenChromeTimerOutcome,
+    },
     layouts::shared::{
         clamp_layout_b_drawer_width, clamp_stage_split_ratio,
         compute_dragged_layout_b_drawer_width, compute_dragged_stage_split_ratio,
@@ -428,20 +430,53 @@ impl RatrixShell {
         }
     }
 
-    pub fn set_fullscreen_chrome_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    pub fn set_fullscreen_chrome_hovered(
+        &mut self,
+        region: FullscreenChromeRegion,
+        hovered: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_viewing_stage_fullscreen() {
             return;
         }
         let pin = self.fullscreen_chrome_pin_context();
-        let action =
+        let window_hovered = window.is_window_hovered();
+        let action = if !window_hovered {
             self.window_lifecycle
                 .fullscreen_chrome
-                .on_hover_chrome(hovered, Instant::now(), pin);
+                .on_window_hover_changed(false, Instant::now(), pin)
+        } else {
+            self.window_lifecycle.fullscreen_chrome.on_hover_region(
+                region,
+                hovered,
+                Instant::now(),
+                pin,
+            )
+        };
         if action.start_timer {
             self.spawn_fullscreen_chrome_idle_timer(cx);
         }
         if action.needs_notify {
             cx.notify();
+        }
+    }
+
+    pub(super) fn sync_fullscreen_window_hovered(
+        &mut self,
+        window_hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_viewing_stage_fullscreen() || window_hovered {
+            return;
+        }
+        let pin = self.fullscreen_chrome_pin_context();
+        let action = self
+            .window_lifecycle
+            .fullscreen_chrome
+            .on_window_hover_changed(false, Instant::now(), pin);
+        if action.start_timer {
+            self.spawn_fullscreen_chrome_idle_timer(cx);
         }
     }
 

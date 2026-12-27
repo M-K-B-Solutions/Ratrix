@@ -591,6 +591,12 @@ pub fn render_participant_volume_mixer_popover(
     let room_members_snap = active_call_room_id
         .as_deref()
         .and_then(|rid| shell.state().room_members_for(rid));
+    let is_server_muted = room_members_snap.is_some_and(|snap| {
+        snap.members
+            .iter()
+            .find(|m| m.user_id == participant.user_id)
+            .is_some_and(|m| snap.is_member_muted(m))
+    });
     let mod_perms = resolve_call_participant_moderation_permissions(
         room_members_snap,
         own_user_id,
@@ -703,12 +709,41 @@ pub fn render_participant_volume_mixer_popover(
                                     .gap(px(1.0))
                                     .child(
                                         div()
-                                            .truncate()
-                                            .font_family(typography::FONT_TABULAR_MONO)
-                                            .text_size(px(typography::TEXT_XS))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(mono_rgb(palette::PURE_WHITE))
-                                            .child(SharedString::from(display_name)),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_1))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                                    .child(SharedString::from(display_name)),
+                                            )
+                                            .when(is_server_muted, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .px(px(4.0))
+                                                        .py(px(1.0))
+                                                        .bg(semantic_rgb(semantic::DANGER_BG))
+                                                        .border_1()
+                                                        .border_color(semantic_rgb(
+                                                            semantic::DANGER_BORDER,
+                                                        ))
+                                                        .font_family(typography::FONT_TABULAR_MONO)
+                                                        .text_size(px(typography::TEXT_2XS))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(semantic_rgb(
+                                                            semantic::DANGER_FG,
+                                                        ))
+                                                        .child("SERVER MUTED"),
+                                                )
+                                            }),
                                     )
                                     .when(show_mxid, |col| {
                                         col.child(
@@ -890,6 +925,7 @@ pub fn render_participant_volume_mixer_popover(
 /// Status/mixer badges rendered on the second line of a sidebar voice participant row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SidebarParticipantStatusBadges {
+    pub server_muted: bool,
     pub muted: bool,
     pub deafened: bool,
     pub voice_override: bool,
@@ -903,7 +939,8 @@ impl SidebarParticipantStatusBadges {
     /// Returns `true` when any status/mixer badge should be rendered.
     #[inline]
     pub fn has_any(self) -> bool {
-        self.muted
+        self.server_muted
+            || self.muted
             || self.deafened
             || self.voice_override
             || self.live
@@ -924,7 +961,10 @@ pub fn sidebar_participant_status_badges(
     badge: &CallParticipantBadge,
 ) -> SidebarParticipantStatusBadges {
     if !badge.is_sfu_connected {
-        return SidebarParticipantStatusBadges::default();
+        return SidebarParticipantStatusBadges {
+            server_muted: badge.is_server_muted,
+            ..Default::default()
+        };
     }
     let watch_action = !badge.is_local
         && resolve_remote_video_watch_action(
@@ -932,12 +972,15 @@ pub fn sidebar_participant_status_badges(
             badge.is_watching_screen,
         ) != RemoteVideoWatchAction::None;
     let deafened = badge.is_local && badge.is_deafened;
+    let server_muted = badge.is_server_muted;
     SidebarParticipantStatusBadges {
-        muted: if badge.is_local {
-            badge.is_muted && !deafened
-        } else {
-            badge.mic_muted_remotely
-        },
+        server_muted,
+        muted: !server_muted
+            && if badge.is_local {
+                badge.is_muted && !deafened
+            } else {
+                badge.mic_muted_remotely
+            },
         deafened,
         voice_override: !badge.is_local && badge.voice_override_badge.is_some(),
         live: badge.is_sharing_screen,
@@ -947,12 +990,13 @@ pub fn sidebar_participant_status_badges(
     }
 }
 
-/// Left padding (px) that aligns second-line badges under the username after the presence dot
-/// and avatar tile.
+/// Left padding (px) that aligns second-line badges under the username after the fixed
+/// `6px` geometric presence square, `4px` gap, avatar tile (`14px` compact / `18px` regular),
+/// and `4px` gap.
 #[inline]
-fn sidebar_badge_indent_px(compact: bool) -> f32 {
+pub fn sidebar_badge_indent_px(compact: bool) -> f32 {
     if compact {
-        26.0
+        28.0
     } else {
         32.0
     }
@@ -973,15 +1017,7 @@ pub fn render_sidebar_voice_participant_row(
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let can_mix = badge.is_sfu_connected && !badge.is_local;
-    let (dot, dot_color) = if badge.is_sfu_connected {
-        if badge.is_speaking {
-            ("●", semantic_rgb(semantic::OK_FG))
-        } else {
-            ("○", mono_rgb(palette::TEXT_SECONDARY))
-        }
-    } else {
-        ("●", semantic_rgb(semantic::OK_FG))
-    };
+    let presence_filled = !badge.is_sfu_connected || badge.is_speaking;
     let text_col = if badge.is_speaking {
         palette::PURE_WHITE
     } else if !badge.is_sfu_connected {
@@ -1013,6 +1049,9 @@ pub fn render_sidebar_voice_participant_row(
             "{id_prefix}-voice-peer-{room_id}-{}",
             badge.key
         )))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .px(px(spacing::SPACE_1))
         .py(px(2.0))
         .when(can_mix, |row| {
@@ -1034,19 +1073,28 @@ pub fn render_sidebar_voice_participant_row(
         .flex_col()
         .gap(px(spacing::SPACE_MICRO))
         .child(
-            // Line 1: presence dot + avatar + full username + optional pinned [VOL] button.
+            // Line 1: fixed geometric presence indicator + avatar + username + optional [VOL].
             div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(spacing::SPACE_1))
-                .child(
+                .child(if presence_filled {
                     div()
+                        .w(px(6.0))
+                        .h(px(6.0))
                         .flex_shrink_0()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .text_color(dot_color)
-                        .child(dot),
-                )
+                        .bg(semantic_rgb(semantic::OK_FG))
+                } else {
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .flex_shrink_0()
+                        .border_1()
+                        .border_color(mono_rgb(palette::TEXT_MUTED))
+                })
                 .child(avatar_el)
                 .child(
                     div()
@@ -1115,6 +1163,22 @@ pub fn render_sidebar_voice_participant_row(
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(mono_rgb(palette::TEXT_SECONDARY))
                                 .child("TESTING MIC"),
+                        )
+                    })
+                    .when(status_badges.server_muted, |badges| {
+                        badges.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(3.0))
+                                .bg(semantic_rgb(semantic::DANGER_BG))
+                                .border_1()
+                                .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(semantic_rgb(semantic::DANGER_FG))
+                                .child("MOD MUTED"),
                         )
                     })
                     .when(status_badges.deafened, |badges| {
@@ -1498,6 +1562,7 @@ mod tests {
             is_speaking: false,
             is_muted: false,
             is_deafened: false,
+            is_server_muted: false,
             mic_muted_remotely: false,
             voice_locally_muted: false,
             voice_override_badge: None,
@@ -1530,6 +1595,25 @@ mod tests {
         local_muted.is_local = true;
         local_muted.is_muted = true;
         assert!(sidebar_participant_status_badges(&local_muted).muted);
+
+        // Server-muted local user who is also deafened keeps BOTH `server_muted` (MOD MUTED)
+        // and `deafened` (DEAF) visible, while suppressing redundant plain `muted`.
+        let mut local_deaf_server_muted = local_muted.clone();
+        local_deaf_server_muted.is_deafened = true;
+        local_deaf_server_muted.is_server_muted = true;
+        let deaf_mod_badges = sidebar_participant_status_badges(&local_deaf_server_muted);
+        assert!(deaf_mod_badges.server_muted);
+        assert!(deaf_mod_badges.deafened);
+        assert!(!deaf_mod_badges.muted);
+        assert!(deaf_mod_badges.needs_second_line());
+
+        // Server-muted remote participant shows `server_muted` instead of plain `muted`.
+        let mut remote_server_muted = base.clone();
+        remote_server_muted.mic_muted_remotely = true;
+        remote_server_muted.is_server_muted = true;
+        let remote_mod_badges = sidebar_participant_status_badges(&remote_server_muted);
+        assert!(remote_mod_badges.server_muted);
+        assert!(!remote_mod_badges.muted);
 
         // Gain/local-mute override badge only applies to remote participants.
         let mut remote_override = base.clone();
@@ -1594,6 +1678,14 @@ mod tests {
         let mut local_sharing = remote_watching;
         local_sharing.is_local = true;
         assert!(!sidebar_participant_status_badges(&local_sharing).watch_action);
+    }
+
+    #[test]
+    fn sidebar_badge_indent_aligns_with_fixed_presence_square_and_avatar() {
+        // Compact: 6px square + 4px gap + 14px avatar + 4px gap = 28px.
+        assert_eq!(sidebar_badge_indent_px(true), 28.0);
+        // Regular: 6px square + 4px gap + 18px avatar + 4px gap = 32px.
+        assert_eq!(sidebar_badge_indent_px(false), 32.0);
     }
 
     #[test]

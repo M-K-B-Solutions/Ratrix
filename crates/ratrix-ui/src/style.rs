@@ -759,6 +759,10 @@ pub fn mono_avatar_tile(initials: impl Into<SharedString>, size_px: f32) -> Div 
         typography::TEXT_LG
     } else if size_px >= 26.0 {
         typography::TEXT_XS
+    } else if size_px <= 14.0 {
+        8.0
+    } else if size_px <= 18.0 {
+        9.0
     } else {
         typography::TEXT_2XS
     };
@@ -766,6 +770,8 @@ pub fn mono_avatar_tile(initials: impl Into<SharedString>, size_px: f32) -> Div 
         .w(px(size_px))
         .h(px(size_px))
         .flex_shrink_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
         .bg(mono_rgb(palette::BG_ELEVATED))
         .border_1()
         .border_color(mono_rgb(palette::BORDER_SUBTLE))
@@ -774,6 +780,7 @@ pub fn mono_avatar_tile(initials: impl Into<SharedString>, size_px: f32) -> Div 
         .justify_center()
         .font_family(typography::FONT_TABULAR_MONO)
         .text_size(px(text_size))
+        .line_height(px(size_px))
         .font_weight(FontWeight::BOLD)
         .text_color(mono_rgb(palette::TEXT_PRIMARY))
         .child(initials.into())

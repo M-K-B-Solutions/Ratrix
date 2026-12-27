@@ -545,6 +545,9 @@ pub(crate) fn render_sidebar_nested_call_participants(
 
     Some(
         div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .pl(px(if compact {
                 spacing::SPACE_3
             } else {

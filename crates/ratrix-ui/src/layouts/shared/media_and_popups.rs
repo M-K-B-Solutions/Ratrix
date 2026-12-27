@@ -222,7 +222,7 @@ pub fn render_bottom_user_bar(
     let profile_name = handle_str.clone();
 
     let mic_label = if mic_force_muted {
-        "Muted (Mod)"
+        "SERVER MUTED"
     } else if mic_muted {
         "Muted"
     } else {
@@ -487,18 +487,38 @@ pub fn render_bottom_user_bar(
                             .items_center()
                             .gap(px(spacing::SPACE_1))
                             .flex_shrink_0()
-                            .child(
+                            .child(if mic_force_muted {
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-mic-btn")))
+                                    .cursor_not_allowed()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_1))
+                                    .bg(semantic_rgb(semantic::DANGER_BG))
+                                    .border_1()
+                                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                                    .text_color(semantic_rgb(semantic::DANGER_FG))
+                                    .opacity(0.85)
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                    .font_weight(FontWeight::BOLD)
+                                    .whitespace_nowrap()
+                                    .child(mic_label)
+                                    .into_any_element()
+                            } else {
                                 semantic_danger_toggle_button(
                                     SharedString::from(format!("{id_prefix}-mic-btn")),
                                     mic_label,
                                     mic_muted,
                                 )
-                                .when(!mic_force_muted, |btn| {
-                                    btn.on_click(cx.listener(move |this, _, _, _| {
-                                        this.dispatch_rtc(RtcViewCommand::SetMicMuted(!mic_muted));
-                                    }))
-                                }),
-                            )
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.dispatch_rtc(RtcViewCommand::SetMicMuted(!mic_muted));
+                                }))
+                                .into_any_element()
+                            })
                             .child(
                                 semantic_danger_toggle_button(
                                     SharedString::from(format!("{id_prefix}-deaf-btn")),

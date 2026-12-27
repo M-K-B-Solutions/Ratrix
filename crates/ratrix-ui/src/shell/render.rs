@@ -153,6 +153,7 @@ impl Render for RatrixShell {
         let body_element = if !is_logged_in {
             render_login_screen(self, cx)
         } else if in_stage_fullscreen {
+            self.sync_fullscreen_window_hovered(window.is_window_hovered(), cx);
             div()
                 .id("stage-fullscreen-theater")
                 .flex_1()
@@ -299,7 +300,11 @@ impl Render for RatrixShell {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                this.handle_fullscreen_pointer_move(cx);
+                if window.is_window_hovered() {
+                    this.handle_fullscreen_pointer_move(cx);
+                } else {
+                    this.sync_fullscreen_window_hovered(false, cx);
+                }
                 if this.lightbox.as_ref().is_some_and(|lb| lb.viewport.dragging) {
                     this.update_lightbox_drag(
                         f32::from(ev.position.x),
