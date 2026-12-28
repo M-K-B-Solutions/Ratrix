@@ -881,6 +881,16 @@ pub(crate) fn clear_sidebar_room_list_cache() {
     });
 }
 
+/// Forces Layout A's cached Space Rail and Room Tree entities to re-render after a live theme
+/// reload without perturbing the O(1) `SidebarCacheGate` / `SpaceRailCacheGate` fast-paths.
+pub(crate) fn notify_layout_a_cached_sidebars(shell_id: EntityId, cx: &mut gpui::App) {
+    let chrome = LAYOUT_A_CACHED_SIDEBARS.with(|map| map.borrow().get(&shell_id).cloned());
+    if let Some(chrome) = chrome {
+        chrome.space_rail.update(cx, |_, cx| cx.notify());
+        chrome.room_tree.update(cx, |_, cx| cx.notify());
+    }
+}
+
 fn get_or_create_layout_a_chrome(cx: &mut Context<RatrixShell>) -> LayoutACachedChrome {
     let shell_id = cx.entity_id();
     if let Some(existing) =

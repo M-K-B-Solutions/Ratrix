@@ -6,6 +6,7 @@
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
 pub mod icon;
+mod theme_watcher;
 pub(crate) use ratrix::media_host;
 
 #[cfg(target_os = "linux")]

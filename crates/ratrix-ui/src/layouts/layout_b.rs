@@ -78,6 +78,15 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+/// Forces Layout B's cached compact left room rail entity to re-render after a live theme reload
+/// without perturbing the O(1) `SidebarCacheGate` fast-path.
+pub(crate) fn notify_layout_b_cached_sidebar(shell_id: EntityId, cx: &mut gpui::App) {
+    let sidebar = LAYOUT_B_CACHED_SIDEBARS.with(|map| map.borrow().get(&shell_id).cloned());
+    if let Some(sidebar) = sidebar {
+        sidebar.update(cx, |_, cx| cx.notify());
+    }
+}
+
 fn get_or_create_layout_b_sidebar(cx: &mut Context<RatrixShell>) -> Entity<CachedLayoutBSidebar> {
     let shell_id = cx.entity_id();
     if let Some(existing) =

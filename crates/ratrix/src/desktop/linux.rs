@@ -145,6 +145,12 @@ pub fn start_linux_host(
     });
 
     let (bridge, endpoints) = create_desktop_bridge(initial_tray_probe);
+    let (window_visible_tx, window_visible_rx) = tokio::sync::watch::channel(true);
+    let theme_watcher_handle = super::theme_watcher::spawn_theme_watcher(
+        bg_runtime,
+        endpoints.evt_tx.clone(),
+        window_visible_rx,
+    );
 
     let handle = bg_runtime.spawn(async move {
         let tray_handle = if initial_tray_probe {
@@ -186,6 +192,14 @@ pub fn start_linux_host(
                     can_hide_to_tray,
                     logged_in,
                 } => {
+                    window_visible_tx.send_if_modified(|visible| {
+                        if *visible == window_visible {
+                            false
+                        } else {
+                            *visible = window_visible;
+                            true
+                        }
+                    });
                     if let Some(ref h) = tray_handle {
                         match tokio::time::timeout(
                             TRAY_UPDATE_TIMEOUT,
@@ -299,6 +313,7 @@ pub fn start_linux_host(
             }
         }
         media_host.shutdown().await;
+        theme_watcher_handle.abort();
     });
 
     (bridge, None, handle)

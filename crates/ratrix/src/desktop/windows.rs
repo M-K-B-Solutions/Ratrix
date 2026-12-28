@@ -31,6 +31,7 @@ struct WindowsForegroundTray {
     window_visible: bool,
     can_hide_to_tray: bool,
     active: Arc<AtomicBool>,
+    window_visible_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl ForegroundTray for WindowsForegroundTray {
@@ -53,6 +54,14 @@ impl ForegroundTray for WindowsForegroundTray {
         if delta.window_visible.is_some() || delta.can_hide_to_tray.is_some() {
             if let Some(visible) = delta.window_visible {
                 self.window_visible = visible;
+                self.window_visible_tx.send_if_modified(|current| {
+                    if *current == visible {
+                        false
+                    } else {
+                        *current = visible;
+                        true
+                    }
+                });
             }
             if let Some(can_hide) = delta.can_hide_to_tray {
                 self.can_hide_to_tray = can_hide;
@@ -93,6 +102,8 @@ pub fn start_windows_host(
     tokio::task::JoinHandle<()>,
 ) {
     let (bridge, endpoints) = create_desktop_bridge(true);
+    let (window_visible_tx, window_visible_rx) = tokio::sync::watch::channel(true);
+    let window_visible_tx_for_init = window_visible_tx.clone();
     let active_flag = Arc::new(AtomicBool::new(true));
     let active_for_init = Arc::clone(&active_flag);
     let evt_tx = endpoints.evt_tx.clone();
@@ -181,10 +192,16 @@ pub fn start_windows_host(
             window_visible: initial.window_visible,
             can_hide_to_tray: initial.can_hide_to_tray,
             active: active_for_init,
+            window_visible_tx: window_visible_tx_for_init,
         }) as Box<dyn ForegroundTray>)
     });
 
     let evt_tx_media = endpoints.evt_tx.clone();
+    let theme_watcher_handle = super::theme_watcher::spawn_theme_watcher(
+        bg_runtime,
+        endpoints.evt_tx.clone(),
+        window_visible_rx,
+    );
     let cmd_handle = bg_runtime.spawn(async move {
         let mut media_host =
             DesktopMediaHost::with_ringtone_settings(evt_tx_media, ringtone_settings);
@@ -193,8 +210,17 @@ pub fn start_windows_host(
                 // Tooltip, unread-dot, and dynamic primary menu item updates are applied
                 // synchronously on GPUI's foreground thread by `ForegroundTraySlot` (the
                 // `TrayIcon` is `!Send`), which never forwards them here while a foreground tray
-                // is installed.
-                DesktopCommand::UpdateTray { .. } => {}
+                // is installed. Still propagate `window_visible` on fallback paths.
+                DesktopCommand::UpdateTray { window_visible, .. } => {
+                    window_visible_tx.send_if_modified(|current| {
+                        if *current == window_visible {
+                            false
+                        } else {
+                            *current = window_visible;
+                            true
+                        }
+                    });
+                }
                 DesktopCommand::SendNotification {
                     room_name,
                     sender,
@@ -279,6 +305,7 @@ pub fn start_windows_host(
             }
         }
         media_host.shutdown().await;
+        theme_watcher_handle.abort();
         active_flag.store(false, Ordering::Release);
     });
 

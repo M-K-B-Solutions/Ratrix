@@ -2873,6 +2873,34 @@ pub fn run_app_with_updater(
                             });
                         }
                     }
+                    DesktopEvent::ThemeReloaded => {
+                        let (active_window, popout_window) = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .map(|c| (c.active_window, c.popout_window))
+                            .unwrap_or((None, None));
+                        if let Some(handle) = active_window {
+                            let mut shell_id = None;
+                            let _ = handle.update(cx, |_shell, window, cx| {
+                                shell_id = Some(cx.entity_id());
+                                window.refresh();
+                                cx.notify();
+                            });
+                            if let Some(shell_id) = shell_id {
+                                crate::layouts::layout_a::notify_layout_a_cached_sidebars(
+                                    shell_id, cx,
+                                );
+                                crate::layouts::layout_b::notify_layout_b_cached_sidebar(
+                                    shell_id, cx,
+                                );
+                            }
+                        }
+                        if let Some(handle) = popout_window {
+                            let _ = handle.update(cx, |_popout, window, cx| {
+                                window.refresh();
+                                cx.notify();
+                            });
+                        }
+                    }
                 });
             }
         })
