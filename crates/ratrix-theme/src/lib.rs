@@ -11,6 +11,12 @@
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
+mod runtime;
+
+pub use runtime::{
+    apply_runtime_theme, reset_runtime_theme, resolve_mono, resolve_semantic, ThemeOverridePalette,
+};
+
 /// A 24-bit pure neutral grayscale RGB color (`0x00RRGGBB`) guaranteed to satisfy `R == G == B`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MonoColor {

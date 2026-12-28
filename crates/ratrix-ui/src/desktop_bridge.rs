@@ -198,6 +198,8 @@ pub enum DesktopEvent {
         path_display: String,
         reason: String,
     },
+    /// Emitted after an external theme file (`colors.toml`) is loaded, updated, or removed.
+    ThemeReloaded,
 }
 
 /// Foreground GPUI handle for communicating with the OS tray & notification host.

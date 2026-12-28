@@ -11,16 +11,18 @@ use ratrix_theme::{
 
 use crate::rtc_bridge::{UiCallConnectionState, UiCallE2eeStatus};
 
-/// Converts a verified [`MonoColor`] (`R == G == B`) into a `gpui::Rgba`.
+/// Converts a verified [`MonoColor`] (`R == G == B`) into a `gpui::Rgba`, applying any active
+/// runtime theme override (e.g. external `colors.toml`).
 #[inline]
 pub fn mono_rgb(color: MonoColor) -> Rgba {
-    rgb(color.as_u32())
+    rgb(ratrix_theme::resolve_mono(color))
 }
 
-/// Converts a verified [`MonoColor`] (`R == G == B`) with an 8-bit alpha into a `gpui::Rgba`.
+/// Converts a verified [`MonoColor`] (`R == G == B`) with an 8-bit alpha into a `gpui::Rgba`,
+/// applying any active runtime theme override.
 #[inline]
 pub fn mono_rgba(color: MonoColor, alpha: u8) -> Rgba {
-    rgba((color.as_u32() << 8) | u32::from(alpha))
+    rgba((ratrix_theme::resolve_mono(color) << 8) | u32::from(alpha))
 }
 
 /// Converts a verified [`MonoColor`] into `gpui::Hsla` for APIs like `BoxShadow`.
@@ -29,16 +31,18 @@ pub fn mono_hsla(color: MonoColor) -> Hsla {
     mono_rgb(color).into()
 }
 
-/// Converts a verified [`SemanticColor`] into a `gpui::Rgba`.
+/// Converts a verified [`SemanticColor`] into a `gpui::Rgba`, applying any active runtime theme
+/// override.
 #[inline]
 pub fn semantic_rgb(color: SemanticColor) -> Rgba {
-    rgb(color.as_u32())
+    rgb(ratrix_theme::resolve_semantic(color))
 }
 
-/// Converts a verified [`SemanticColor`] with an 8-bit alpha into a `gpui::Rgba`.
+/// Converts a verified [`SemanticColor`] with an 8-bit alpha into a `gpui::Rgba`, applying any
+/// active runtime theme override.
 #[inline]
 pub fn semantic_rgba(color: SemanticColor, alpha: u8) -> Rgba {
-    rgba((color.as_u32() << 8) | u32::from(alpha))
+    rgba((ratrix_theme::resolve_semantic(color) << 8) | u32::from(alpha))
 }
 
 /// Converts a verified [`SemanticColor`] into `gpui::Hsla`.
@@ -258,11 +262,10 @@ pub const fn call_connection_semantic_hue(state: &UiCallConnectionState) -> Opti
     }
 }
 
-/// Pure black (`R == G == B == 0`) modal scrim with zero blur.
+/// Modal scrim derived from `BG_VOID` with zero blur, respecting active runtime theme overrides.
 #[inline]
 pub fn modal_scrim_bg() -> Rgba {
-    let void_rgb = palette::BG_VOID.as_u32();
-    rgba((void_rgb << 8) | 0xCC)
+    mono_rgba(palette::BG_VOID, 0xCC)
 }
 
 /// Zero-blur, zero-spread hard offset shadow (`2px 2px 0px`) per `SPEC.md` §5.3 Rule 3.
@@ -1147,5 +1150,26 @@ mod tests {
         // Reset clears immediately.
         assert!(pill.reset());
         assert_eq!(pill.active(), None);
+    }
+
+    #[test]
+    fn modal_scrim_bg_follows_runtime_theme_override() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                ratrix_theme::reset_runtime_theme();
+            }
+        }
+        let _guard = ResetGuard;
+        let custom =
+            ratrix_theme::ThemeOverridePalette::parse_toml("[colors]\nsurface = \"#12162b\"\n");
+        ratrix_theme::apply_runtime_theme(&custom);
+        let scrim = super::modal_scrim_bg();
+        let expected = super::mono_rgba(ratrix_theme::palette::BG_VOID, 0xCC);
+        assert_eq!(scrim, expected);
+        assert_ne!(
+            scrim,
+            gpui::rgba((ratrix_theme::palette::BG_VOID.as_u32() << 8) | 0xCC)
+        );
     }
 }
