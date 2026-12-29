@@ -8,6 +8,7 @@ mod account_security_tab;
 mod audio_tab;
 mod general_tab;
 mod graphics_tab;
+mod keybindings_tab;
 mod privacy_cache_tab;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,7 @@ pub(crate) use audio_tab::vad_mode_for_toggle;
 use general_tab::render_general_tab;
 pub use general_tab::{compute_update_progress_ratio, format_update_bytes, format_update_eta};
 use graphics_tab::render_graphics_encoding_tab;
+use keybindings_tab::render_keybindings_tab;
 use privacy_cache_tab::render_privacy_cache_section;
 
 use gpui::{
@@ -43,16 +45,18 @@ pub enum SettingsTab {
     General,
     GraphicsEncoding,
     Audio,
+    Keybindings,
     PrivacyCache,
     Account,
     Security,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::GraphicsEncoding,
         Self::Audio,
+        Self::Keybindings,
         Self::PrivacyCache,
         Self::Account,
         Self::Security,
@@ -64,6 +68,7 @@ impl SettingsTab {
             Self::General => "General",
             Self::GraphicsEncoding => "Graphics & Encoding",
             Self::Audio => "Audio",
+            Self::Keybindings => "Keybindings",
             Self::PrivacyCache => "Privacy & Cache",
             Self::Account => "Account",
             Self::Security => "Security",
@@ -232,6 +237,11 @@ pub fn render_settings_modal(shell: &mut RatrixShell, cx: &mut Context<RatrixShe
                     if this.settings_tab == SettingsTab::Security && tab != SettingsTab::Security {
                         this.recovery_reset_confirm.cancel();
                     }
+                    if this.settings_tab == SettingsTab::Keybindings
+                        && tab != SettingsTab::Keybindings
+                    {
+                        this.cancel_keybind_recording(cx);
+                    }
                     this.settings_tab = tab;
                     this.sync_mic_meter_streaming();
                     if tab == SettingsTab::Account {
@@ -262,6 +272,7 @@ pub fn render_settings_modal(shell: &mut RatrixShell, cx: &mut Context<RatrixShe
         SettingsTab::General => render_general_tab(shell, cx),
         SettingsTab::GraphicsEncoding => render_graphics_encoding_tab(shell, cx),
         SettingsTab::Audio => render_audio_tab(shell, cx),
+        SettingsTab::Keybindings => render_keybindings_tab(shell, cx),
         SettingsTab::PrivacyCache => render_privacy_cache_section(cache_settings, cache_stats, cx),
         SettingsTab::Account => render_account_tab(shell, cx),
         SettingsTab::Security => render_security_tab(shell, cx),
@@ -286,9 +297,15 @@ pub fn render_settings_modal(shell: &mut RatrixShell, cx: &mut Context<RatrixShe
         .child(
             div()
                 .id("settings-modal-panel")
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.keybind_recorder.is_recording() {
+                            this.cancel_keybind_recording(cx);
+                        }
+                    }),
+                )
                 .w(px(SETTINGS_MODAL_WIDTH))
                 .h(px(SETTINGS_MODAL_HEIGHT))
                 .max_w_full()

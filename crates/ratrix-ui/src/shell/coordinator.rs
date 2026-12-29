@@ -21,6 +21,7 @@ use crate::{
         DesktopEvent, ForegroundTrayInit, RingtoneKind, WindowCloseAction,
     },
     foreground_tray::{ForegroundTraySlot, TrayUpdate},
+    keybindings::KeybindingsConfig,
     modals::settings_modal::SettingsTab,
     perf_control::PerfControlCommand,
     perf_state::{build_perf_state_snapshot, PerfStateEmitter, PerfStateSinkFn},
@@ -339,6 +340,7 @@ pub(super) struct ForegroundCoordinator {
     pub(super) initial_settings_tab: Option<SettingsTab>,
     pub(super) initial_telemetry_hud_expanded: bool,
     pub(super) initial_whats_new: Option<crate::whats_new::ResolvedWhatsNew>,
+    pub(super) keybindings: KeybindingsConfig,
     pub(super) diagnostic_log_path: Option<PathBuf>,
     pub(super) quitting: bool,
     pub(super) quit_dispatched: bool,
@@ -365,6 +367,7 @@ pub struct ShellLaunchOptions {
     pub initial_settings_tab: Option<SettingsTab>,
     pub initial_telemetry_hud_expanded: bool,
     pub initial_whats_new: Option<crate::whats_new::ResolvedWhatsNew>,
+    pub initial_keybindings: KeybindingsConfig,
     pub initial_mic_meter: UiMicMeter,
     pub initial_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
     pub diagnostic_log_path: Option<PathBuf>,
@@ -383,6 +386,7 @@ impl Default for ShellLaunchOptions {
             initial_settings_tab: None,
             initial_telemetry_hud_expanded: false,
             initial_whats_new: None,
+            initial_keybindings: KeybindingsConfig::default(),
             initial_mic_meter: UiMicMeter::default(),
             initial_video_streams: BTreeMap::new(),
             diagnostic_log_path: None,
@@ -1239,6 +1243,25 @@ pub(crate) fn stop_watching_popout_stream(fallback_key: Option<(String, String)>
     }
 }
 
+pub(super) fn sync_keybindings_to_coordinator_and_popout(
+    keybindings: KeybindingsConfig,
+    cx: &mut App,
+) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    let popout = {
+        let coord = cx.global_mut::<ForegroundCoordinator>();
+        coord.keybindings = keybindings.clone();
+        coord.popout_window
+    };
+    if let Some(handle) = popout {
+        let _ = handle.update(cx, |view, _window, cx| {
+            view.apply_keybindings(keybindings, cx);
+        });
+    }
+}
+
 pub(super) fn open_or_replace_stream_popout(
     key: (String, String),
     display_name: String,
@@ -1248,7 +1271,7 @@ pub(super) fn open_or_replace_stream_popout(
     if !cx.has_global::<ForegroundCoordinator>() {
         return;
     }
-    let (frames, rtc_state, rtc_bridge, always_on_top_fn) = {
+    let (frames, rtc_state, rtc_bridge, always_on_top_fn, keybindings) = {
         let coord = cx.global_mut::<ForegroundCoordinator>();
         let Some(frames) = coord.attached_video_streams.get(&key).cloned() else {
             return;
@@ -1260,6 +1283,7 @@ pub(super) fn open_or_replace_stream_popout(
             Arc::clone(&coord.latest_rtc_state),
             coord.rtc_bridge.clone(),
             coord.always_on_top_fn.clone(),
+            coord.keybindings.clone(),
         )
     };
 
@@ -1301,6 +1325,7 @@ pub(super) fn open_or_replace_stream_popout(
                 frames,
                 rtc_state,
                 rtc_bridge,
+                keybindings,
                 always_on_top_support,
                 always_on_top_fn,
                 Some(Arc::new(report_popout_viewport_bounds)),
@@ -1308,6 +1333,8 @@ pub(super) fn open_or_replace_stream_popout(
                 cx,
             )
         });
+        let popout_focus = view.read(cx).focus_handle(cx);
+        window.focus(&popout_focus, cx);
         let popout_vis_sub = window.observe_window_visibility(move |visibility, _window, cx| {
             let visible = visibility == WindowVisibility::Visible;
             report_popout_viewport_visibility(Some(key_for_vis.clone()), visible, cx);
@@ -1486,6 +1513,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             initial_settings_tab,
             initial_telemetry_hud_expanded,
             initial_whats_new,
+            initial_keybindings,
             diagnostic_log_path,
             initial_audio_warning,
             initial_outgoing_ringing_room_id,
@@ -1516,6 +1544,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
                 coord.initial_settings_tab.take(),
                 std::mem::take(&mut coord.initial_telemetry_hud_expanded),
                 coord.initial_whats_new.take(),
+                coord.keybindings.clone(),
                 coord.diagnostic_log_path.clone(),
                 coord.screenshare_audio_warning.clone(),
                 coord.outgoing_ringing_room_id.clone(),
@@ -1552,6 +1581,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             shell.screenshare_audio_warning = initial_audio_warning;
             shell.outgoing_ringing_room_id = initial_outgoing_ringing_room_id;
             shell.active_ringtone = initial_active_ringtone;
+            shell.keybindings = initial_keybindings;
             shell.toasts_and_updates.update_status = initial_update_status;
             shell.toasts_and_updates.update_bridge = update_bridge;
             shell.diagnostic_log_path = diagnostic_log_path;
@@ -1822,13 +1852,11 @@ pub fn run_app_with_updater(
         #[cfg(target_os = "linux")]
         cx.set_text_rendering_mode(app_text_rendering_mode());
         cx.bind_keys([
-            KeyBinding::new("ctrl-k", ToggleQuickJump, None),
             KeyBinding::new("ctrl-n", QuickSwitcherNext, Some("QuickSwitcher")),
             KeyBinding::new("ctrl-p", QuickSwitcherPrev, Some("QuickSwitcher")),
             KeyBinding::new("ctrl-f", ToggleRoomSearch, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("escape", CloseModal, None),
-            KeyBinding::new("f11", ToggleStageFullscreen, None),
             KeyBinding::new("ctrl-q", QuitApp, None),
         ]);
         bind_text_input_keys(cx);
@@ -1882,6 +1910,7 @@ pub fn run_app_with_updater(
             initial_settings_tab: options.initial_settings_tab,
             initial_telemetry_hud_expanded: options.initial_telemetry_hud_expanded,
             initial_whats_new: options.initial_whats_new,
+            keybindings: options.initial_keybindings,
             diagnostic_log_path: options.diagnostic_log_path,
             quitting: false,
             quit_dispatched: false,

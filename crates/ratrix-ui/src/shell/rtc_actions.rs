@@ -886,6 +886,40 @@ impl RatrixShell {
         cx.notify();
     }
 
+    pub fn toggle_mic_mute_keybind(&mut self) {
+        if !self.rtc_state.connection.is_active() {
+            return;
+        }
+        self.dispatch_rtc(RtcViewCommand::SetMicMuted(!self.rtc_state.mic_muted));
+    }
+
+    pub fn toggle_deafen_keybind(&mut self) {
+        if !self.rtc_state.connection.is_active() {
+            return;
+        }
+        self.dispatch_rtc(RtcViewCommand::SetDeafened(!self.rtc_state.deafened));
+    }
+
+    pub fn disconnect_call_keybind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rtc_state.connection.is_active() {
+            return;
+        }
+        self.disconnect_call(window, cx);
+    }
+
+    pub fn toggle_screenshare_keybind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rtc_state.connection.is_active() {
+            return;
+        }
+        if self.rtc_state.active_screenshare.is_some() {
+            self.stop_screenshare(window, cx);
+        } else if self.encoder_rack_open {
+            self.close_encoder_rack(cx);
+        } else {
+            self.open_encoder_rack(EncoderRackTab::Encoder, cx);
+        }
+    }
+
     pub fn toggle_local_screenshare_audio(&mut self) {
         if let Some(cmd) = build_toggle_screenshare_audio_command(&self.rtc_state) {
             self.dispatch_rtc(cmd);

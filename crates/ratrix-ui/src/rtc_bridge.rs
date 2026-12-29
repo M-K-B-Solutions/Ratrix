@@ -1792,6 +1792,7 @@ pub enum RtcViewCommand {
     SetVoiceInputMode(UiVoiceInputMode),
     SetPttShortcut(String),
     SetPttPressed(bool),
+    SetKeybindings(crate::keybindings::KeybindingsConfig),
     SetIdleMicTest(bool),
     SetMicMeterStreaming(bool),
     /// Toggles local "Hear Yourself" echo-excluded playback during Settings mic testing (default OFF).

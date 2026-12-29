@@ -298,7 +298,12 @@ impl Render for RatrixShell {
                 cx.stop_propagation();
                 this.quit_application(window, cx);
             }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.handle_keybind_recorder_keystroke(&ev.keystroke, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.lightbox.is_some()
                     && ev.keystroke.key == "0"
                     && !ev.keystroke.modifiers.control
@@ -307,6 +312,24 @@ impl Render for RatrixShell {
                 {
                     cx.stop_propagation();
                     this.reset_lightbox_viewport(cx);
+                    return;
+                }
+                let text_input_focused = window
+                    .focused(cx)
+                    .is_some_and(|fh| fh != this.focus_handle);
+                let ctx = KeyDispatchContext {
+                    text_input_focused,
+                    recorder_active: this.keybind_recorder.is_recording(),
+                    modal_open: this.active_modal.is_some(),
+                    quick_switcher_open: this.is_quick_jump_open(),
+                    logged_in: matches!(this.state.auth, AuthState::LoggedIn(_)),
+                    in_call: this.rtc_state.connection.is_active(),
+                    in_popout: false,
+                };
+                if let Some(action) = resolve_keybind_dispatch(&this.keybindings, &ev.keystroke, ctx)
+                {
+                    cx.stop_propagation();
+                    this.dispatch_keybind_action(action, window, cx);
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {

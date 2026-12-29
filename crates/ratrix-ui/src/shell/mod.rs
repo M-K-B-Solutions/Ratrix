@@ -67,6 +67,10 @@ use crate::{
     },
     desktop_bridge::{DesktopBridge, DesktopCommand, RingtoneKind},
     fullscreen_chrome::FullscreenChromeState,
+    keybindings::{
+        resolve_keybind_dispatch, resolve_next_unread_room_id, KeyDispatchContext, KeybindAction,
+        KeybindRecordOutcome, KeybindRecorderState, KeybindingsConfig,
+    },
     layouts::shared::{DEFAULT_LAYOUT_B_DRAWER_WIDTH_PX, DEFAULT_STAGE_SPLIT_RATIO},
     lightbox::LightboxState,
     media_assets::UiImageCache,
@@ -187,6 +191,8 @@ pub struct RatrixShell {
     active_modal: Option<ActiveModal>,
     pub user_profile_target: Option<UserProfileTarget>,
     pub settings_tab: SettingsTab,
+    pub keybindings: KeybindingsConfig,
+    pub keybind_recorder: KeybindRecorderState,
     pub show_raw_alsa_plugins: bool,
     focus_handle: FocusHandle,
     pub login_form: LoginFormState,
@@ -1138,7 +1144,7 @@ impl RatrixShell {
                 if *event == InputEvent::Submit {
                     let trig = this.ptt_shortcut_input.read(cx).text().trim().to_owned();
                     if !trig.is_empty() {
-                        this.dispatch_rtc(RtcViewCommand::SetPttShortcut(trig));
+                        this.apply_ptt_shortcut_from_audio_tab(trig, cx);
                     }
                 }
             },
@@ -1316,6 +1322,8 @@ impl RatrixShell {
             active_modal: initial_modal,
             user_profile_target: None,
             settings_tab: SettingsTab::default(),
+            keybindings: KeybindingsConfig::default(),
+            keybind_recorder: KeybindRecorderState::default(),
             show_raw_alsa_plugins: false,
             focus_handle,
             login_form,

@@ -14,6 +14,7 @@ pub mod desktop_bridge;
 pub mod foreground_tray;
 pub mod fullscreen_chrome;
 pub mod inline_content;
+pub mod keybindings;
 pub mod layouts;
 pub mod lightbox;
 pub mod media_assets;
@@ -42,6 +43,11 @@ pub use desktop_bridge::{
 pub use foreground_tray::{
     ForegroundTray, ForegroundTraySlot, TrayPrimaryAction, TrayPublishOutcome, TrayUpdate,
     TrayVisual, TrayVisualDelta,
+};
+pub use keybindings::{
+    resolve_keybind_dispatch, resolve_next_unread_room_id, KeyChord, KeyDispatchContext,
+    KeybindAction, KeybindConflict, KeybindGroup, KeybindRecordOutcome, KeybindRecorderState,
+    KeybindingsConfig, Modifiers as KeyModifiers,
 };
 pub use modals::settings_modal::SettingsTab;
 pub use perf_control::{

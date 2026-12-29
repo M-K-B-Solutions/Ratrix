@@ -753,7 +753,7 @@ pub(super) fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.ptt_shortcut_input
                             .update(cx, |inp, cx| inp.set_text(trig.to_owned(), cx));
-                        this.dispatch_rtc(RtcViewCommand::SetPttShortcut(trig.to_owned()));
+                        this.apply_ptt_shortcut_from_audio_tab(trig.to_owned(), cx);
                     }))
                     .into_any_element()
                 })
@@ -812,7 +812,7 @@ pub(super) fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell
                                         .trim()
                                         .to_owned();
                                     if !trig.is_empty() {
-                                        this.dispatch_rtc(RtcViewCommand::SetPttShortcut(trig));
+                                        this.apply_ptt_shortcut_from_audio_tab(trig, cx);
                                     }
                                 }),
                             ),

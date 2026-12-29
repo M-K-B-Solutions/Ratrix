@@ -497,6 +497,7 @@ pub struct EscapeContext {
     pub pinned_popover_open: bool,
     pub user_profile_open: bool,
     pub account_device_revoke_confirm_open: bool,
+    pub keybind_recorder_active: bool,
     pub has_modal: bool,
     pub encoder_rack_open: bool,
     pub stage_fullscreen: bool,
@@ -530,6 +531,7 @@ pub enum EscapeAction {
     ClosePinnedPopover,
     CloseUserProfile,
     CancelAccountDeviceRevoke,
+    CancelKeybindRecording,
     CloseModal,
     CollapseCallRack,
     ExitStageFullscreen,
@@ -577,6 +579,8 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CloseUserProfile)
     } else if ctx.account_device_revoke_confirm_open {
         Some(EscapeAction::CancelAccountDeviceRevoke)
+    } else if ctx.keybind_recorder_active {
+        Some(EscapeAction::CancelKeybindRecording)
     } else if ctx.has_modal {
         Some(EscapeAction::CloseModal)
     } else if ctx.encoder_rack_open {

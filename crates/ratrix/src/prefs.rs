@@ -19,6 +19,7 @@ use ratrix_rtc::{
     ParticipantVolumeOverride, VoiceInputMode, VoiceProfile, DEFAULT_PARTICIPANT_VOLUME,
     MAX_PARTICIPANT_VOLUME_OVERRIDES,
 };
+use ratrix_ui::{KeybindAction, KeybindingsConfig};
 use serde::{Deserialize, Serialize};
 
 const RTC_PREFS_FILENAME: &str = "rtc_prefs.json";
@@ -68,6 +69,12 @@ fn default_true() -> bool {
 
 fn default_mic_input_gain() -> f32 {
     ratrix_rtc::DEFAULT_MIC_INPUT_GAIN
+}
+
+fn empty_keybindings_for_upgrade() -> KeybindingsConfig {
+    KeybindingsConfig {
+        bindings: BTreeMap::new(),
+    }
 }
 
 /// Persisted per-user Voice & ScreenshareAudio gain and local-mute state.
@@ -201,6 +208,9 @@ pub struct PersistedRtcPrefs {
     /// `dev.ratrix.presence` account data once synced.
     #[serde(default)]
     pub last_user_status: SelectableUserStatus,
+    /// Configurable in-app keybindings registry (`v0.5.0` M3 Slice 3A).
+    #[serde(default = "empty_keybindings_for_upgrade")]
+    pub keybindings: KeybindingsConfig,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -237,6 +247,7 @@ impl Default for PersistedRtcPrefs {
             cue_mute_deafen_enabled: true,
             cue_ringtone_enabled: true,
             last_user_status: SelectableUserStatus::Online,
+            keybindings: KeybindingsConfig::default(),
         }
     }
 }
@@ -423,6 +434,21 @@ impl PersistedRtcPrefs {
         }
     }
 
+    /// Reconciles `keybindings` by merging newly added default actions while preserving
+    /// explicitly unbound actions, and mirrors `ptt_preferred_trigger` into `PushToTalk`
+    /// when upgrading legacy prefs that did not yet specify a `push_to_talk` entry.
+    pub fn sanitize_keybindings(&mut self) {
+        let missing_ptt_entry = !self
+            .keybindings
+            .bindings
+            .contains_key(&KeybindAction::PushToTalk);
+        self.keybindings.merge_missing_defaults();
+        if missing_ptt_entry && self.ptt_preferred_trigger.is_some() {
+            self.keybindings
+                .sync_ptt_trigger(self.ptt_preferred_trigger.as_deref());
+        }
+    }
+
     /// Resets audio input/output devices, voice profile/mode, PTT shortcut, noise suppression,
     /// mic input gain, and soundboard master volume back to defaults while preserving GPU/encoder
     /// prefs, `room_drafts`, and per-user mixer overrides/mutes.
@@ -432,6 +458,7 @@ impl PersistedRtcPrefs {
         self.voice_input_mode = VoiceInputMode::default();
         self.voice_auto_sensitivity = true;
         self.ptt_preferred_trigger = None;
+        self.keybindings.clear_binding(KeybindAction::PushToTalk);
         self.selected_audio_input = None;
         self.selected_audio_output = None;
         self.noise_suppression_enabled = true;
@@ -472,6 +499,7 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
             prefs.sanitize_cue_sounds_volume();
             prefs.screenshare_audio_filter.sanitize_in_place();
             prefs.reconcile_voice_auto_sensitivity();
+            prefs.sanitize_keybindings();
             let migrated_tray = prefs.migrate_minimize_to_tray_default();
             let migrated_ns = prefs.migrate_noise_suppression_default();
             let migrated_vp = prefs.migrate_voice_profile_balanced_default();
@@ -796,6 +824,7 @@ mod tests {
             cue_mute_deafen_enabled: false,
             cue_ringtone_enabled: false,
             last_user_status: SelectableUserStatus::DoNotDisturb,
+            keybindings: KeybindingsConfig::default(),
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -1173,6 +1202,7 @@ mod tests {
             cue_mute_deafen_enabled: false,
             cue_ringtone_enabled: false,
             last_user_status: SelectableUserStatus::Invisible,
+            keybindings: KeybindingsConfig::default(),
         };
 
         prefs.reset_audio_defaults();
@@ -1470,5 +1500,62 @@ mod tests {
             reloaded.screenshare_audio_filter,
             ScreenshareAudioFilter::include(["firefox", "spotify"])
         );
+    }
+
+    #[test]
+    fn keybindings_backward_compatible_upgrade_merge_and_roundtrip() {
+        use ratrix_ui::{KeyChord, KeyModifiers};
+
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. Legacy rtc_prefs.json without `keybindings` loads all defaults and syncs existing PTT trigger.
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            r#"{"ptt_preferred_trigger": "Control+Alt+v"}"#,
+        )
+        .expect("write legacy prefs");
+        let upgraded = load_rtc_prefs(dir.path());
+        assert_eq!(
+            upgraded.keybindings.get(KeybindAction::QuickSwitcher),
+            KeyChord::new(KeyModifiers::CTRL, "k").as_ref()
+        );
+        assert_eq!(
+            upgraded.keybindings.get(KeybindAction::PushToTalk),
+            KeyChord::parse_trigger_string("Control+Alt+v").as_ref()
+        );
+
+        // 2. Partial `keybindings` map (simulating newly added actions) preserves explicit `null`
+        //    and custom bindings while merging defaults for omitted actions.
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            r#"{
+                "keybindings": {
+                    "bindings": {
+                        "quick_switcher": null,
+                        "disconnect_call": {
+                            "modifiers": { "control": true, "alt": false, "shift": true, "platform": false },
+                            "key": "Q"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("write partial keybindings");
+        let merged = load_rtc_prefs(dir.path());
+        assert_eq!(merged.keybindings.get(KeybindAction::QuickSwitcher), None);
+        assert_eq!(
+            merged.keybindings.get(KeybindAction::DisconnectCall),
+            KeyChord::new(KeyModifiers::CTRL_SHIFT, "q").as_ref()
+        );
+        // Omitted action receives its default.
+        assert_eq!(
+            merged.keybindings.get(KeybindAction::ToggleMute),
+            KeyChord::new(KeyModifiers::CTRL_SHIFT, "m").as_ref()
+        );
+
+        // 3. Round-trip persistence preserves custom chords and explicit unbinds.
+        save_rtc_prefs(dir.path(), &merged).expect("save merged");
+        let reloaded = load_rtc_prefs(dir.path());
+        assert_eq!(reloaded.keybindings, merged.keybindings);
     }
 }

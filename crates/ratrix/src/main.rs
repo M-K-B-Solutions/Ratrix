@@ -442,6 +442,7 @@ fn main() {
     }
 
     let auto_check_updates = rtc_prefs.auto_check_updates;
+    let initial_keybindings = rtc_prefs.keybindings.clone();
     let (ringtone_settings_tx, ringtone_settings_rx) =
         tokio::sync::watch::channel((rtc_prefs.cue_sounds_volume, rtc_prefs.cue_ringtone_enabled));
     let (rtc_bridge, initial_rtc_state, rtc_handle) = start_rtc_host(
@@ -522,6 +523,7 @@ fn main() {
             perf_state_sink: build_perf_state_sink_from_env(),
             perf_control_rx,
             initial_whats_new,
+            initial_keybindings,
             ..Default::default()
         },
         Some(initial_update_status),

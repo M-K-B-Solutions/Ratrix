@@ -76,6 +76,7 @@ fn escape_priority_unwinds_topmost_layer_in_order() {
         pinned_popover_open: true,
         user_profile_open: true,
         account_device_revoke_confirm_open: true,
+        keybind_recorder_active: true,
         has_modal: true,
         encoder_rack_open: true,
         stage_fullscreen: true,
@@ -179,6 +180,12 @@ fn escape_priority_unwinds_topmost_layer_in_order() {
         Some(EscapeAction::CancelAccountDeviceRevoke)
     );
     ctx.account_device_revoke_confirm_open = false;
+
+    assert_eq!(
+        resolve_escape_action(&ctx),
+        Some(EscapeAction::CancelKeybindRecording)
+    );
+    ctx.keybind_recorder_active = false;
 
     assert_eq!(resolve_escape_action(&ctx), Some(EscapeAction::CloseModal));
     ctx.has_modal = false;

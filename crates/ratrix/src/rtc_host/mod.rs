@@ -661,6 +661,9 @@ async fn run_rtc_host_loop(
                         } else {
                             Some(trimmed.clone())
                         };
+                        prefs
+                            .keybindings
+                            .sync_ptt_trigger(prefs.ptt_preferred_trigger.as_deref());
                         if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
                             tracing::warn!(%err, "Failed persisting ptt_preferred_trigger");
                         }
@@ -676,6 +679,36 @@ async fn run_rtc_host_loop(
                             &mut ptt_session,
                         ).await;
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetKeybindings(mut keybindings) => {
+                        keybindings.merge_missing_defaults();
+                        let ptt_trigger = keybindings
+                            .get(ratrix_ui::KeybindAction::PushToTalk)
+                            .map(ratrix_ui::KeyChord::to_ptt_trigger_string);
+                        let ptt_changed = prefs.ptt_preferred_trigger != ptt_trigger;
+                        prefs.keybindings = keybindings;
+                        if ptt_changed {
+                            prefs.ptt_preferred_trigger = ptt_trigger.clone();
+                            if let Some(trig) = ptt_trigger {
+                                ui_state.ptt_config.preferred_trigger = trig;
+                            }
+                        }
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting keybindings");
+                        }
+                        if ptt_changed {
+                            stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                            sync_host_ptt_session(
+                                prefs.voice_input_mode,
+                                ui_state.connection.is_active() || idle_mic_task.is_some(),
+                                &mut ui_state.ptt_config,
+                                &mut ptt_session,
+                            )
+                            .await;
+                            let _ = endpoints
+                                .evt_tx
+                                .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                        }
                     }
                     RtcViewCommand::SetPttPressed(pressed) => {
                         lock_unpoisoned(&idle_voice_gate).set_ptt_pressed(pressed, now_ms());

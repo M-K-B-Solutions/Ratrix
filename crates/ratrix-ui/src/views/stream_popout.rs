@@ -15,7 +15,8 @@ use ratrix_theme::{palette, spacing, typography};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
-    rtc_bridge::{RtcViewBridge, UiAudioStreamKind, UiRtcState},
+    keybindings::{resolve_keybind_dispatch, KeyDispatchContext, KeybindAction, KeybindingsConfig},
+    rtc_bridge::{RtcViewBridge, RtcViewCommand, UiAudioStreamKind, UiRtcState},
     style::{mono_ghost_button, mono_hairline_h, mono_rgb},
     views::{
         call_stage::clamp_context_menu_position,
@@ -306,6 +307,7 @@ pub struct StreamPopoutView {
     pub video_viewport: Entity<VideoViewport>,
     rtc_state: Arc<UiRtcState>,
     rtc_bridge: RtcViewBridge,
+    keybindings: KeybindingsConfig,
     always_on_top: bool,
     always_on_top_support: AlwaysOnTopSupport,
     always_on_top_fn: Option<WindowAlwaysOnTopFn>,
@@ -337,6 +339,7 @@ impl StreamPopoutView {
         frames: crate::rtc_bridge::UiVideoFrameReceiver,
         rtc_state: Arc<UiRtcState>,
         rtc_bridge: RtcViewBridge,
+        keybindings: KeybindingsConfig,
         always_on_top_support: AlwaysOnTopSupport,
         always_on_top_fn: Option<WindowAlwaysOnTopFn>,
         bounds_reporter: Option<ViewportBoundsReporter>,
@@ -360,6 +363,7 @@ impl StreamPopoutView {
             video_viewport,
             rtc_state,
             rtc_bridge,
+            keybindings,
             // Always starts OFF per pop-out window.
             always_on_top: false,
             always_on_top_support,
@@ -420,6 +424,13 @@ impl StreamPopoutView {
         }
         self.rtc_state = next_rtc;
         cx.notify();
+    }
+
+    pub fn apply_keybindings(&mut self, next: KeybindingsConfig, cx: &mut Context<Self>) {
+        if self.keybindings != next {
+            self.keybindings = next;
+            cx.notify();
+        }
     }
 
     /// Swaps in a new receiver for the same popped-out stream (reconnect / re-subscribe).
@@ -840,9 +851,44 @@ impl Render for StreamPopoutView {
                     this.finish_zoom_drag(cx);
                 }),
             )
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && this.close_context_menu(cx) {
                     cx.stop_propagation();
+                    return;
+                }
+                let ctx = KeyDispatchContext {
+                    text_input_focused: false,
+                    recorder_active: false,
+                    modal_open: this.context_menu_pos.is_some(),
+                    quick_switcher_open: false,
+                    logged_in: true,
+                    in_call: this.rtc_state.connection.is_active(),
+                    in_popout: true,
+                };
+                if let Some(action) =
+                    resolve_keybind_dispatch(&this.keybindings, &ev.keystroke, ctx)
+                {
+                    cx.stop_propagation();
+                    match action {
+                        KeybindAction::ResetStreamZoom => {
+                            this.reset_zoom(cx);
+                        }
+                        KeybindAction::ToggleStreamFullscreen => {
+                            window.toggle_fullscreen();
+                        }
+                        KeybindAction::ToggleMute if this.rtc_state.connection.is_active() => {
+                            this.rtc_bridge
+                                .send(RtcViewCommand::SetMicMuted(!this.rtc_state.mic_muted));
+                        }
+                        KeybindAction::ToggleDeafen if this.rtc_state.connection.is_active() => {
+                            this.rtc_bridge
+                                .send(RtcViewCommand::SetDeafened(!this.rtc_state.deafened));
+                        }
+                        KeybindAction::DisconnectCall if this.rtc_state.connection.is_active() => {
+                            this.rtc_bridge.send(RtcViewCommand::LeaveCall);
+                        }
+                        _ => {}
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::shell::CloseModal, _, cx| {

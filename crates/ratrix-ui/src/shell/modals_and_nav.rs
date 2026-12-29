@@ -836,6 +836,173 @@ impl RatrixShell {
         }
     }
 
+    /// Focuses the active room's message composer (no-op if no room is selected, invited,
+    /// in fullscreen stage, or when Layout B's right chat drawer is collapsed).
+    pub fn focus_active_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_))
+            || self.state.active_room_id.trim().is_empty()
+            || self.state.active_room().is_some_and(|r| r.is_invited)
+            || self.is_viewing_stage_fullscreen()
+            || self.is_layout_b_chat_drawer_collapsed()
+        {
+            return false;
+        }
+        if self.state.active_thread_root_id.is_some() {
+            self.thread_composer_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.composer_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+        true
+    }
+
+    /// Cycles to the next or previous room/DM with unread messages (no-op when zero unreads).
+    pub fn jump_to_unread_room(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return false;
+        }
+        let Some(next_id) =
+            resolve_next_unread_room_id(&self.state.rooms, &self.state.active_room_id, forward)
+        else {
+            return false;
+        };
+        self.recent_nav_history.record_room(&next_id);
+        self.dispatch(CoreCommand::SelectRoom(next_id));
+        cx.notify();
+        true
+    }
+
+    pub fn start_keybind_recording(
+        &mut self,
+        action: KeybindAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keybind_recorder.start_recording(action);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_keybind_recording(&mut self, cx: &mut Context<Self>) {
+        if self.keybind_recorder.cancel() {
+            cx.notify();
+        }
+    }
+
+    pub fn handle_keybind_recorder_keystroke(
+        &mut self,
+        ks: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.keybind_recorder.is_recording() {
+            return false;
+        }
+        match self
+            .keybind_recorder
+            .handle_keystroke(&mut self.keybindings, ks)
+        {
+            KeybindRecordOutcome::NotRecording => return false,
+            KeybindRecordOutcome::IgnoredModifierOnly => return true,
+            KeybindRecordOutcome::Cancelled | KeybindRecordOutcome::Conflict(_) => {}
+            KeybindRecordOutcome::Bound { action, .. } => {
+                self.persist_and_broadcast_keybindings(action == KeybindAction::PushToTalk, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn confirm_keybind_conflict_reassign(&mut self, cx: &mut Context<Self>) {
+        if let Some((target, existing, _)) = self
+            .keybind_recorder
+            .confirm_reassign(&mut self.keybindings)
+        {
+            let touched_ptt =
+                target == KeybindAction::PushToTalk || existing == KeybindAction::PushToTalk;
+            self.persist_and_broadcast_keybindings(touched_ptt, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_keybind_action(&mut self, action: KeybindAction, cx: &mut Context<Self>) {
+        self.keybind_recorder.cancel();
+        if self.keybindings.clear_binding(action) {
+            self.keybind_recorder.status_notice = Some(format!("Cleared {}", action.label()));
+            self.persist_and_broadcast_keybindings(action == KeybindAction::PushToTalk, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn reset_keybindings_to_defaults(&mut self, cx: &mut Context<Self>) {
+        self.keybind_recorder.clear_all();
+        self.keybindings.reset_defaults();
+        self.keybind_recorder.status_notice = Some("Restored default keybindings".to_owned());
+        self.persist_and_broadcast_keybindings(true, cx);
+        cx.notify();
+    }
+
+    pub fn apply_ptt_shortcut_from_audio_tab(&mut self, trigger: String, cx: &mut Context<Self>) {
+        let trimmed = trigger.trim().to_owned();
+        self.keybindings
+            .sync_ptt_trigger((!trimmed.is_empty()).then_some(trimmed.as_str()));
+        sync_keybindings_to_coordinator_and_popout(self.keybindings.clone(), cx);
+        self.dispatch_rtc(RtcViewCommand::SetPttShortcut(trimmed));
+        cx.notify();
+    }
+
+    fn persist_and_broadcast_keybindings(&mut self, sync_ptt_input: bool, cx: &mut Context<Self>) {
+        if sync_ptt_input {
+            let ptt_text = self
+                .keybindings
+                .get(KeybindAction::PushToTalk)
+                .map(|c| c.to_ptt_trigger_string())
+                .unwrap_or_default();
+            self.ptt_shortcut_input
+                .update(cx, |inp, cx| inp.set_text(ptt_text, cx));
+        }
+        sync_keybindings_to_coordinator_and_popout(self.keybindings.clone(), cx);
+        self.dispatch_rtc(RtcViewCommand::SetKeybindings(self.keybindings.clone()));
+    }
+
+    /// Dispatches a resolved configurable in-app [`KeybindAction`] on the main shell window.
+    pub fn dispatch_keybind_action(
+        &mut self,
+        action: KeybindAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            KeybindAction::ToggleMute => self.toggle_mic_mute_keybind(),
+            KeybindAction::ToggleDeafen => self.toggle_deafen_keybind(),
+            KeybindAction::DisconnectCall => self.disconnect_call_keybind(window, cx),
+            KeybindAction::ToggleScreenshare => self.toggle_screenshare_keybind(window, cx),
+            KeybindAction::ResetStreamZoom => {
+                self.reset_zoom(cx);
+            }
+            KeybindAction::ToggleStreamFullscreen => {
+                self.toggle_stage_fullscreen(window, cx);
+            }
+            KeybindAction::PushToTalk => {}
+            KeybindAction::ToggleMembersPanel => {
+                self.toggle_members_panel(window, cx);
+            }
+            KeybindAction::QuickSwitcher => {
+                self.toggle_quick_jump(window, cx);
+            }
+            KeybindAction::FocusComposer => {
+                self.focus_active_composer(window, cx);
+            }
+            KeybindAction::NextUnreadRoom => {
+                self.jump_to_unread_room(true, cx);
+            }
+            KeybindAction::PrevUnreadRoom => {
+                self.jump_to_unread_room(false, cx);
+            }
+        }
+    }
+
     pub fn open_user_profile(
         &mut self,
         user_id: String,
@@ -2951,6 +3118,7 @@ impl RatrixShell {
                 if self.mic_meter.testing_idle_mic || self.rtc_state.local_testing_mic {
                     self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
                 }
+                self.keybind_recorder.clear_all();
                 self.clear_sensitive_recovery_inputs(cx);
                 self.account_settings_form.reset(cx);
             }
@@ -3085,6 +3253,10 @@ impl RatrixShell {
             account_device_revoke_confirm_open: self.active_modal == Some(ActiveModal::Settings)
                 && self.settings_tab == SettingsTab::Account
                 && self.account_settings_form.device_revoke.is_armed(),
+            keybind_recorder_active: self.active_modal == Some(ActiveModal::Settings)
+                && self.settings_tab == SettingsTab::Keybindings
+                && (self.keybind_recorder.is_recording()
+                    || self.keybind_recorder.pending_conflict.is_some()),
             has_modal: self.active_modal.is_some(),
             encoder_rack_open: self.encoder_rack_open,
             stage_fullscreen: self.stage_fullscreen,
@@ -3127,6 +3299,7 @@ impl RatrixShell {
             EscapeAction::ClosePinnedPopover => self.close_pinned_popover(cx),
             EscapeAction::CloseUserProfile => self.close_user_profile(window, cx),
             EscapeAction::CancelAccountDeviceRevoke => self.cancel_device_revoke(cx),
+            EscapeAction::CancelKeybindRecording => self.cancel_keybind_recording(cx),
             EscapeAction::CloseModal => self.close_modal(window, cx),
             EscapeAction::CollapseCallRack => {
                 self.close_encoder_rack(cx);
