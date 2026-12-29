@@ -253,3 +253,67 @@ fn installed_pending_restart_spec_shows_restart_now_command() {
         spec.message
     );
 }
+
+#[test]
+fn graphics_tab_active_renderer_row_displays_adapter_backend_and_software_badge_iff_software() {
+    use crate::rtc_bridge::UiActiveRendererInfo;
+
+    // Missing snapshot shows neutral detecting placeholder without software warning badge.
+    let pending = graphics_tab::build_active_renderer_row_spec(None);
+    assert_eq!(pending.label, "UI RENDERER");
+    assert!(!pending.show_software_fallback_badge);
+    assert_eq!(pending.warning_badge_label, None);
+
+    // Hardware Vulkan adapter displays `<Adapter Name> · <Backend>` and hides warning badge.
+    let hw_vulkan = UiActiveRendererInfo {
+        adapter_name: "NVIDIA GeForce RTX 4070".to_owned(),
+        backend: "Vulkan".to_owned(),
+        device_type: "Discrete GPU".to_owned(),
+        driver_name: "NVIDIA".to_owned(),
+        driver_info: "570.124".to_owned(),
+        is_software_fallback: false,
+    };
+    let hw_spec = graphics_tab::build_active_renderer_row_spec(Some(&hw_vulkan));
+    assert_eq!(hw_spec.label, "UI RENDERER");
+    assert_eq!(hw_spec.value, "NVIDIA GeForce RTX 4070 · Vulkan");
+    assert_eq!(
+        hw_spec.detail.as_deref(),
+        Some("Discrete GPU · Driver: NVIDIA")
+    );
+    assert!(!hw_spec.show_software_fallback_badge);
+    assert_eq!(hw_spec.warning_badge_label, None);
+
+    // Software fallback adapter displays `<Adapter Name> · <Backend>` AND `[SOFTWARE FALLBACK]`.
+    let sw_llvmpipe = UiActiveRendererInfo {
+        adapter_name: "llvmpipe (LLVM 19.1.0, 256 bits)".to_owned(),
+        backend: "OpenGL".to_owned(),
+        device_type: "CPU".to_owned(),
+        driver_name: "Mesa".to_owned(),
+        driver_info: "25.0.0".to_owned(),
+        is_software_fallback: true,
+    };
+    let sw_spec = graphics_tab::build_active_renderer_row_spec(Some(&sw_llvmpipe));
+    assert_eq!(sw_spec.label, "UI RENDERER");
+    assert_eq!(sw_spec.value, "llvmpipe (LLVM 19.1.0, 256 bits) · OpenGL");
+    assert!(sw_spec.show_software_fallback_badge);
+    assert_eq!(sw_spec.warning_badge_label, Some("[SOFTWARE FALLBACK]"));
+
+    // Windows / GPUI GpuSpecs fallback helper detects software names even if flag is false.
+    let warp_info = UiActiveRendererInfo::from_gpui_specs(
+        gpui::GpuSpecs {
+            is_software_emulated: false,
+            device_name: "Microsoft Basic Render Driver".to_owned(),
+            driver_name: "Microsoft".to_owned(),
+            driver_info: "10.0".to_owned(),
+        },
+        "Direct3D 11",
+    );
+    assert!(warp_info.is_software_fallback);
+    let warp_spec = graphics_tab::build_active_renderer_row_spec(Some(&warp_info));
+    assert_eq!(
+        warp_spec.value,
+        "Microsoft Basic Render Driver · Direct3D 11"
+    );
+    assert!(warp_spec.show_software_fallback_badge);
+    assert_eq!(warp_spec.warning_badge_label, Some("[SOFTWARE FALLBACK]"));
+}

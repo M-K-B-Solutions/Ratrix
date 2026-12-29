@@ -117,6 +117,33 @@ Files:
     delta) and `0.0 MB` `closed_to_tray` VRAM.
 - Unit tests in `src/atlas_reclaim.rs` run via `tests/gpui_vendor_patches.rs` in `cargo test --workspace`.
 
+## v0.5.0 M1 — Hardware-First Adapter Selection, Adapter Logging & Active Renderer Snapshot
+
+- **Strict 3-tier backend & adapter preference (`src/backend_policy.rs`, `src/wgpu_context.rs`,
+  `src/wgpu_renderer.rs`):**
+  1. **Hardware Vulkan** (`Vulkan`, `reject_software: true`) — discrete/integrated hardware Vulkan,
+     still avoiding EGL initialization on Linux when hardware Vulkan succeeds.
+  2. **Hardware GL / DX12** (`Gl` on Linux; `Dx12AndGl` on non-Linux; `reject_software: true`).
+  3. **Software fallback** (`Gl` `llvmpipe` before `Vulkan` `lavapipe` on Linux Xvfb/headless;
+     `VulkanDx12AndGl` on non-Linux) only when `!reject_software` and zero hardware GPUs succeed.
+- **Software-name-aware classification (`is_software_adapter`):** rejects both `DeviceType::Cpu`
+  and known CPU rasterizer names/drivers (`llvmpipe`, `lavapipe`, `Microsoft Basic Render Driver`,
+  `softpipe`, `swrast`, `SwiftShader`, `Mesa Offscreen`) even when a driver reports
+  `DeviceType::Other`. Applied in `select_adapter_and_device`, `sort_adapters`, and
+  `WgpuRenderer::gpu_specs`.
+- **Preserved hybrid-laptop & user-override ordering:** `adapter_sort_key` strictly separates
+  hardware from software first, honors `GPUI_DEVICE_ID` on hardware adapters, prefers Hardware
+  Vulkan over Hardware GL/DX12, and preserves `compositor_gpu` priority across startup and
+  close-to-tray -> reopen `WgpuContext` recreation.
+- **Full adapter logging & active-adapter snapshot (`active_gpu_adapter_info`):**
+  `select_adapter_and_device` and `from_native_adapter_and_device` log every enumerated adapter
+  and the final selected adapter (name, `DeviceType`, backend, vendor/device IDs, `driver`,
+  `driver_info`, `software_fallback`) and record a lightweight `ActiveGpuAdapterInfo` snapshot
+  (with monotonic `generation`) accessible via `gpui_renderer_wgpu::active_gpu_adapter_info()`
+  and re-exported by `gpui_platform_linux`.
+- Unit tests in `src/backend_policy.rs` and `tests/gpui_vendor_patches.rs` verify hardware Vulkan
+  > hardware GL > software `llvmpipe` > `lavapipe` ordering and tray-recreate telemetry updates.
+
 ## Tests
 
 This crate is excluded from the workspace and upstream's own test modules need Zed's GPUI `test-support`

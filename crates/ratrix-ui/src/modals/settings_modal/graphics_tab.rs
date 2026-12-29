@@ -1,18 +1,143 @@
 //! Settings modal Graphics & Encoding tab: GPU selection and default encoder.
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
-use ratrix_theme::{palette, spacing, typography};
+use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
-    rtc_bridge::{format_ui_gpu_display_name, RtcViewCommand, UiEncoderBackend},
+    rtc_bridge::{
+        format_ui_gpu_display_name, RtcViewCommand, UiActiveRendererInfo, UiEncoderBackend,
+    },
     shell::RatrixShell,
-    style::{mono_rgb, mono_section_overline},
+    style::{mono_rgb, mono_section_overline, semantic_rgb},
 };
+
+/// Pure presentation model for the active GPUI renderer row in Settings -> Graphics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveRendererRowSpec {
+    pub label: &'static str,
+    pub value: String,
+    pub detail: Option<String>,
+    pub show_software_fallback_badge: bool,
+    pub warning_badge_label: Option<&'static str>,
+}
+
+/// Builds the monochrome display row spec for the actual active GPUI renderer.
+/// Shows `[SOFTWARE FALLBACK]` warning badge iff `is_software_fallback == true`.
+pub(crate) fn build_active_renderer_row_spec(
+    info: Option<&UiActiveRendererInfo>,
+) -> ActiveRendererRowSpec {
+    let Some(info) = info else {
+        return ActiveRendererRowSpec {
+            label: "UI RENDERER",
+            value: "Detecting active adapter...".to_owned(),
+            detail: None,
+            show_software_fallback_badge: false,
+            warning_badge_label: None,
+        };
+    };
+
+    let mut detail_parts = Vec::new();
+    let device_type = info.device_type.trim();
+    if !device_type.is_empty() {
+        detail_parts.push(device_type.to_owned());
+    }
+    let driver = info.driver_name.trim();
+    if !driver.is_empty() {
+        detail_parts.push(format!("Driver: {driver}"));
+    }
+    let detail = (!detail_parts.is_empty()).then(|| detail_parts.join(" · "));
+
+    ActiveRendererRowSpec {
+        label: "UI RENDERER",
+        value: info.display_summary(),
+        detail,
+        show_software_fallback_badge: info.is_software_fallback,
+        warning_badge_label: info.is_software_fallback.then_some("[SOFTWARE FALLBACK]"),
+    }
+}
+
+fn render_active_renderer_row(spec: ActiveRendererRowSpec) -> AnyElement {
+    div()
+        .id("settings-active-ui-renderer-row")
+        .mb(px(spacing::SPACE_2))
+        .px(px(spacing::SPACE_3))
+        .py(px(spacing::SPACE_2))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_MICRO))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(spec.label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(SharedString::from(spec.value)),
+                        ),
+                )
+                .when_some(spec.warning_badge_label, |row, badge_label| {
+                    row.child(
+                        div()
+                            .id("settings-software-fallback-badge")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_MICRO))
+                            .bg(semantic_rgb(semantic::WARN_BG))
+                            .border_1()
+                            .border_color(semantic_rgb(semantic::WARN_BORDER))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(semantic_rgb(semantic::WARN_FG))
+                            .child(badge_label),
+                    )
+                }),
+        )
+        .when_some(spec.detail, |col, detail| {
+            col.child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child(SharedString::from(detail)),
+            )
+        })
+        .into_any_element()
+}
 
 pub(super) fn render_graphics_encoding_tab(
     shell: &RatrixShell,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
+    let active_renderer_row =
+        render_active_renderer_row(build_active_renderer_row_spec(shell.active_renderer()));
     let rtc = shell.rtc_state();
     let prefs = &rtc.graphics_prefs;
     let available_encoders = rtc.hardware.available_encoders();
@@ -230,6 +355,7 @@ pub(super) fn render_graphics_encoding_tab(
                 .child(div().pb(px(spacing::SPACE_2)).child(mono_section_overline(
                     "UI Renderer GPU (Applied on Startup)",
                 )))
+                .child(active_renderer_row)
                 .when(restart_needed, |col| {
                     col.child(
                         div()

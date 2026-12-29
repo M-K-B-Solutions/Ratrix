@@ -50,8 +50,9 @@ pub use perf_control::{
 };
 pub use perf_state::{PerfStateSinkFn, PerfStateSnapshot, PERF_STATE_SCHEMA_V};
 pub use rtc_bridge::{
-    create_rtc_view_bridge, create_ui_video_slot, RtcViewBridge, RtcViewCommand, RtcViewEvent,
-    RtcViewWorkerEndpoints, UiAppAudioTarget, UiAudioDeviceInfo, UiCallConnectionState,
+    create_rtc_view_bridge, create_ui_video_slot, is_software_renderer_name,
+    ActiveRendererProviderFn, RtcViewBridge, RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints,
+    UiActiveRendererInfo, UiAppAudioTarget, UiAudioDeviceInfo, UiCallConnectionState,
     UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry, UiCaptureTarget, UiEncoderBackend,
     UiEncoderCapability, UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs,
     UiHardwareCapabilities, UiMicMeter, UiParticipantAudio, UiParticipantState, UiPixelFormat,

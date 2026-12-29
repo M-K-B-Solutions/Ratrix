@@ -87,7 +87,8 @@ use crate::{
     repaint_gate::TelemetrySlot,
     rtc_bridge::{
         is_local_preview_stream_key, local_preview_stream_key, should_show_dual_gpu_modal,
-        RtcViewBridge, RtcViewCommand, UiMicMeter, UiRtcState, UiVideoFrameReceiver,
+        ActiveRendererProviderFn, RtcViewBridge, RtcViewCommand, UiActiveRendererInfo, UiMicMeter,
+        UiRtcState, UiVideoFrameReceiver,
     },
     timeline_state::{
         compute_row_date_dividers, compute_row_groupings_with_dividers,
@@ -283,6 +284,8 @@ pub struct RatrixShell {
     pub lightbox: Option<LightboxState>,
     pub lightbox_generation: u64,
     pub diagnostic_log_path: Option<PathBuf>,
+    active_renderer_provider: Option<ActiveRendererProviderFn>,
+    active_renderer: Option<UiActiveRendererInfo>,
     window_lifecycle: WindowLifecycleState,
     timeline_sync: TimelineSyncState,
     toasts_and_updates: ToastAndUpdateState,
@@ -1403,6 +1406,8 @@ impl RatrixShell {
             lightbox: None,
             lightbox_generation: 0,
             diagnostic_log_path: None,
+            active_renderer_provider: None,
+            active_renderer: None,
             window_lifecycle: WindowLifecycleState {
                 tray_available,
                 main_window_hidden: false,
@@ -1448,6 +1453,53 @@ impl RatrixShell {
     #[inline]
     pub fn state(&self) -> &AppState {
         &self.state
+    }
+
+    #[inline]
+    pub fn active_renderer(&self) -> Option<&UiActiveRendererInfo> {
+        self.active_renderer.as_ref()
+    }
+
+    /// Queries the live active GPUI renderer adapter from the host provider (Linux `wgpu`) or
+    /// falls back to `window.gpu_specs()` (Windows Direct3D 11 / non-wgpu platforms).
+    pub fn refresh_active_renderer(&mut self, window: &Window) {
+        let resolved = self
+            .active_renderer_provider
+            .as_ref()
+            .and_then(|provider| provider())
+            .or_else(|| {
+                let specs = window.gpu_specs()?;
+                #[cfg(target_os = "windows")]
+                let backend = "Direct3D 11";
+                #[cfg(not(target_os = "windows"))]
+                let backend = "Unknown";
+                let info = UiActiveRendererInfo::from_gpui_specs(specs, backend);
+                if self.active_renderer.as_ref() != Some(&info) {
+                    if info.is_software_fallback {
+                        tracing::warn!(
+                            adapter = %info.adapter_name,
+                            backend = %info.backend,
+                            device_type = %info.device_type,
+                            driver = %info.driver_name,
+                            driver_info = %info.driver_info,
+                            "Active GPUI renderer is using CPU software fallback"
+                        );
+                    } else {
+                        tracing::info!(
+                            adapter = %info.adapter_name,
+                            backend = %info.backend,
+                            device_type = %info.device_type,
+                            driver = %info.driver_name,
+                            driver_info = %info.driver_info,
+                            "Active GPUI renderer selected"
+                        );
+                    }
+                }
+                Some(info)
+            });
+        if let Some(info) = resolved {
+            self.active_renderer = Some(info);
+        }
     }
 
     #[inline]

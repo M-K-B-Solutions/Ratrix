@@ -518,6 +518,77 @@ impl UiHardwareCapabilities {
     }
 }
 
+/// Snapshot of the actual active GPUI window renderer adapter (updated on startup, tray window
+/// recreation, and GPU device-loss recovery).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiActiveRendererInfo {
+    pub adapter_name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub driver_name: String,
+    pub driver_info: String,
+    pub is_software_fallback: bool,
+}
+
+/// Callback supplied by the host binary to query the live active GPUI renderer adapter.
+pub type ActiveRendererProviderFn =
+    std::sync::Arc<dyn Fn() -> Option<UiActiveRendererInfo> + Send + Sync>;
+
+/// Returns `true` when an adapter or driver string matches a known CPU software rasterizer.
+pub fn is_software_renderer_name(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "llvmpipe",
+        "lavapipe",
+        "microsoft basic render driver",
+        "softpipe",
+        "swrast",
+        "swiftshader",
+        "mesa offscreen",
+    ]
+    .iter()
+    .any(|token| lower.contains(token))
+}
+
+impl UiActiveRendererInfo {
+    /// Builds an active renderer snapshot from GPUI's `Window::gpu_specs()` fallback (e.g. Windows
+    /// Direct3D 11 or non-wgpu test windows).
+    pub fn from_gpui_specs(specs: gpui::GpuSpecs, backend: impl Into<String>) -> Self {
+        let is_software_fallback = specs.is_software_emulated
+            || is_software_renderer_name(&specs.device_name)
+            || is_software_renderer_name(&specs.driver_name)
+            || is_software_renderer_name(&specs.driver_info);
+        let device_type = if is_software_fallback {
+            "CPU".to_owned()
+        } else {
+            "GPU".to_owned()
+        };
+        Self {
+            adapter_name: specs.device_name,
+            backend: backend.into(),
+            device_type,
+            driver_name: specs.driver_name,
+            driver_info: specs.driver_info,
+            is_software_fallback,
+        }
+    }
+
+    /// Formatted `<Adapter Name> · <Backend>` summary for Settings -> Graphics.
+    pub fn display_summary(&self) -> String {
+        let name = self.adapter_name.trim();
+        let backend = self.backend.trim();
+        match (name.is_empty(), backend.is_empty()) {
+            (false, false) => format!("{name} · {backend}"),
+            (false, true) => name.to_owned(),
+            (true, false) => backend.to_owned(),
+            (true, true) => "Unknown Adapter".to_owned(),
+        }
+    }
+}
+
 /// Persisted UI GPU and default encoder preferences surfaced to Settings and First-Launch modal.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UiGraphicsPrefs {

@@ -26,8 +26,9 @@ use crate::{
     perf_state::{build_perf_state_snapshot, PerfStateEmitter, PerfStateSinkFn},
     rtc_bridge::{
         is_local_preview_stream_key, local_preview_stream_key, recommended_bitrate_bps,
-        RtcViewBridge, RtcViewCommand, RtcViewEvent, UiFrameRatePreset, UiMicMeter,
-        UiResolutionPreset, UiRtcState, UiScreenshareConfig, UiVideoCodec, UiVideoFrameReceiver,
+        ActiveRendererProviderFn, RtcViewBridge, RtcViewCommand, RtcViewEvent, UiFrameRatePreset,
+        UiMicMeter, UiResolutionPreset, UiRtcState, UiScreenshareConfig, UiVideoCodec,
+        UiVideoFrameReceiver,
     },
     viewport_report::RemoteViewportAggregator,
     views::{
@@ -330,6 +331,7 @@ pub(super) struct ForegroundCoordinator {
     pub(super) internally_closing_popouts: HashSet<WindowId>,
     pub(super) always_on_top_fn: Option<WindowAlwaysOnTopFn>,
     pub(super) activation_token_sink: Option<ActivationTokenSinkFn>,
+    pub(super) active_renderer_provider: Option<ActiveRendererProviderFn>,
     pub(super) perf_state_emitter: PerfStateEmitter,
     pub(super) stage_fullscreen: bool,
     pub(super) opening_window: bool,
@@ -368,6 +370,7 @@ pub struct ShellLaunchOptions {
     pub diagnostic_log_path: Option<PathBuf>,
     pub window_always_on_top_fn: Option<WindowAlwaysOnTopFn>,
     pub activation_token_sink: Option<ActivationTokenSinkFn>,
+    pub active_renderer_provider: Option<ActiveRendererProviderFn>,
     pub perf_state_sink: Option<PerfStateSinkFn>,
     pub perf_control_rx: Option<flume::Receiver<PerfControlCommand>>,
 }
@@ -385,6 +388,7 @@ impl Default for ShellLaunchOptions {
             diagnostic_log_path: None,
             window_always_on_top_fn: None,
             activation_token_sink: None,
+            active_renderer_provider: None,
             perf_state_sink: None,
             perf_control_rx: None,
         }
@@ -1492,6 +1496,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             desktop_bridge,
             initial_update_status,
             update_bridge,
+            active_renderer_provider,
         ) = {
             let coord = cx.global_mut::<ForegroundCoordinator>();
             (
@@ -1521,6 +1526,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
                 coord.desktop_bridge.clone(),
                 coord.update_status.clone(),
                 coord.update_bridge.clone(),
+                coord.active_renderer_provider.clone(),
             )
         };
 
@@ -1548,6 +1554,8 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             shell.toasts_and_updates.update_status = initial_update_status;
             shell.toasts_and_updates.update_bridge = update_bridge;
             shell.diagnostic_log_path = diagnostic_log_path;
+            shell.active_renderer_provider = active_renderer_provider;
+            shell.refresh_active_renderer(window);
             if let Some(inc) = shell.state.incoming_call.clone() {
                 shell.schedule_incoming_call_expiry_timer(
                     inc.event_id,
@@ -1862,6 +1870,7 @@ pub fn run_app_with_updater(
             internally_closing_popouts: HashSet::new(),
             always_on_top_fn: options.window_always_on_top_fn,
             activation_token_sink: options.activation_token_sink,
+            active_renderer_provider: options.active_renderer_provider,
             perf_state_emitter: PerfStateEmitter::new(options.perf_state_sink),
             stage_fullscreen: false,
             opening_window: false,

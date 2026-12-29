@@ -9,6 +9,110 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
 
+/// RATRIX PATCH (v0.5.0 M1): snapshot of a single enumerated `wgpu` adapter for startup /
+/// tray-restore diagnostics.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumeratedGpuAdapterInfo {
+    pub adapter_name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver_name: String,
+    pub driver_info: String,
+    pub is_software: bool,
+}
+
+/// RATRIX PATCH (v0.5.0 M1): snapshot of the active GPUI `wgpu` adapter selected for the window
+/// renderer, plus all adapters enumerated while creating that context.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveGpuAdapterInfo {
+    pub generation: u64,
+    pub adapter_name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver_name: String,
+    pub driver_info: String,
+    pub is_software_fallback: bool,
+    pub enumerated_adapters: Vec<EnumeratedGpuAdapterInfo>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+static ACTIVE_GPU_ADAPTER: Mutex<crate::backend_policy::ActiveAdapterTelemetry<ActiveGpuAdapterInfo>> =
+    Mutex::new(crate::backend_policy::ActiveAdapterTelemetry::new());
+
+/// RATRIX PATCH (v0.5.0 M1): returns the most recently selected active GPUI `wgpu` adapter
+/// snapshot (updated on initial window creation, tray reopen, and device-loss recovery).
+#[cfg(not(target_family = "wasm"))]
+pub fn active_gpu_adapter_info() -> Option<ActiveGpuAdapterInfo> {
+    ACTIVE_GPU_ADAPTER.lock().active_snapshot()
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn map_backend(backend: wgpu::Backend) -> crate::backend_policy::AdapterBackend {
+    match backend {
+        wgpu::Backend::Vulkan => crate::backend_policy::AdapterBackend::Vulkan,
+        wgpu::Backend::Dx12 => crate::backend_policy::AdapterBackend::Dx12,
+        wgpu::Backend::Metal => crate::backend_policy::AdapterBackend::Metal,
+        wgpu::Backend::Gl => crate::backend_policy::AdapterBackend::Gl,
+        wgpu::Backend::BrowserWebGpu => crate::backend_policy::AdapterBackend::BrowserWebGpu,
+        _ => crate::backend_policy::AdapterBackend::Other,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn map_device_type(
+    device_type: wgpu::DeviceType,
+) -> crate::backend_policy::AdapterDeviceType {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => crate::backend_policy::AdapterDeviceType::DiscreteGpu,
+        wgpu::DeviceType::IntegratedGpu => crate::backend_policy::AdapterDeviceType::IntegratedGpu,
+        wgpu::DeviceType::VirtualGpu => crate::backend_policy::AdapterDeviceType::VirtualGpu,
+        wgpu::DeviceType::Cpu => crate::backend_policy::AdapterDeviceType::Cpu,
+        wgpu::DeviceType::Other => crate::backend_policy::AdapterDeviceType::Other,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn is_software_wgpu_adapter_info(info: &wgpu::AdapterInfo) -> bool {
+    crate::backend_policy::is_software_adapter(
+        map_device_type(info.device_type),
+        &info.name,
+        &info.driver,
+        &info.driver_info,
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn record_active_gpu_adapter_snapshot(
+    info: &wgpu::AdapterInfo,
+    enumerated_adapters: Vec<EnumeratedGpuAdapterInfo>,
+) -> ActiveGpuAdapterInfo {
+    let backend = map_backend(info.backend);
+    let device_type = map_device_type(info.device_type);
+    let is_software_fallback = is_software_wgpu_adapter_info(info);
+    let mut guard = ACTIVE_GPU_ADAPTER.lock();
+    let generation = guard.next_generation();
+    let snapshot = ActiveGpuAdapterInfo {
+        generation,
+        adapter_name: info.name.clone(),
+        backend: backend.display_name().to_owned(),
+        device_type: device_type.display_name().to_owned(),
+        vendor: info.vendor,
+        device: info.device,
+        driver_name: info.driver.clone(),
+        driver_info: info.driver_info.clone(),
+        is_software_fallback,
+        enumerated_adapters,
+    };
+    guard.record(snapshot.clone());
+    snapshot
+}
+
 #[derive(Clone)]
 pub struct WgpuContext {
     pub instance: wgpu::Instance,
@@ -149,8 +253,8 @@ impl WgpuContext {
         Self::new_with_options(instance, surface, config, compositor_gpu, true)
     }
 
-    // RATRIX PATCH (P02 D-2): crate-visible so `WgpuRenderer` can pick `reject_software` per
-    // backend attempt (was private).
+    // RATRIX PATCH (P02 D-2, v0.5.0 M1): crate-visible so `WgpuRenderer` can pick
+    // `reject_software` per backend attempt and accumulate enumerated adapters across attempts.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn new_with_options(
         instance: wgpu::Instance,
@@ -158,6 +262,26 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
+    ) -> anyhow::Result<Self> {
+        let mut enumerated = Vec::new();
+        Self::new_with_options_and_log(
+            instance,
+            surface,
+            config,
+            compositor_gpu,
+            reject_software,
+            &mut enumerated,
+        )
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn new_with_options_and_log(
+        instance: wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+        config: &WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        reject_software: bool,
+        enumerated_out: &mut Vec<EnumeratedGpuAdapterInfo>,
     ) -> anyhow::Result<Self> {
         let device_id_filter = Self::device_id_filter();
 
@@ -171,6 +295,7 @@ impl WgpuContext {
                 config,
                 compositor_gpu.as_ref(),
                 reject_software,
+                enumerated_out,
             ))?;
 
         Ok(Self::from_native_adapter_and_device(
@@ -180,6 +305,7 @@ impl WgpuContext {
             queue,
             dual_source_blending,
             color_texture_format,
+            Some(std::mem::take(enumerated_out)),
         ))
     }
 
@@ -266,6 +392,7 @@ impl WgpuContext {
                 queue,
                 dual_source_blending,
                 color_texture_format,
+                None,
             ),
             target_format,
         ))
@@ -302,15 +429,35 @@ impl WgpuContext {
         queue: wgpu::Queue,
         dual_source_blending: bool,
         color_texture_format: TextureFormat,
+        enumerated_adapters: Option<Vec<EnumeratedGpuAdapterInfo>>,
     ) -> Self {
         let errors = DeviceErrorState::install(&device);
+        let info = adapter.get_info();
+        let is_software = is_software_wgpu_adapter_info(&info);
 
         log::info!(
-            "Selected GPU adapter: {:?} ({:?})",
-            adapter.get_info().name,
-            adapter.get_info().backend
+            "Selected GPU adapter: name={:?}, type={:?}, backend={:?}, vendor={:#06x}, device={:#06x}, driver={:?}, driver_info={:?}, software_fallback={}",
+            info.name,
+            info.device_type,
+            info.backend,
+            info.vendor,
+            info.device,
+            info.driver,
+            info.driver_info,
+            is_software,
         );
-        let backend = WgpuBackend::Native(adapter.get_info().backend);
+        if is_software {
+            log::warn!(
+                "GPUI is running on a CPU software renderer fallback: name={:?}, backend={:?}, driver={:?}",
+                info.name,
+                info.backend,
+                info.driver,
+            );
+        }
+        if let Some(enumerated) = enumerated_adapters {
+            record_active_gpu_adapter_snapshot(&info, enumerated);
+        }
+        let backend = WgpuBackend::Native(info.backend);
 
         Self {
             instance,
@@ -516,8 +663,7 @@ impl WgpuContext {
         })
     }
 
-    /// RATRIX PATCH (P02 D-2): `instance` with an explicit backend set. `BackendSet::VulkanAndGl`
-    /// is identical to `instance`.
+    /// RATRIX PATCH (P02 D-2, v0.5.0 M1): `instance` with an explicit backend set.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn instance_with_backends(
         backends: crate::backend_policy::BackendSet,
@@ -526,8 +672,11 @@ impl WgpuContext {
         let backends = match backends {
             crate::backend_policy::BackendSet::Vulkan => wgpu::Backends::VULKAN,
             crate::backend_policy::BackendSet::Gl => wgpu::Backends::GL,
-            crate::backend_policy::BackendSet::VulkanAndGl => {
-                wgpu::Backends::VULKAN | wgpu::Backends::GL
+            crate::backend_policy::BackendSet::Dx12AndGl => {
+                wgpu::Backends::DX12 | wgpu::Backends::GL
+            }
+            crate::backend_policy::BackendSet::VulkanDx12AndGl => {
+                wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL
             }
         };
         wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -567,6 +716,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<&CompositorGpuHint>,
         reject_software: bool,
+        enumerated_out: &mut Vec<EnumeratedGpuAdapterInfo>,
     ) -> anyhow::Result<(
         wgpu::Adapter,
         wgpu::Device,
@@ -586,41 +736,74 @@ impl WgpuContext {
 
         Self::sort_adapters(&mut adapters, device_id_filter, compositor_gpu);
 
-        // Log all available adapters (in sorted order)
-        log::info!("Found {} GPU adapter(s):", adapters.len());
+        // Log all available adapters (in sorted order) with full driver metadata.
+        log::info!(
+            "Found {} GPU adapter(s) (reject_software={}):",
+            adapters.len(),
+            reject_software
+        );
         for adapter in &adapters {
             let info = adapter.get_info();
+            let is_software = is_software_wgpu_adapter_info(&info);
             log::info!(
-                "  - {} (vendor={:#06x}, device={:#06x}, backend={:?}, type={:?})",
+                "  - {} (vendor={:#06x}, device={:#06x}, backend={:?}, type={:?}, driver={:?}, driver_info={:?}, software={})",
                 info.name,
                 info.vendor,
                 info.device,
                 info.backend,
                 info.device_type,
+                info.driver,
+                info.driver_info,
+                is_software,
             );
+            let entry = EnumeratedGpuAdapterInfo {
+                adapter_name: info.name,
+                backend: map_backend(info.backend).display_name().to_owned(),
+                device_type: map_device_type(info.device_type).display_name().to_owned(),
+                vendor: info.vendor,
+                device: info.device,
+                driver_name: info.driver,
+                driver_info: info.driver_info,
+                is_software,
+            };
+            if !enumerated_out.contains(&entry) {
+                enumerated_out.push(entry);
+            }
         }
 
         // Test each adapter by creating a device and configuring the surface
         for adapter in adapters {
             let info = adapter.get_info();
+            let is_software = is_software_wgpu_adapter_info(&info);
 
-            if reject_software && info.device_type == wgpu::DeviceType::Cpu {
+            if reject_software && is_software {
                 log::info!(
-                    "Skipping software renderer: {} ({:?})",
+                    "Skipping software renderer: {} (type={:?}, backend={:?}, driver={:?})",
                     info.name,
-                    info.backend
+                    info.device_type,
+                    info.backend,
+                    info.driver,
                 );
                 continue;
             }
 
-            log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
+            log::info!(
+                "Testing adapter: {} (type={:?}, backend={:?})...",
+                info.name,
+                info.device_type,
+                info.backend
+            );
 
             match Self::try_adapter_with_surface(&adapter, surface, config).await {
                 Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
                     log::info!(
-                        "Selected GPU (passed configuration test): {} ({:?})",
+                        "Selected GPU (passed configuration test): {} (type={:?}, backend={:?}, driver={:?}, driver_info={:?}, software={})",
                         info.name,
-                        info.backend
+                        info.device_type,
+                        info.backend,
+                        info.driver,
+                        info.driver_info,
+                        is_software,
                     );
                     return Ok((
                         adapter,
@@ -644,64 +827,28 @@ impl WgpuContext {
         anyhow::bail!("No GPU adapter found that can configure the display surface")
     }
 
-    /// Sort adapters into a single priority order. Tiers (from highest to lowest):
-    ///
-    /// 1. GPUI_DEVICE_ID match — explicit user override
-    /// 2. Compositor GPU match — the GPU the display server is rendering on
-    /// 3. Device type (Discrete > Integrated > Other > Virtual > Cpu).
-    ///    "Other" ranks above "Virtual" because OpenGL seems to count as "Other".
-    /// 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc. for hardware adapters,
-    ///    and prefer GL (`llvmpipe`) over software Vulkan (`lavapipe`) for CPU adapters.
+    /// RATRIX PATCH (v0.5.0 M1): delegates adapter ranking to `backend_policy::adapter_sort_key`
+    /// so hardware Vulkan strictly beats hardware GL/DX12, which strictly beats software fallback,
+    /// while preserving `GPUI_DEVICE_ID` and hybrid-laptop `compositor_gpu` priority.
     #[cfg(not(target_family = "wasm"))]
     fn sort_adapters(
         adapters: &mut [wgpu::Adapter],
         device_id_filter: Option<u32>,
         compositor_gpu: Option<&CompositorGpuHint>,
     ) {
+        let compositor_hint = compositor_gpu.map(|hint| (hint.vendor_id, hint.device_id));
         adapters.sort_by_key(|adapter| {
             let info = adapter.get_info();
-            // Backends like OpenGL report device=0 for all adapters, so
-            // device-based matching is only meaningful when non-zero.
-            let device_known = info.device != 0;
-            let user_override: u8 = match device_id_filter {
-                Some(id) if device_known && info.device == id => 0,
-                _ => 1,
+            let candidate = crate::backend_policy::AdapterCandidate {
+                vendor: info.vendor,
+                device: info.device,
+                device_type: map_device_type(info.device_type),
+                backend: map_backend(info.backend),
+                name: &info.name,
+                driver: &info.driver,
+                driver_info: &info.driver_info,
             };
-            let compositor_match: u8 = match compositor_gpu {
-                Some(hint)
-                    if device_known
-                        && info.vendor == hint.vendor_id
-                        && info.device == hint.device_id =>
-                {
-                    0
-                }
-                _ => 1,
-            };
-            let type_priority: u8 = match info.device_type {
-                wgpu::DeviceType::DiscreteGpu => 0,
-                wgpu::DeviceType::IntegratedGpu => 1,
-                wgpu::DeviceType::Other => 2,
-                wgpu::DeviceType::VirtualGpu => 3,
-                wgpu::DeviceType::Cpu => 4,
-            };
-            let backend_priority: u8 = if info.device_type == wgpu::DeviceType::Cpu {
-                match info.backend {
-                    wgpu::Backend::Gl => 0,
-                    _ => 1,
-                }
-            } else {
-                match info.backend {
-                    wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
-                    _ => 1,
-                }
-            };
-
-            (
-                user_override,
-                compositor_match,
-                type_priority,
-                backend_priority,
-            )
+            crate::backend_policy::adapter_sort_key(&candidate, device_id_filter, compositor_hint)
         });
     }
 

@@ -171,3 +171,49 @@ fn linux_clients_preserve_compositor_gpu_across_tray_restore() {
         "RATRIX_PATCH.md must document preserving compositor_gpu across tray restore"
     );
 }
+
+#[test]
+fn wgpu_renderer_enforces_hardware_first_policy_logging_and_active_adapter_telemetry() {
+    let crate_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/gpui_renderer_wgpu");
+    let wgpu_context = std::fs::read_to_string(crate_root.join("src/wgpu_context.rs"))
+        .expect("read wgpu_context.rs");
+    let wgpu_renderer = std::fs::read_to_string(crate_root.join("src/wgpu_renderer.rs"))
+        .expect("read wgpu_renderer.rs");
+    let patch_doc =
+        std::fs::read_to_string(crate_root.join("RATRIX_PATCH.md")).expect("read RATRIX_PATCH.md");
+
+    assert!(
+        wgpu_context.contains("pub fn active_gpu_adapter_info() -> Option<ActiveGpuAdapterInfo>"),
+        "wgpu_context.rs must export active_gpu_adapter_info()"
+    );
+    assert!(
+        wgpu_context.contains("crate::backend_policy::is_software_adapter("),
+        "wgpu_context.rs must classify software adapters via backend_policy::is_software_adapter"
+    );
+    assert!(
+        wgpu_context.contains("crate::backend_policy::adapter_sort_key("),
+        "wgpu_context.rs must rank adapters via backend_policy::adapter_sort_key"
+    );
+    assert!(
+        wgpu_context.contains("driver={:?}, driver_info={:?}"),
+        "wgpu_context.rs must log driver and driver_info for enumerated and selected adapters"
+    );
+    assert!(
+        wgpu_renderer.contains("crate::wgpu_context::is_software_wgpu_adapter_info(adapter_info)"),
+        "WgpuRenderer::gpu_specs must use software-name-aware classification"
+    );
+    assert!(
+        patch_doc.contains("v0.5.0 M1") && patch_doc.contains("active_gpu_adapter_info"),
+        "vendor/gpui_renderer_wgpu/RATRIX_PATCH.md must document v0.5.0 M1 changes"
+    );
+
+    let linux_platform_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../vendor/gpui_platform_linux/src/gpui_platform_linux.rs");
+    let linux_platform =
+        std::fs::read_to_string(linux_platform_root).expect("read gpui_platform_linux.rs");
+    assert!(
+        linux_platform.contains("active_gpu_adapter_info"),
+        "gpui_platform_linux must re-export active_gpu_adapter_info"
+    );
+}

@@ -1068,8 +1068,12 @@ impl WgpuRenderer {
     /// device recovery.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         let adapter_info = &self.core()?.adapter_info;
+        #[cfg(not(target_family = "wasm"))]
+        let is_software_emulated = crate::wgpu_context::is_software_wgpu_adapter_info(adapter_info);
+        #[cfg(target_family = "wasm")]
+        let is_software_emulated = adapter_info.device_type == wgpu::DeviceType::Cpu;
         Some(GpuSpecs {
-            is_software_emulated: adapter_info.device_type == wgpu::DeviceType::Cpu,
+            is_software_emulated,
             device_name: adapter_info.name.clone(),
             driver_name: adapter_info.driver.clone(),
             driver_info: adapter_info.driver_info.clone(),
@@ -2885,9 +2889,9 @@ fn create_surface(
     }
 }
 
-/// RATRIX PATCH (P02 D-2): creates the shared GPU context and this window's surface, trying
-/// the backend sets from `backend_policy` in order. Each attempt gets its own instance, because
-/// a surface only works with the instance it was created from.
+/// RATRIX PATCH (P02 D-2, v0.5.0 M1): creates the shared GPU context and this window's surface,
+/// trying the hardware-first backend sets from `backend_policy` in order. Each attempt gets its
+/// own instance, because a surface only works with the instance it was created from.
 #[cfg(not(target_family = "wasm"))]
 fn create_context_and_surface<W>(
     window: &W,
@@ -2902,6 +2906,7 @@ where
     use crate::backend_policy::{first_usable, surface_backend_attempts};
 
     let attempts = surface_backend_attempts(cfg!(target_os = "linux"), reject_software);
+    let mut enumerated_adapters = Vec::new();
     first_usable(
         &attempts,
         |attempt| {
@@ -2911,19 +2916,21 @@ where
             );
             let surface = create_surface(&instance, raw_window_handle)
                 .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))?;
-            let context = WgpuContext::new_with_options(
+            let context = WgpuContext::new_with_options_and_log(
                 instance,
                 &surface,
                 config,
                 compositor_gpu,
                 attempt.reject_software,
+                &mut enumerated_adapters,
             )?;
             Ok((context, surface))
         },
         |attempt, error| {
             log::warn!(
-                "No usable GPU context with {:?} backends, falling back: {error:#}",
-                attempt.backends
+                "No usable GPU context with {:?} (reject_software={}) backends, falling back: {error:#}",
+                attempt.backends,
+                attempt.reject_software
             );
         },
     )

@@ -1,18 +1,21 @@
-//! Linux NVIDIA-only startup environment guard (P01 `T1-2`).
+//! Linux NVIDIA-only startup environment guard (P01 `T1-2`, v0.5.0 M1).
 //!
-//! GPUI's wgpu renderer creates both a Vulkan and a GL (EGL) instance. glvnd's `libEGL.so.1`
-//! then loads *every* vendor listed under `glvnd/egl_vendor.d`, so on a proprietary-NVIDIA
-//! machine Mesa's `libEGL_mesa` → `libgallium` → `libLLVM` (~100 MiB RSS) is mapped although
-//! Mesa cannot drive any GPU there. libwebrtc's VA-API probe reaches the same glvnd path via
-//! `nvidia-vaapi-driver`.
+//! 1. **GLVND EGL pin:** GPUI's wgpu renderer can load EGL (`libEGL.so.1`), which loads *every*
+//!    vendor listed under `glvnd/egl_vendor.d`, so on a proprietary-NVIDIA machine Mesa's
+//!    `libEGL_mesa` → `libgallium` → `libLLVM` (~100 MiB RSS) is mapped although Mesa cannot drive
+//!    any GPU there. libwebrtc's VA-API probe reaches the same glvnd path via `nvidia-vaapi-driver`.
+//! 2. **Vulkan ICD pin (`VK_DRIVER_FILES`):** Linux distros commonly ship Mesa's `lvp_icd.json`
+//!    (`libvulkan_lvp.so` / `lavapipe` → `libLLVM`) alongside `nvidia_icd.json` under
+//!    `/usr/share/vulkan/icd.d`. Pinning `VK_DRIVER_FILES` on proprietary-NVIDIA-only hosts
+//!    prevents the Vulkan loader from mapping `libvulkan_lvp.so` or exposing `lavapipe` ahead of
+//!    the hardware GPU.
 //!
-//! When — and only when — every DRM GPU is NVIDIA (`0x10de`) bound to the proprietary `nvidia`
-//! kernel driver, Ratrix pins glvnd to the NVIDIA EGL vendor JSON via the documented
-//! `__EGL_VENDOR_LIBRARY_FILENAMES` variable. Nouveau is excluded (Mesa *is* its hardware EGL),
-//! as are hybrid and non-NVIDIA systems, and a user-provided glvnd override always wins.
+//! Both pins apply **only** when every DRM GPU is NVIDIA (`0x10de`) bound to the proprietary
+//! `nvidia` kernel driver. Nouveau (Mesa *is* its hardware driver), hybrid laptops (Intel/AMD +
+//! NVIDIA), AMD/Intel-only systems, and explicit user environment overrides are always respected.
 //!
-//! Child processes Ratrix spawns itself (updater, `xdg-open`, terminals) get the variable
-//! removed again via [`scrub_injected_env`], so they see the user's original environment.
+//! Child processes Ratrix spawns itself (updater, `xdg-open`, terminals) get every injected
+//! variable removed again via [`scrub_injected_env`], so they see the user's original environment.
 
 use std::{
     ffi::OsStr,
@@ -27,6 +30,13 @@ pub const EGL_VENDOR_FILES_ENV: &str = "__EGL_VENDOR_LIBRARY_FILENAMES";
 /// glvnd override: explicit list of EGL vendor JSON directories.
 pub const EGL_VENDOR_DIRS_ENV: &str = "__EGL_VENDOR_LIBRARY_DIRS";
 
+/// Vulkan loader override: explicit colon-separated list of Vulkan ICD JSON files.
+pub const VK_DRIVER_FILES_ENV: &str = "VK_DRIVER_FILES";
+/// Legacy Vulkan loader override respected as a user override.
+pub const VK_ICD_FILENAMES_ENV: &str = "VK_ICD_FILENAMES";
+/// Additive Vulkan loader override respected as a user override.
+pub const VK_ADD_DRIVER_FILES_ENV: &str = "VK_ADD_DRIVER_FILES";
+
 /// PCI vendor ID of NVIDIA.
 pub const NVIDIA_PCI_VENDOR_ID: u32 = 0x10de;
 /// Kernel driver name of the proprietary NVIDIA module.
@@ -36,9 +46,18 @@ pub const NVIDIA_PROPRIETARY_DRIVER: &str = "nvidia";
 pub const GLVND_EGL_VENDOR_DIRS: [&str; 2] =
     ["/etc/glvnd/egl_vendor.d", "/usr/share/glvnd/egl_vendor.d"];
 
+/// Standard Khronos Vulkan loader ICD search directories, in lookup order.
+pub const VULKAN_ICD_DIRS: [&str; 3] = [
+    "/etc/vulkan/icd.d",
+    "/usr/share/vulkan/icd.d",
+    "/usr/local/share/vulkan/icd.d",
+];
+
 #[cfg(target_os = "linux")]
 const LINUX_DRM_CLASS_DIR: &str = "/sys/class/drm";
 const NVIDIA_EGL_LIBRARY_PREFIX: &str = "libEGL_nvidia";
+const NVIDIA_VULKAN_LIBRARY_PREFIXES: [&str; 3] =
+    ["libGLX_nvidia", "libvulkan_nvidia", "libnvidia-vulkan"];
 
 /// One DRM GPU (`/sys/class/drm/cardN`) as seen at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +86,27 @@ pub enum EglPinDecision {
     Skip(EglPinSkipReason),
 }
 
+/// Why the Vulkan ICD pin (`VK_DRIVER_FILES`) was not applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VulkanPinSkipReason {
+    /// The user already set `VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, or `VK_ADD_DRIVER_FILES`.
+    UserOverride,
+    /// No DRM GPU with a PCI vendor was found.
+    NoDrmGpus,
+    /// At least one GPU is not NVIDIA on the proprietary driver (hybrid, AMD/Intel, nouveau).
+    NotNvidiaProprietaryOnly,
+    /// No Vulkan ICD JSON pointing at NVIDIA's proprietary Vulkan driver exists on disk.
+    NvidiaIcdJsonMissing,
+}
+
+/// Outcome of [`decide_vulkan_icd_pin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VulkanPinDecision {
+    /// Colon-separated value (or single path) to assign to `VK_DRIVER_FILES`.
+    Apply(String),
+    Skip(VulkanPinSkipReason),
+}
+
 /// Returns `true` when `gpus` is non-empty and every entry is NVIDIA on the proprietary driver.
 pub fn is_nvidia_proprietary_only(gpus: &[DrmGpu]) -> bool {
     !gpus.is_empty()
@@ -76,18 +116,46 @@ pub fn is_nvidia_proprietary_only(gpus: &[DrmGpu]) -> bool {
         })
 }
 
-/// Returns `true` when a glvnd vendor JSON's `library_path` names the NVIDIA EGL library.
-pub fn vendor_json_targets_nvidia(json_text: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_text) else {
-        return false;
-    };
+fn icd_library_path(json_text: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(json_text).ok()?;
     value
         .get("ICD")
         .and_then(|icd| icd.get("library_path"))
         .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Returns `true` when a glvnd vendor JSON's `library_path` names the NVIDIA EGL library.
+pub fn vendor_json_targets_nvidia(json_text: &str) -> bool {
+    icd_library_path(json_text)
+        .as_deref()
         .and_then(|lib| Path::new(lib).file_name())
         .and_then(OsStr::to_str)
         .is_some_and(|name| name.starts_with(NVIDIA_EGL_LIBRARY_PREFIX))
+}
+
+/// Returns `true` when a Vulkan ICD JSON's `library_path` names NVIDIA's proprietary Vulkan ICD.
+pub fn vulkan_icd_targets_nvidia(json_text: &str) -> bool {
+    icd_library_path(json_text)
+        .as_deref()
+        .and_then(|lib| Path::new(lib).file_name())
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            NVIDIA_VULKAN_LIBRARY_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+}
+
+fn looks_like_32bit_icd(path: &Path, json_text: &str) -> bool {
+    let path_lower = path.to_string_lossy().to_ascii_lowercase();
+    if path_lower.contains("i686") || path_lower.contains("i386") || path_lower.contains("lib32") {
+        return true;
+    }
+    icd_library_path(json_text).is_some_and(|lib| {
+        let lib_lower = lib.to_ascii_lowercase();
+        lib_lower.contains("lib32") || lib_lower.contains("i386") || lib_lower.contains("i686")
+    })
 }
 
 /// Pure decision: pin glvnd to the NVIDIA EGL vendor JSON or skip, and why.
@@ -116,6 +184,64 @@ pub fn decide_egl_vendor_pin(
             EglPinDecision::Skip(EglPinSkipReason::NvidiaVendorJsonMissing),
             |(path, _)| EglPinDecision::Apply(path.clone()),
         )
+}
+
+/// Pure decision: pin `VK_DRIVER_FILES` to NVIDIA's proprietary Vulkan ICD JSON(s) on
+/// proprietary-NVIDIA-only Linux hosts, preventing Mesa's `lvp_icd.json` (`lavapipe` / `libLLVM`)
+/// from loading or racing adapter enumeration.
+///
+/// On 64-bit hosts (`is_64bit == true`), obvious 32-bit multilib ICD manifests (`i686`/`i386`/
+/// `lib32`) are filtered out whenever at least one native 64-bit NVIDIA ICD manifest exists.
+pub fn decide_vulkan_icd_pin(
+    gpus: &[DrmGpu],
+    user_vk_driver_files: Option<&OsStr>,
+    user_vk_icd_filenames: Option<&OsStr>,
+    user_vk_add_driver_files: Option<&OsStr>,
+    icd_jsons: &[(PathBuf, String)],
+    is_64bit: bool,
+) -> VulkanPinDecision {
+    if user_vk_driver_files.is_some()
+        || user_vk_icd_filenames.is_some()
+        || user_vk_add_driver_files.is_some()
+    {
+        return VulkanPinDecision::Skip(VulkanPinSkipReason::UserOverride);
+    }
+    if gpus.is_empty() {
+        return VulkanPinDecision::Skip(VulkanPinSkipReason::NoDrmGpus);
+    }
+    if !is_nvidia_proprietary_only(gpus) {
+        return VulkanPinDecision::Skip(VulkanPinSkipReason::NotNvidiaProprietaryOnly);
+    }
+
+    let matching: Vec<&(PathBuf, String)> = icd_jsons
+        .iter()
+        .filter(|(_, text)| vulkan_icd_targets_nvidia(text))
+        .collect();
+    if matching.is_empty() {
+        return VulkanPinDecision::Skip(VulkanPinSkipReason::NvidiaIcdJsonMissing);
+    }
+
+    let preferred: Vec<&PathBuf> = if is_64bit {
+        let non_32: Vec<&PathBuf> = matching
+            .iter()
+            .filter(|(path, text)| !looks_like_32bit_icd(path, text))
+            .map(|(path, _)| path)
+            .collect();
+        if non_32.is_empty() {
+            matching.iter().map(|(path, _)| path).collect()
+        } else {
+            non_32
+        }
+    } else {
+        matching.iter().map(|(path, _)| path).collect()
+    };
+
+    let joined = preferred
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+    VulkanPinDecision::Apply(joined)
 }
 
 /// Reads `cardN/device/{vendor,uevent}` for every DRM card under `drm_root`
@@ -152,7 +278,7 @@ pub fn read_drm_gpus_in(drm_root: &Path) -> Vec<DrmGpu> {
     cards.into_iter().map(|(_, gpu)| gpu).collect()
 }
 
-/// Reads `*.json` vendor files from `dirs` (in order, each directory sorted by file name).
+/// Reads `*.json` vendor/ICD files from `dirs` (in order, each directory sorted by file name).
 pub fn read_vendor_jsons(dirs: &[&Path]) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     for dir in dirs {
@@ -193,24 +319,27 @@ pub fn scrub_injected_env(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// Applies the NVIDIA-only EGL vendor pin to the current process.
+/// Applies the NVIDIA-only GLVND EGL vendor pin and Vulkan ICD pin (`VK_DRIVER_FILES`) to the
+/// current process.
 ///
 /// SAFETY-INVARIANT: must run strictly single-threaded at the top of `main()`, before the hardware
 /// probe thread, Tokio, or GPUI start (the same contract as the `GPUI_DEVICE_ID` preference).
 #[cfg(target_os = "linux")]
 pub fn apply_linux_startup_env_guard() -> EglPinDecision {
     let gpus = read_drm_gpus_in(Path::new(LINUX_DRM_CLASS_DIR));
-    let dirs: Vec<&Path> = GLVND_EGL_VENDOR_DIRS.iter().map(Path::new).collect();
-    let decision = decide_egl_vendor_pin(
+    let mut injected_vars = Vec::new();
+
+    let egl_dirs: Vec<&Path> = GLVND_EGL_VENDOR_DIRS.iter().map(Path::new).collect();
+    let egl_decision = decide_egl_vendor_pin(
         &gpus,
         std::env::var_os(EGL_VENDOR_FILES_ENV).as_deref(),
         std::env::var_os(EGL_VENDOR_DIRS_ENV).as_deref(),
-        &read_vendor_jsons(&dirs),
+        &read_vendor_jsons(&egl_dirs),
     );
-    match &decision {
+    match &egl_decision {
         EglPinDecision::Apply(path) => {
             std::env::set_var(EGL_VENDOR_FILES_ENV, path);
-            let _ = INJECTED_ENV.set(vec![EGL_VENDOR_FILES_ENV]);
+            injected_vars.push(EGL_VENDOR_FILES_ENV);
             tracing::info!(
                 vendor_json = %path.display(),
                 "NVIDIA-only GPU set: pinned glvnd EGL vendor (skips Mesa EGL/libLLVM)"
@@ -220,7 +349,34 @@ pub fn apply_linux_startup_env_guard() -> EglPinDecision {
             tracing::debug!(?reason, "glvnd EGL vendor pin not applied");
         }
     }
-    decision
+
+    let vk_dirs: Vec<&Path> = VULKAN_ICD_DIRS.iter().map(Path::new).collect();
+    let vk_decision = decide_vulkan_icd_pin(
+        &gpus,
+        std::env::var_os(VK_DRIVER_FILES_ENV).as_deref(),
+        std::env::var_os(VK_ICD_FILENAMES_ENV).as_deref(),
+        std::env::var_os(VK_ADD_DRIVER_FILES_ENV).as_deref(),
+        &read_vendor_jsons(&vk_dirs),
+        cfg!(target_pointer_width = "64"),
+    );
+    match &vk_decision {
+        VulkanPinDecision::Apply(files) => {
+            std::env::set_var(VK_DRIVER_FILES_ENV, files);
+            injected_vars.push(VK_DRIVER_FILES_ENV);
+            tracing::info!(
+                vk_driver_files = %files,
+                "NVIDIA-only GPU set: pinned Vulkan ICD via VK_DRIVER_FILES (skips lavapipe/libLLVM)"
+            );
+        }
+        VulkanPinDecision::Skip(reason) => {
+            tracing::debug!(?reason, "Vulkan ICD pin not applied");
+        }
+    }
+
+    if !injected_vars.is_empty() {
+        let _ = INJECTED_ENV.set(injected_vars);
+    }
+    egl_decision
 }
 
 #[cfg(test)]
@@ -235,6 +391,9 @@ mod tests {
         r#"{ "file_format_version" : "1.0.0", "ICD" : { "library_path" : "libEGL_nvidia.so.0" } }"#;
     const MESA_JSON: &str =
         r#"{ "file_format_version" : "1.0.0", "ICD" : { "library_path" : "libEGL_mesa.so.0" } }"#;
+    const NVIDIA_VK_ICD_JSON: &str = r#"{ "file_format_version" : "1.0.1", "ICD" : { "library_path" : "libGLX_nvidia.so.0", "api_version" : "1.4.357" } }"#;
+    const NVIDIA_VK_ICD_32_JSON: &str = r#"{ "file_format_version" : "1.0.1", "ICD" : { "library_path" : "/usr/lib32/libGLX_nvidia.so.0", "api_version" : "1.4.357" } }"#;
+    const LVP_VK_ICD_JSON: &str = r#"{ "file_format_version" : "1.0.1", "ICD" : { "library_path" : "libvulkan_lvp.so", "api_version" : "1.4.363" } }"#;
 
     fn gpu(vendor_id: u32, driver: &str) -> DrmGpu {
         DrmGpu {
@@ -250,12 +409,89 @@ mod tests {
         ]
     }
 
+    fn vk_jsons() -> Vec<(PathBuf, String)> {
+        vec![
+            (
+                PathBuf::from("/vk/lvp_icd.json"),
+                LVP_VK_ICD_JSON.to_owned(),
+            ),
+            (
+                PathBuf::from("/vk/nvidia_icd.json"),
+                NVIDIA_VK_ICD_JSON.to_owned(),
+            ),
+        ]
+    }
+
     #[test]
     fn nvidia_proprietary_only_applies_pin_to_nvidia_vendor_json() {
         let gpus = [gpu(0x10de, "nvidia"), gpu(0x10de, "nvidia")];
         assert_eq!(
             decide_egl_vendor_pin(&gpus, None, None, &jsons()),
             EglPinDecision::Apply(PathBuf::from("/x/10_nvidia.json"))
+        );
+    }
+
+    #[test]
+    fn nvidia_proprietary_only_pins_vulkan_icd_and_skips_32bit_on_64bit_hosts() {
+        let gpus = [gpu(0x10de, "nvidia")];
+        assert_eq!(
+            decide_vulkan_icd_pin(&gpus, None, None, None, &vk_jsons(), true),
+            VulkanPinDecision::Apply("/vk/nvidia_icd.json".to_owned())
+        );
+
+        let multilib = vec![
+            (
+                PathBuf::from("/vk/lvp_icd.json"),
+                LVP_VK_ICD_JSON.to_owned(),
+            ),
+            (
+                PathBuf::from("/vk/nvidia_icd.i686.json"),
+                NVIDIA_VK_ICD_32_JSON.to_owned(),
+            ),
+            (
+                PathBuf::from("/vk/nvidia_icd.x86_64.json"),
+                NVIDIA_VK_ICD_JSON.to_owned(),
+            ),
+        ];
+        assert_eq!(
+            decide_vulkan_icd_pin(&gpus, None, None, None, &multilib, true),
+            VulkanPinDecision::Apply("/vk/nvidia_icd.x86_64.json".to_owned())
+        );
+    }
+
+    #[test]
+    fn vulkan_icd_pin_respects_user_overrides_and_skips_hybrid_or_non_nvidia() {
+        let nv = [gpu(0x10de, "nvidia")];
+        let user = OsString::from("/custom/icd.json");
+        assert_eq!(
+            decide_vulkan_icd_pin(&nv, Some(&user), None, None, &vk_jsons(), true),
+            VulkanPinDecision::Skip(VulkanPinSkipReason::UserOverride)
+        );
+        assert_eq!(
+            decide_vulkan_icd_pin(&nv, None, Some(&user), None, &vk_jsons(), true),
+            VulkanPinDecision::Skip(VulkanPinSkipReason::UserOverride)
+        );
+        assert_eq!(
+            decide_vulkan_icd_pin(&nv, None, None, Some(&user), &vk_jsons(), true),
+            VulkanPinDecision::Skip(VulkanPinSkipReason::UserOverride)
+        );
+
+        let hybrid = [gpu(0x8086, "i915"), gpu(0x10de, "nvidia")];
+        assert_eq!(
+            decide_vulkan_icd_pin(&hybrid, None, None, None, &vk_jsons(), true),
+            VulkanPinDecision::Skip(VulkanPinSkipReason::NotNvidiaProprietaryOnly)
+        );
+        assert_eq!(
+            decide_vulkan_icd_pin(&[], None, None, None, &vk_jsons(), true),
+            VulkanPinDecision::Skip(VulkanPinSkipReason::NoDrmGpus)
+        );
+        let lvp_only = vec![(
+            PathBuf::from("/vk/lvp_icd.json"),
+            LVP_VK_ICD_JSON.to_owned(),
+        )];
+        assert_eq!(
+            decide_vulkan_icd_pin(&nv, None, None, None, &lvp_only, true),
+            VulkanPinDecision::Skip(VulkanPinSkipReason::NvidiaIcdJsonMissing)
         );
     }
 
@@ -341,6 +577,13 @@ mod tests {
         assert!(!vendor_json_targets_nvidia(MESA_JSON));
         assert!(!vendor_json_targets_nvidia("{ not json"));
         assert!(!vendor_json_targets_nvidia(r#"{"ICD":{}}"#));
+
+        assert!(vulkan_icd_targets_nvidia(NVIDIA_VK_ICD_JSON));
+        assert!(vulkan_icd_targets_nvidia(
+            r#"{"ICD":{"library_path":"/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0"}}"#
+        ));
+        assert!(!vulkan_icd_targets_nvidia(LVP_VK_ICD_JSON));
+        assert!(!vulkan_icd_targets_nvidia("{ not json"));
     }
 
     #[test]
@@ -391,13 +634,20 @@ mod tests {
     #[test]
     fn scrub_removes_injected_vars_from_child_command() {
         let mut cmd = Command::new("true");
-        scrub_env_vars(&mut cmd, &[EGL_VENDOR_FILES_ENV]);
-        let removed: Vec<_> = cmd
+        scrub_env_vars(&mut cmd, &[EGL_VENDOR_FILES_ENV, VK_DRIVER_FILES_ENV]);
+        let mut removed: Vec<_> = cmd
             .get_envs()
             .filter(|(_, v)| v.is_none())
             .map(|(k, _)| k.to_owned())
             .collect();
-        assert_eq!(removed, [OsString::from(EGL_VENDOR_FILES_ENV)]);
+        removed.sort();
+        assert_eq!(
+            removed,
+            [
+                OsString::from(VK_DRIVER_FILES_ENV),
+                OsString::from(EGL_VENDOR_FILES_ENV),
+            ]
+        );
 
         let mut untouched = Command::new("true");
         scrub_env_vars(&mut untouched, &[]);

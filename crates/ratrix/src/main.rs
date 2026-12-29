@@ -219,6 +219,80 @@ fn build_perf_state_sink_for_path(path: PathBuf) -> Option<PerfStateSinkFn> {
     }))
 }
 
+#[cfg(target_os = "linux")]
+fn build_linux_active_renderer_provider() -> ratrix_ui::ActiveRendererProviderFn {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let last_logged_generation = Arc::new(AtomicU64::new(0));
+    Arc::new(move || {
+        let snapshot = gpui_platform_linux::active_gpu_adapter_info()?;
+        let prev = last_logged_generation.swap(snapshot.generation, Ordering::Relaxed);
+        if prev != snapshot.generation {
+            let reason = if prev == 0 {
+                "startup"
+            } else {
+                "window_recreate"
+            };
+            tracing::info!(
+                reason,
+                generation = snapshot.generation,
+                count = snapshot.enumerated_adapters.len(),
+                "Enumerated wgpu GPU adapter(s)"
+            );
+            for adapter in &snapshot.enumerated_adapters {
+                tracing::info!(
+                    adapter = %adapter.adapter_name,
+                    device_type = %adapter.device_type,
+                    backend = %adapter.backend,
+                    vendor = format_args!("{:#06x}", adapter.vendor),
+                    device = format_args!("{:#06x}", adapter.device),
+                    driver = %adapter.driver_name,
+                    driver_info = %adapter.driver_info,
+                    software = adapter.is_software,
+                    "wgpu enumerated adapter"
+                );
+            }
+            if snapshot.is_software_fallback {
+                tracing::warn!(
+                    reason,
+                    generation = snapshot.generation,
+                    adapter = %snapshot.adapter_name,
+                    device_type = %snapshot.device_type,
+                    backend = %snapshot.backend,
+                    vendor = format_args!("{:#06x}", snapshot.vendor),
+                    device = format_args!("{:#06x}", snapshot.device),
+                    driver = %snapshot.driver_name,
+                    driver_info = %snapshot.driver_info,
+                    software_fallback = true,
+                    "Selected active GPUI wgpu adapter (CPU software fallback)"
+                );
+            } else {
+                tracing::info!(
+                    reason,
+                    generation = snapshot.generation,
+                    adapter = %snapshot.adapter_name,
+                    device_type = %snapshot.device_type,
+                    backend = %snapshot.backend,
+                    vendor = format_args!("{:#06x}", snapshot.vendor),
+                    device = format_args!("{:#06x}", snapshot.device),
+                    driver = %snapshot.driver_name,
+                    driver_info = %snapshot.driver_info,
+                    software_fallback = false,
+                    "Selected active GPUI wgpu adapter"
+                );
+            }
+        }
+        Some(ratrix_ui::UiActiveRendererInfo {
+            adapter_name: snapshot.adapter_name,
+            backend: snapshot.backend,
+            device_type: snapshot.device_type,
+            driver_name: snapshot.driver_name,
+            driver_info: snapshot.driver_info,
+            is_software_fallback: snapshot.is_software_fallback,
+        })
+    })
+}
+
 fn main() {
     // Cap glibc dynamic malloc arenas before any threads spawn (respects explicit MALLOC_ARENA_MAX).
     #[cfg(target_os = "linux")]
@@ -441,6 +515,10 @@ fn main() {
             })),
             #[cfg(not(target_os = "linux"))]
             activation_token_sink: None,
+            #[cfg(target_os = "linux")]
+            active_renderer_provider: Some(build_linux_active_renderer_provider()),
+            #[cfg(not(target_os = "linux"))]
+            active_renderer_provider: None,
             perf_state_sink: build_perf_state_sink_from_env(),
             perf_control_rx,
             initial_whats_new,

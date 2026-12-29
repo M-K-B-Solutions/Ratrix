@@ -898,6 +898,8 @@ impl RatrixShell {
                 self.on_enter_account_settings_tab(cx);
             } else if self.settings_tab == SettingsTab::Security {
                 self.on_enter_security_settings_tab(cx);
+            } else if self.settings_tab == SettingsTab::GraphicsEncoding {
+                self.refresh_active_renderer(window);
             }
             self.on_enter_settings_tab_runtime_encoders(self.settings_tab);
             self.sync_mic_meter_streaming();
@@ -920,6 +922,8 @@ impl RatrixShell {
             self.on_enter_account_settings_tab(cx);
         } else if tab == SettingsTab::Security {
             self.on_enter_security_settings_tab(cx);
+        } else if tab == SettingsTab::GraphicsEncoding {
+            self.refresh_active_renderer(window);
         }
         self.on_enter_settings_tab_runtime_encoders(tab);
         self.sync_mic_meter_streaming();

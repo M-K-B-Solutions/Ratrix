@@ -1085,6 +1085,7 @@ fn main() {
         diagnostic_log_path: None,
         window_always_on_top_fn: None,
         activation_token_sink: None,
+        active_renderer_provider: None,
         perf_state_sink: None,
         perf_control_rx: None,
     };

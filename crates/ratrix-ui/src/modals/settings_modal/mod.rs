@@ -238,6 +238,8 @@ pub fn render_settings_modal(shell: &mut RatrixShell, cx: &mut Context<RatrixShe
                         this.on_enter_account_settings_tab(cx);
                     } else if tab == SettingsTab::Security {
                         this.on_enter_security_settings_tab(cx);
+                    } else if tab == SettingsTab::GraphicsEncoding {
+                        this.refresh_active_renderer(window);
                     }
                     this.on_enter_settings_tab_runtime_encoders(tab);
                     if tab == SettingsTab::Audio {
