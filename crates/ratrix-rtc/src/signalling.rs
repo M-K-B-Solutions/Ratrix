@@ -1054,6 +1054,22 @@ impl ParticipantKeyRing {
         }
     }
 
+    /// Ensures `(user_id, device_id)` is tracked in `known_peers` without evicting any other
+    /// peer or ratcheting the local key.
+    ///
+    /// Ignores empty IDs and the local `(local_user_id, local_device_id)` device, returning
+    /// `true` when the peer was newly inserted.
+    pub fn ensure_known_peer(&mut self, user_id: &str, device_id: &str) -> bool {
+        if user_id.trim().is_empty()
+            || device_id.trim().is_empty()
+            || (user_id == self.local_user_id && device_id == self.local_device_id)
+        {
+            return false;
+        }
+        self.known_peers
+            .insert((user_id.to_owned(), device_id.to_owned()))
+    }
+
     /// Updates known remote peers from MSC4143 state; returns `(newly_joined, left_peers)`.
     ///
     /// If any previously known peer left the call, automatically ratchets the local key index
@@ -2136,5 +2152,22 @@ mod tests {
             detect_same_user_call_takeover(&with_newer, "@alice:localhost", "DEV_A", now, now + 10)
                 .expect("newer other device must trigger takeover");
         assert_eq!(takeover.device_id, "DEV_NEW");
+    }
+
+    #[test]
+    fn ensure_known_peer_is_additive_non_ratcheting_and_ignores_local_or_empty() {
+        let mut ring =
+            ParticipantKeyRing::with_seed("@alice:hs".to_owned(), "ADEV".to_owned(), [0x11; 32]);
+        assert!(!ring.ensure_known_peer("@alice:hs", "ADEV"));
+        assert!(!ring.ensure_known_peer("", "BDEV"));
+        assert!(!ring.ensure_known_peer("@bob:hs", " "));
+        assert_eq!(ring.expected_peer_count(), 0);
+        assert_eq!(ring.local_key_index(), 0);
+
+        assert!(ring.ensure_known_peer("@bob:hs", "BDEV"));
+        assert!(!ring.ensure_known_peer("@bob:hs", "BDEV"));
+        assert!(ring.ensure_known_peer("@carol:hs", "CDEV"));
+        assert_eq!(ring.expected_peer_count(), 2);
+        assert_eq!(ring.local_key_index(), 0);
     }
 }

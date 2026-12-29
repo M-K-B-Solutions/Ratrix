@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex as StdMutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ratrix_media::{
@@ -68,6 +68,16 @@ const CALL_RETRACTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(1_500);
 const TELEMETRY_INTERVAL_SECS: u64 = 1;
 /// Bounded retry cadence (ticks at the 1 Hz telemetry rate) for pending local E2EE key delivery.
 const LOCAL_KEY_RETRY_INTERVAL_SECS: u64 = 3;
+/// Bounded backoff schedule (3 s, 6 s, 12 s) for active-call E2EE recovery piggybacked on the 1 Hz
+/// `telemetry_tick` loop (zero new timers or background tasks).
+const E2EE_RECOVERY_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(3),
+    Duration::from_secs(6),
+    Duration::from_secs(12),
+];
+const E2EE_RECOVERY_MAX_ATTEMPTS: u8 = 3;
+/// Republish local `m.call.member` during E2EE recovery if it is missing or within 30 s of expiry.
+const E2EE_RECOVERY_EXPIRY_MARGIN_MS: u64 = 30_000;
 const MIXER_TICK_MS: u64 = 10;
 const STEREO_10MS_SAMPLES: usize = (CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100) * 2;
 /// Caps per-track mixer buffering to 120 ms of stereo audio so slight clock drift never builds latency.
@@ -443,6 +453,7 @@ struct ActiveCallRuntime {
     local_sfu_identity: String,
     focus: LivekitFocusSpec,
     created_ts_ms: u64,
+    membership_ttl_ms: u64,
     local_joined_ts_ms: u64,
     own_server_ts_anchored: bool,
     initial_own_ts_ms: Option<u64>,
@@ -483,6 +494,8 @@ struct ActiveCallRuntime {
     members: Vec<CallMemberRecord>,
     pending_unconfirmed_keys: HashMap<(String, String), PendingUnconfirmedCallKey>,
     e2ee_track_errors: HashMap<String, String>,
+    e2ee_error_since: HashMap<String, Instant>,
+    e2ee_recovery_state: Option<(u8, Instant)>,
     e2ee_verified_tracks: usize,
     #[cfg(feature = "audio-io")]
     aec_cleanup: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -1440,6 +1453,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
             }
             _ = next_opt_interval(&mut telemetry_tick) => {
                 if let Some(rt) = active.as_mut() {
+                    prune_stale_e2ee_track_errors(rt, &state);
                     if let Some(session) = rt.session.as_ref() {
                         let any_remote_video_subscribed = state
                             .participants
@@ -1488,6 +1502,15 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                         }
                     }
                     if rt.room_encrypted {
+                        let _ = maybe_run_e2ee_recovery_tick(
+                            rt,
+                            &mut state,
+                            &signalling,
+                            &endpoints.evt_tx,
+                            Instant::now(),
+                            now_ms(),
+                        )
+                        .await;
                         let has_pending = !rt.key_ring.peers_needing_local_key().is_empty();
                         if tick_local_key_retry(&mut local_key_retry_counter, has_pending) {
                             tracing::debug!(
@@ -1837,11 +1860,12 @@ where
             .await
             .unwrap_or(initial_members);
         if room_encrypted {
-            let peer_pairs: Vec<(String, String)> = refreshed_members
-                .iter()
-                .map(CallMemberRecord::peer_key)
-                .collect();
-            let _ = key_ring.reconcile_peers(&peer_pairs)?;
+            let now = now_ms();
+            for member in &refreshed_members {
+                if !member.is_expired(now) {
+                    key_ring.ensure_known_peer(&member.user_id, &member.device_id);
+                }
+            }
 
             // Send our local key to all existing call peers immediately via Olm.
             send_pending_local_keys(room_id, &mut key_ring, signalling).await;
@@ -1968,6 +1992,7 @@ where
             local_sfu_identity,
             focus,
             created_ts_ms: publish_ts_ms,
+            membership_ttl_ms: active_expires_ms,
             local_joined_ts_ms: publish_ts_ms,
             own_server_ts_anchored: false,
             initial_own_ts_ms,
@@ -2008,6 +2033,8 @@ where
             members: refreshed_members,
             pending_unconfirmed_keys: HashMap::new(),
             e2ee_track_errors: HashMap::new(),
+            e2ee_error_since: HashMap::new(),
+            e2ee_recovery_state: None,
             e2ee_verified_tracks: 0,
             #[cfg(feature = "audio-io")]
             aec_cleanup,
@@ -2312,6 +2339,362 @@ async fn promote_pending_unconfirmed_call_keys(
     }
 }
 
+/// Returns the authoritative remote E2EE peer set (`Matrix ∪ LiveKit SFU`): the deduplicated
+/// union of non-expired `rt.members` and connected remote `state.participants` with non-empty
+/// `(user_id, device_id)` pairs (excluding the local device).
+fn collect_authoritative_e2ee_peers(
+    rt: &ActiveCallRuntime,
+    state: &RtcState,
+) -> Vec<(String, String)> {
+    let now = now_ms();
+    let mut peers: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for m in &rt.members {
+        if m.is_expired(now) {
+            continue;
+        }
+        if m.user_id.trim().is_empty() || m.device_id.trim().is_empty() {
+            continue;
+        }
+        if m.user_id == rt.local_user_id && m.device_id == rt.local_device_id {
+            continue;
+        }
+        peers.insert((m.user_id.clone(), m.device_id.clone()));
+    }
+
+    for p in state.participants.values() {
+        if p.participant_id == rt.local_sfu_identity {
+            continue;
+        }
+        if p.user_id.trim().is_empty() || p.device_id.trim().is_empty() {
+            continue;
+        }
+        if p.user_id == rt.local_user_id && p.device_id == rt.local_device_id {
+            continue;
+        }
+        peers.insert((p.user_id.clone(), p.device_id.clone()));
+    }
+
+    peers.into_iter().collect()
+}
+
+/// Single reconciliation choke point for `ParticipantKeyRing`: computes the authoritative
+/// `Matrix ∪ LiveKit SFU` peer set, reconciles `rt.key_ring`, ALWAYS syncs
+/// `session.ratchet_local_key(...)` whenever any peer truly departed, and dispatches pending
+/// local keys.
+async fn reconcile_e2ee_peers_and_sync_ratchet<S: MatrixRtcSignalling>(
+    rt: &mut ActiveCallRuntime,
+    state: &RtcState,
+    signalling: &Arc<S>,
+    evt_tx: &flume::Sender<RtcEvent>,
+) -> bool {
+    if !rt.room_encrypted {
+        return false;
+    }
+    let peer_pairs = collect_authoritative_e2ee_peers(rt, state);
+    match rt.key_ring.reconcile_peers(&peer_pairs) {
+        Ok((_joined, left)) => {
+            if !left.is_empty() {
+                if let Some(session) = rt.session.as_ref() {
+                    if let Err(err) = session
+                        .ratchet_local_key(
+                            rt.key_ring.local_key_index(),
+                            rt.key_ring.local_key_bytes(),
+                        )
+                        .await
+                    {
+                        tracing::error!(
+                            %err,
+                            room_id = %rt.room_id,
+                            key_index = rt.key_ring.local_key_index(),
+                            "Failed ratcheting local LiveKit E2EE key after peer departure"
+                        );
+                        rt.e2ee_track_errors.insert(
+                            rt.local_sfu_identity.clone(),
+                            format!("RatchetFailed: {err}"),
+                        );
+                        let _ = evt_tx
+                            .send_async(RtcEvent::ErrorOccurred {
+                                scope: "e2ee_ratchet".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    } else {
+                        rt.e2ee_track_errors.remove(&rt.local_sfu_identity);
+                    }
+                }
+            }
+            send_pending_local_keys(&rt.room_id, &mut rt.key_ring, signalling).await;
+            true
+        }
+        Err(err) => {
+            tracing::error!(
+                %err,
+                room_id = %rt.room_id,
+                "Failed reconciling E2EE peer key ring"
+            );
+            let _ = evt_tx
+                .send_async(RtcEvent::ErrorOccurred {
+                    scope: "e2ee_ratchet".to_owned(),
+                    message: err.to_string(),
+                })
+                .await;
+            false
+        }
+    }
+}
+
+fn prune_stale_e2ee_track_errors(rt: &mut ActiveCallRuntime, state: &RtcState) {
+    rt.e2ee_track_errors
+        .retain(|pid, _| pid == &rt.local_sfu_identity || state.participants.contains_key(pid));
+    rt.e2ee_error_since
+        .retain(|pid, _| state.participants.contains_key(pid));
+}
+
+fn clear_e2ee_recovery_if_locked(rt: &mut ActiveCallRuntime, state: &RtcState) {
+    if !rt.room_encrypted {
+        rt.e2ee_error_since.clear();
+        rt.e2ee_recovery_state = None;
+        return;
+    }
+    if let Some(session) = rt.session.as_ref() {
+        if matches!(
+            compute_e2ee_status(rt, session.as_ref(), state),
+            CallE2eeStatus::Locked { .. }
+        ) {
+            rt.e2ee_error_since.clear();
+            rt.e2ee_recovery_state = None;
+        }
+    }
+}
+
+async fn maybe_run_e2ee_recovery_tick<S: MatrixRtcSignalling>(
+    rt: &mut ActiveCallRuntime,
+    state: &mut RtcState,
+    signalling: &Arc<S>,
+    evt_tx: &flume::Sender<RtcEvent>,
+    now_instant: Instant,
+    now_unix_ms: u64,
+) -> bool {
+    prune_stale_e2ee_track_errors(rt, state);
+    if !rt.room_encrypted {
+        rt.e2ee_error_since.clear();
+        rt.e2ee_recovery_state = None;
+        return false;
+    }
+
+    let mut stuck_peers: Vec<(String, String, String)> = Vec::new();
+    for p in state.participants.values() {
+        if p.participant_id == rt.local_sfu_identity
+            || (p.user_id == rt.local_user_id
+                && !rt.local_device_id.is_empty()
+                && p.device_id == rt.local_device_id)
+        {
+            continue;
+        }
+        let has_stuck_track_error = rt
+            .e2ee_track_errors
+            .get(&p.participant_id)
+            .is_some_and(|lbl| lbl.contains("MissingKey") || lbl.contains("DecryptionFailed"));
+        let lacks_remote_key = !rt.key_ring.peer_has_remote_keys(&p.user_id, &p.device_id);
+        if has_stuck_track_error || lacks_remote_key {
+            rt.e2ee_error_since
+                .entry(p.participant_id.clone())
+                .or_insert(now_instant);
+            stuck_peers.push((
+                p.participant_id.clone(),
+                p.user_id.clone(),
+                p.device_id.clone(),
+            ));
+        } else {
+            rt.e2ee_error_since.remove(&p.participant_id);
+        }
+    }
+
+    if stuck_peers.is_empty() {
+        clear_e2ee_recovery_if_locked(rt, state);
+        return false;
+    }
+
+    let earliest_error = stuck_peers
+        .iter()
+        .filter_map(|(pid, _, _)| rt.e2ee_error_since.get(pid).copied())
+        .min()
+        .unwrap_or(now_instant);
+
+    let next_attempt = match rt.e2ee_recovery_state {
+        None => {
+            if now_instant.saturating_duration_since(earliest_error) < E2EE_RECOVERY_BACKOFFS[0] {
+                return false;
+            }
+            1
+        }
+        Some((attempts, last_attempt)) => {
+            if attempts >= E2EE_RECOVERY_MAX_ATTEMPTS {
+                return false;
+            }
+            let threshold = E2EE_RECOVERY_BACKOFFS
+                .get(usize::from(attempts))
+                .copied()
+                .unwrap_or(E2EE_RECOVERY_BACKOFFS[E2EE_RECOVERY_BACKOFFS.len() - 1]);
+            if now_instant.saturating_duration_since(last_attempt) < threshold {
+                return false;
+            }
+            attempts + 1
+        }
+    };
+
+    rt.e2ee_recovery_state = Some((next_attempt, now_instant));
+    tracing::info!(
+        room_id = %rt.room_id,
+        attempt = next_attempt,
+        stuck_peer_count = stuck_peers.len(),
+        "Running bounded active-call E2EE recovery"
+    );
+
+    // 1. Re-fetch room call.member state, merge live entries into `rt.members`, and promote
+    //    any buffered unconfirmed keys.
+    let fetched_members = match signalling.fetch_room_members(&rt.room_id).await {
+        Ok(fetched) => {
+            for member in &fetched {
+                if member.is_expired(now_unix_ms) {
+                    continue;
+                }
+                if let Some(existing) = rt
+                    .members
+                    .iter_mut()
+                    .find(|m| m.user_id == member.user_id && m.device_id == member.device_id)
+                {
+                    *existing = member.clone();
+                } else {
+                    rt.members.push(member.clone());
+                }
+            }
+            promote_pending_unconfirmed_call_keys(rt, state, now_unix_ms).await;
+            Some(fetched)
+        }
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                room_id = %rt.room_id,
+                attempt = next_attempt,
+                "E2EE recovery failed fetching room call.member state"
+            );
+            None
+        }
+    };
+
+    // 2. If our local membership is missing or within 30 s of expiry in the fetched room state,
+    //    republish our cumulative renewed `call.member` so remote MatrixRTC / Element Call peers
+    //    re-observe us and push their active ratcheted key.
+    let local_needs_republish = match fetched_members.as_ref() {
+        Some(fetched) => !fetched.iter().any(|m| {
+            m.user_id == rt.local_user_id
+                && m.device_id == rt.local_device_id
+                && !m.is_expired(now_unix_ms.saturating_add(E2EE_RECOVERY_EXPIRY_MARGIN_MS))
+        }),
+        None => false,
+    };
+    if local_needs_republish {
+        let (created_ts_ms, renewed_expires_ms) =
+            next_membership_renewal_params(rt.created_ts_ms, now_unix_ms, rt.membership_ttl_ms);
+        if let Err(err) = signalling
+            .publish_membership(
+                &rt.room_id,
+                vec![rt.focus.clone()],
+                Some(created_ts_ms),
+                renewed_expires_ms,
+            )
+            .await
+        {
+            tracing::warn!(
+                %err,
+                room_id = %rt.room_id,
+                attempt = next_attempt,
+                "E2EE recovery failed republishing local m.call.member"
+            );
+        } else {
+            tracing::info!(
+                room_id = %rt.room_id,
+                attempt = next_attempt,
+                renewed_expires_ms,
+                "E2EE recovery republished local m.call.member"
+            );
+        }
+    }
+
+    // 3. Ensure all connected SFU peers are in `known_peers`, invalidate local key delivery for
+    //    stuck peers, re-send pending local keys, and re-apply any unapplied remote keys.
+    let connected_peers: Vec<(String, String, String)> = state
+        .participants
+        .values()
+        .filter(|p| {
+            p.participant_id != rt.local_sfu_identity
+                && !(p.user_id == rt.local_user_id
+                    && !rt.local_device_id.is_empty()
+                    && p.device_id == rt.local_device_id)
+        })
+        .map(|p| {
+            let (uid, did) = if !p.user_id.is_empty() && !p.device_id.is_empty() {
+                (p.user_id.clone(), p.device_id.clone())
+            } else {
+                resolve_peer_ids(&p.participant_id, &rt.members)
+            };
+            (p.participant_id.clone(), uid, did)
+        })
+        .collect();
+
+    for (_, uid, did) in &connected_peers {
+        if !uid.is_empty() && !did.is_empty() {
+            rt.key_ring.ensure_known_peer(uid, did);
+        }
+    }
+    for (pid, uid, did) in &stuck_peers {
+        let (resolved_uid, resolved_did) = if !uid.is_empty() && !did.is_empty() {
+            (uid.clone(), did.clone())
+        } else {
+            resolve_peer_ids(pid, &rt.members)
+        };
+        if !resolved_uid.is_empty() && !resolved_did.is_empty() {
+            rt.key_ring.ensure_known_peer(&resolved_uid, &resolved_did);
+            rt.key_ring
+                .invalidate_peer_delivery(&resolved_uid, &resolved_did);
+        }
+    }
+    send_pending_local_keys(&rt.room_id, &mut rt.key_ring, signalling).await;
+
+    if let Some(session) = rt.session.as_ref() {
+        for (pid, uid, did) in &connected_peers {
+            if uid.is_empty() || did.is_empty() || rt.key_ring.remote_keys_applied(uid, did) {
+                continue;
+            }
+            let keys = rt.key_ring.keys_for_peer(uid, did);
+            if keys.is_empty() {
+                continue;
+            }
+            let mut all_ok = true;
+            for (idx, bytes) in keys {
+                if let Err(err) = session.set_participant_key(pid, idx, &bytes).await {
+                    all_ok = false;
+                    tracing::warn!(
+                        %err,
+                        participant_id = %pid,
+                        key_index = idx,
+                        "E2EE recovery failed re-applying remote key"
+                    );
+                }
+            }
+            if all_ok {
+                rt.key_ring.mark_remote_keys_applied(uid, did);
+            }
+        }
+    }
+
+    clear_e2ee_recovery_if_locked(rt, state);
+    refresh_e2ee_status(state, rt, evt_tx).await;
+    true
+}
+
 async fn handle_signalling_event<S: MatrixRtcSignalling>(
     ev: SignallingEvent,
     state: &mut RtcState,
@@ -2345,58 +2728,10 @@ async fn handle_signalling_event<S: MatrixRtcSignalling>(
                 refresh_e2ee_status(state, rt, evt_tx).await;
                 return None;
             }
-            let peer_pairs: Vec<(String, String)> =
-                members.iter().map(CallMemberRecord::peer_key).collect();
-
-            match rt.key_ring.reconcile_peers(&peer_pairs) {
-                Ok((_joined, left)) => {
-                    if !left.is_empty() {
-                        if let Some(session) = rt.session.as_ref() {
-                            if let Err(err) = session
-                                .ratchet_local_key(
-                                    rt.key_ring.local_key_index(),
-                                    rt.key_ring.local_key_bytes(),
-                                )
-                                .await
-                            {
-                                tracing::error!(
-                                    %err,
-                                    room_id = %rt.room_id,
-                                    key_index = rt.key_ring.local_key_index(),
-                                    "Failed ratcheting local LiveKit E2EE key after peer departure"
-                                );
-                                rt.e2ee_track_errors.insert(
-                                    rt.local_sfu_identity.clone(),
-                                    format!("RatchetFailed: {err}"),
-                                );
-                                let _ = evt_tx
-                                    .send_async(RtcEvent::ErrorOccurred {
-                                        scope: "e2ee_ratchet".to_owned(),
-                                        message: err.to_string(),
-                                    })
-                                    .await;
-                            } else {
-                                rt.e2ee_track_errors.remove(&rt.local_sfu_identity);
-                            }
-                        }
-                    }
-                    send_pending_local_keys(&rt.room_id, &mut rt.key_ring, signalling).await;
-                    promote_pending_unconfirmed_call_keys(rt, state, now_ms()).await;
-                    refresh_e2ee_status(state, rt, evt_tx).await;
-                }
-                Err(err) => {
-                    tracing::error!(
-                        %err,
-                        room_id = %rt.room_id,
-                        "Failed reconciling E2EE peer key ring"
-                    );
-                    let _ = evt_tx
-                        .send_async(RtcEvent::ErrorOccurred {
-                            scope: "e2ee_ratchet".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
-                }
+            if reconcile_e2ee_peers_and_sync_ratchet(rt, state, signalling, evt_tx).await {
+                promote_pending_unconfirmed_call_keys(rt, state, now_ms()).await;
+                clear_e2ee_recovery_if_locked(rt, state);
+                refresh_e2ee_status(state, rt, evt_tx).await;
             }
             None
         }
@@ -2454,10 +2789,9 @@ async fn handle_signalling_event<S: MatrixRtcSignalling>(
                                 rt.members.push(m);
                             }
                         }
-                        let peer_pairs: Vec<(String, String)> =
-                            rt.members.iter().map(CallMemberRecord::peer_key).collect();
-                        let _ = rt.key_ring.reconcile_peers(&peer_pairs);
-                        send_pending_local_keys(&rt.room_id, &mut rt.key_ring, signalling).await;
+                        let _ =
+                            reconcile_e2ee_peers_and_sync_ratchet(rt, state, signalling, evt_tx)
+                                .await;
                     }
                 }
             }
@@ -2483,6 +2817,8 @@ async fn handle_signalling_event<S: MatrixRtcSignalling>(
 
             rt.pending_unconfirmed_keys
                 .remove(&(sender_user_id.clone(), payload.device_id.clone()));
+            rt.key_ring
+                .ensure_known_peer(&sender_user_id, &payload.device_id);
             let had_existing_remote_keys = rt
                 .key_ring
                 .peer_has_remote_keys(&sender_user_id, &payload.device_id);
@@ -2497,6 +2833,7 @@ async fn handle_signalling_event<S: MatrixRtcSignalling>(
                     .invalidate_peer_delivery(&sender_user_id, &payload.device_id);
             }
             send_pending_local_keys(&rt.room_id, &mut rt.key_ring, signalling).await;
+            clear_e2ee_recovery_if_locked(rt, state);
             refresh_e2ee_status(state, rt, evt_tx).await;
             None
         }
@@ -2714,6 +3051,9 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             display_name,
         } => {
             let (user_id, device_id) = resolve_peer_ids(&participant_id, &rt.members);
+            let is_new_remote = state.local_participant_id.as_deref()
+                != Some(participant_id.as_str())
+                && !state.participants.contains_key(&participant_id);
 
             if rt.room_encrypted {
                 // Guard 1: Flush any buffered Olm keys that arrived before this participant joined SFU.
@@ -2749,17 +3089,14 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                     }
                 }
 
-                // Ensure late joiner (or reconnected peer invalidated on disconnect) receives
-                // our active key if MSC4143 snapshot hasn't triggered yet.
+                // Ensure late joiner (or reconnected peer) is tracked without evicting any other
+                // peer or ratcheting; invalidate prior pre-SFU delivery for newly connected
+                // remote peers so they immediately receive our active key upon joining LiveKit.
                 if !user_id.is_empty() && !device_id.is_empty() {
-                    let peers = vec![(user_id.clone(), device_id.clone())];
-                    let _ = rt.key_ring.reconcile_peers(
-                        &rt.members
-                            .iter()
-                            .map(CallMemberRecord::peer_key)
-                            .chain(peers)
-                            .collect::<Vec<_>>(),
-                    );
+                    rt.key_ring.ensure_known_peer(&user_id, &device_id);
+                    if is_new_remote {
+                        rt.key_ring.invalidate_peer_delivery(&user_id, &device_id);
+                    }
                     send_pending_local_keys(&rt.room_id, &mut rt.key_ring, signalling).await;
                 }
             }
@@ -2775,9 +3112,6 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                 }
             }
 
-            let is_new_remote = state.local_participant_id.as_deref()
-                != Some(participant_id.as_str())
-                && !state.participants.contains_key(&participant_id);
             let joined_pid = participant_id.clone();
             let out = state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
                 participant_id,
@@ -2802,17 +3136,12 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
         }
         TransportEvent::ParticipantDisconnected { participant_id } => {
             let (user_id, device_id) = resolve_peer_ids(&participant_id, &rt.members);
-            if rt.room_encrypted && !user_id.is_empty() && !device_id.is_empty() {
-                // If this device reconnects to the SFU with a fresh in-memory KeyProvider while
-                // reusing the same Matrix device_id, it must receive our active local key again
-                // and we must re-install its remote keys into our KeyProvider cleanly.
-                rt.key_ring.invalidate_peer_delivery(&user_id, &device_id);
-                rt.key_ring.reset_remote_keys_applied(&user_id, &device_id);
-            }
             let _ = rt
                 .mixer_cmd_tx
                 .try_send(MixerTrackCmd::RemoveParticipant(participant_id.clone()));
             rt.e2ee_track_errors.remove(&participant_id);
+            rt.e2ee_error_since.remove(&participant_id);
+            rt.e2ee_recovery_state = None;
             rt.published_remote_video_tracks.remove(&participant_id);
             rt.unsubscribed_remote_video_tracks
                 .retain(|(pid, _)| pid != &participant_id);
@@ -2836,7 +3165,7 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                 != Some(participant_id.as_str())
                 && state.participants.contains_key(&participant_id);
             let departed_user_id = if !user_id.is_empty() {
-                Some(user_id)
+                Some(user_id.clone())
             } else {
                 state
                     .participants
@@ -2850,6 +3179,17 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                     user_id: departed_user_id,
                     disconnected_at_ms: now_ms(),
                 });
+            if rt.room_encrypted {
+                let _ = reconcile_e2ee_peers_and_sync_ratchet(rt, state, signalling, evt_tx).await;
+                if !user_id.is_empty() && !device_id.is_empty() {
+                    // If this device stays in Matrix state and reconnects to the SFU with a fresh
+                    // in-memory KeyProvider while reusing the same Matrix device_id, it must
+                    // receive our active local key again and we must re-install its remote keys
+                    // cleanly into our KeyProvider.
+                    rt.key_ring.invalidate_peer_delivery(&user_id, &device_id);
+                    rt.key_ring.reset_remote_keys_applied(&user_id, &device_id);
+                }
+            }
             sync_mixer_gains(state, shared_mixer);
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
             if was_present_remote {
@@ -3282,8 +3622,13 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
         } => {
             if encrypted_ok {
                 rt.e2ee_track_errors.remove(&participant_id);
+                rt.e2ee_error_since.remove(&participant_id);
                 rt.e2ee_verified_tracks = rt.e2ee_verified_tracks.saturating_add(1);
+                clear_e2ee_recovery_if_locked(rt, state);
             } else {
+                rt.e2ee_error_since
+                    .entry(participant_id.clone())
+                    .or_insert_with(Instant::now);
                 rt.e2ee_track_errors.insert(participant_id, state_label);
             }
             refresh_e2ee_status(state, rt, evt_tx).await;
@@ -3544,9 +3889,13 @@ const fn resolve_membership_ttl_and_renewal(msc4140_active: bool) -> (u64, Durat
 fn next_membership_renewal_params(
     initial_created_ts_ms: u64,
     renewal_now_ms: u64,
-    expires_ms: u64,
+    ttl_ms: u64,
 ) -> (u64, u64) {
-    (renewal_now_ms.max(initial_created_ts_ms), expires_ms)
+    let renewed_expires_ms = renewal_now_ms
+        .saturating_sub(initial_created_ts_ms)
+        .saturating_add(ttl_ms)
+        .max(ttl_ms);
+    (initial_created_ts_ms, renewed_expires_ms)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4196,6 +4545,9 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
     }
     drop(rt.signalling_sub.take());
 
+    rt.e2ee_track_errors.clear();
+    rt.e2ee_error_since.clear();
+    rt.e2ee_recovery_state = None;
     shared_mixer.clear_slots();
     telemetry_agg.reset();
     let _ = (
@@ -9336,7 +9688,8 @@ mod tests {
             }
         }
 
-        // Pure renewal timestamp helper keeps membership valid past the MSC4140 30-minute TTL.
+        // Pure renewal helper keeps `created_ts` anchored while advancing `expires` cumulatively
+        // past the MSC4140 30-minute TTL so Synapse never deduplicates the state PUT.
         let initial_ts = 1_700_000_000_000u64;
         let fifteen_mins_later = initial_ts + (MSC4140_MEMBERSHIP_EXPIRES_MS / 2);
         let (renewed_ts, renewed_expires) = next_membership_renewal_params(
@@ -9344,8 +9697,11 @@ mod tests {
             fifteen_mins_later,
             MSC4140_MEMBERSHIP_EXPIRES_MS,
         );
-        assert_eq!(renewed_ts, fifteen_mins_later);
-        assert_eq!(renewed_expires, MSC4140_MEMBERSHIP_EXPIRES_MS);
+        assert_eq!(renewed_ts, initial_ts);
+        assert_eq!(
+            renewed_expires,
+            MSC4140_MEMBERSHIP_EXPIRES_MS + (MSC4140_MEMBERSHIP_EXPIRES_MS / 2)
+        );
 
         let record = CallMemberRecord {
             user_id: "@alice:hs".to_owned(),
@@ -9393,8 +9749,8 @@ mod tests {
 
         let publishes = sig.publishes.lock().unwrap();
         assert_eq!(publishes[0].0, "!r:hs");
-        assert!(publishes[0].1.unwrap() > 1_000);
-        assert_eq!(publishes[0].2, MSC4140_MEMBERSHIP_EXPIRES_MS);
+        assert_eq!(publishes[0].1, Some(1_000));
+        assert!(publishes[0].2 > MSC4140_MEMBERSHIP_EXPIRES_MS);
     }
 
     #[tokio::test]
@@ -9831,20 +10187,28 @@ mod tests {
             );
         }
 
-        // Verify Ratrix sent Alice's local key to Bob on peer join, and its Element Call wire JSON is valid.
+        // Verify Ratrix sent Alice's local key to Bob on peer join (1 send if SFU connects first,
+        // or 2 sends if pre-SFU `MembersSnapshot` is followed by `ParticipantConnected` healing
+        // pre-SFU to-device races), and its Element Call wire JSON is valid.
         {
             let sent = sig.sent_keys.lock().unwrap();
-            assert_eq!(sent.len(), 1);
-            assert_eq!(sent[0].0, room_id);
-            assert_eq!(
-                sent[0].1,
-                vec![("@bob:localhost".to_owned(), "LTf4g1Mn1I".to_owned())]
+            assert!(
+                !sent.is_empty() && sent.len() <= 2,
+                "expected 1 or 2 local key deliveries to Bob, got {}",
+                sent.len()
             );
-            assert_eq!(sent[0].2, 0);
+            for entry in sent.iter() {
+                assert_eq!(entry.0, room_id);
+                assert_eq!(
+                    entry.1,
+                    vec![("@bob:localhost".to_owned(), "LTf4g1Mn1I".to_owned())]
+                );
+                assert_eq!(entry.2, 0);
+            }
         }
         {
             let payloads = sig.sent_payloads.lock().unwrap();
-            assert_eq!(payloads.len(), 1);
+            assert!(!payloads.is_empty() && payloads.len() <= 2);
             let wire_str = payloads[0]
                 .to_element_call_wire_json("@alice:localhost")
                 .expect("serialize outbound Element Call JSON");
@@ -12325,6 +12689,7 @@ mod tests {
                 service_url: "http://localhost:8080".to_owned(),
             },
             created_ts_ms: 1,
+            membership_ttl_ms: FALLBACK_MEMBERSHIP_EXPIRES_MS,
             local_joined_ts_ms: 1,
             own_server_ts_anchored: true,
             initial_own_ts_ms: None,
@@ -12369,6 +12734,8 @@ mod tests {
             members: Vec::new(),
             pending_unconfirmed_keys: HashMap::new(),
             e2ee_track_errors: HashMap::new(),
+            e2ee_error_since: HashMap::new(),
+            e2ee_recovery_state: None,
             e2ee_verified_tracks: 0,
             #[cfg(feature = "audio-io")]
             aec_cleanup: None,
@@ -14338,5 +14705,488 @@ mod tests {
             .expect("idle shutdown must be immediate")
             .expect("idle actor join");
         assert!(sig_idle.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn next_membership_renewal_params_keeps_created_ts_and_strictly_increases_expires() {
+        let t0 = 1_770_000_000_000u64;
+        let ttl = FALLBACK_MEMBERSHIP_EXPIRES_MS;
+        let (ts0, exp0) = next_membership_renewal_params(t0, t0, ttl);
+        let (ts1, exp1) = next_membership_renewal_params(t0, t0 + 60_000, ttl);
+        let (ts2, exp2) = next_membership_renewal_params(t0, t0 + 120_000, ttl);
+        let (ts3, exp3) = next_membership_renewal_params(t0, t0 + 180_000, ttl);
+        let (ts_1h, exp_1h) = next_membership_renewal_params(t0, t0 + 3_600_000, ttl);
+
+        assert_eq!((ts0, exp0), (t0, 120_000));
+        assert_eq!((ts1, exp1), (t0, 180_000));
+        assert_eq!((ts2, exp2), (t0, 240_000));
+        assert_eq!((ts3, exp3), (t0, 300_000));
+        assert_eq!((ts_1h, exp_1h), (t0, 3_720_000));
+        assert!(exp0 < exp1 && exp1 < exp2 && exp2 < exp3 && exp3 < exp_1h);
+    }
+
+    #[tokio::test]
+    async fn members_snapshot_omitting_connected_sfu_peer_does_not_ratchet_or_evict() {
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let mut state = RtcState::new(HardwareCapabilities::default());
+        let mut rt = test_active_call_runtime();
+        let mock_sess = test_mock_session();
+        let installed_keys = Arc::clone(&mock_sess.installed_keys);
+        rt.session = Some(Box::new(mock_sess));
+
+        let fleptor_uid = "@fleptor:matrix.org";
+        let fleptor_dev = "FDEV";
+        let fleptor_pid = format!("{fleptor_uid}:{fleptor_dev}");
+        rt.key_ring.ensure_known_peer(fleptor_uid, fleptor_dev);
+        rt.key_ring.ingest_remote_keys(
+            fleptor_uid,
+            fleptor_dev,
+            vec![(0, zeroize::Zeroizing::new(vec![0x5A; 32]))],
+        );
+        rt.key_ring
+            .mark_remote_keys_applied(fleptor_uid, fleptor_dev);
+        state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: fleptor_pid.clone(),
+            user_id: fleptor_uid.to_owned(),
+            device_id: fleptor_dev.to_owned(),
+            display_name: Some("Fleptor".to_owned()),
+        });
+
+        let (evt_tx, _evt_rx) = flume::bounded(16);
+        let mut active = Some(rt);
+
+        // Deliver a Matrix MembersSnapshot that omits `@fleptor` (e.g. expired/stale state event)
+        // while `@fleptor` is still actively connected in LiveKit `state.participants`.
+        handle_signalling_event(
+            SignallingEvent::MembersSnapshot {
+                room_id: "!r:localhost:8008".to_owned(),
+                members: vec![test_call_member("@alice:localhost:8008", "ADEV")],
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &evt_tx,
+        )
+        .await;
+
+        let rt = active.as_ref().unwrap();
+        assert_eq!(
+            rt.key_ring.local_key_index(),
+            0,
+            "connected SFU peer omitted from MembersSnapshot must NOT trigger a phantom ratchet"
+        );
+        assert_eq!(rt.key_ring.expected_peer_count(), 1);
+        assert!(
+            rt.key_ring.peer_has_remote_keys(fleptor_uid, fleptor_dev),
+            "@fleptor remote keys must stay intact while connected in LiveKit"
+        );
+        assert!(
+            installed_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(id, _)| id != &rt.local_sfu_identity),
+            "session.ratchet_local_key must not be called for a connected SFU peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_peer_participant_connected_with_expired_members_preserves_index_zero_and_no_eviction(
+    ) {
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let mut state = RtcState::new(HardwareCapabilities::default());
+        let mut rt = test_active_call_runtime();
+        let mock_sess = test_mock_session();
+        let installed_keys = Arc::clone(&mock_sess.installed_keys);
+        rt.session = Some(Box::new(mock_sess));
+        rt.members = vec![test_call_member("@alice:localhost:8008", "ADEV")];
+
+        let (evt_tx, _evt_rx) = flume::bounded(32);
+        let shared_mixer = Arc::new(SharedMixerGains::default());
+        let mut limiter = SoundboardRateLimiter::default();
+        let mut active = Some(rt);
+
+        let p1 = ("@bob:matrix.org".to_owned(), "BDEV".to_owned());
+        let p2 = ("@carol:matrix.org".to_owned(), "CDEV".to_owned());
+
+        handle_transport_event(
+            TransportEvent::ParticipantConnected {
+                participant_id: format!("{}:{}", p1.0, p1.1),
+                display_name: Some("Bob".to_owned()),
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &shared_mixer,
+            &mut limiter,
+            &evt_tx,
+            false,
+        )
+        .await;
+
+        handle_transport_event(
+            TransportEvent::ParticipantConnected {
+                participant_id: format!("{}:{}", p2.0, p2.1),
+                display_name: Some("Carol".to_owned()),
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &shared_mixer,
+            &mut limiter,
+            &evt_tx,
+            false,
+        )
+        .await;
+
+        handle_signalling_event(
+            SignallingEvent::MembersSnapshot {
+                room_id: "!r:localhost:8008".to_owned(),
+                members: vec![test_call_member("@alice:localhost:8008", "ADEV")],
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &evt_tx,
+        )
+        .await;
+
+        let rt = active.as_ref().unwrap();
+        assert_eq!(
+            rt.key_ring.local_key_index(),
+            0,
+            "multi-peer connect + local-only snapshot must keep local_key_index at 0"
+        );
+        assert_eq!(
+            rt.key_ring.expected_peer_count(),
+            2,
+            "neither P1 nor P2 may be evicted while connected in LiveKit"
+        );
+        assert!(
+            installed_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(id, _)| id != &rt.local_sfu_identity),
+            "transport active sender index must not be desynced or ratcheted"
+        );
+
+        let sent = sig.sent_keys.lock().unwrap();
+        let p1_indices: Vec<u8> = sent
+            .iter()
+            .filter(|(_, recipients, _)| recipients.contains(&p1))
+            .map(|(_, _, idx)| *idx)
+            .collect();
+        let p2_indices: Vec<u8> = sent
+            .iter()
+            .filter(|(_, recipients, _)| recipients.contains(&p2))
+            .map(|(_, _, idx)| *idx)
+            .collect();
+        assert_eq!(
+            p1_indices,
+            vec![0],
+            "P1 must receive active sender index [0]"
+        );
+        assert_eq!(
+            p2_indices,
+            vec![0],
+            "P2 must receive active sender index [0]"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_sfu_connect_after_pre_sfu_members_snapshot_resends_local_key() {
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let mut state = RtcState::new(HardwareCapabilities::default());
+        let mut rt = test_active_call_runtime();
+        rt.session = Some(Box::new(test_mock_session()));
+
+        let p1 = ("@bob:matrix.org".to_owned(), "BDEV".to_owned());
+        let (evt_tx, _evt_rx) = flume::bounded(16);
+        let shared_mixer = Arc::new(SharedMixerGains::default());
+        let mut limiter = SoundboardRateLimiter::default();
+        let mut active = Some(rt);
+
+        // 1. Pre-SFU Matrix MembersSnapshot delivers our local key to P1.
+        handle_signalling_event(
+            SignallingEvent::MembersSnapshot {
+                room_id: "!r:localhost:8008".to_owned(),
+                members: vec![test_call_member(&p1.0, &p1.1)],
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &evt_tx,
+        )
+        .await;
+        assert_eq!(sig.sent_keys.lock().unwrap().len(), 1);
+        assert!(sig.sent_keys.lock().unwrap()[0].1.contains(&p1));
+        sig.sent_keys.lock().unwrap().clear();
+
+        // 2. P1 subsequently connects to LiveKit SFU -> must receive our local key again so any
+        //    pre-SFU to-device drop/race heals immediately.
+        handle_transport_event(
+            TransportEvent::ParticipantConnected {
+                participant_id: format!("{}:{}", p1.0, p1.1),
+                display_name: Some("Bob".to_owned()),
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &shared_mixer,
+            &mut limiter,
+            &evt_tx,
+            false,
+        )
+        .await;
+
+        let sent = sig.sent_keys.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            1,
+            "P1 must receive local key again on SFU connect"
+        );
+        assert!(sent[0].1.contains(&p1));
+        assert_eq!(sent[0].2, 0);
+    }
+
+    #[tokio::test]
+    async fn bounded_missing_key_recovery_republishes_resends_and_resets_on_lock() {
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let p1 = ("@bob:matrix.org".to_owned(), "BDEV".to_owned());
+        let p1_pid = format!("{}:{}", p1.0, p1.1);
+        // Mock room state contains only P1 (local Alice is missing -> triggers call.member republish).
+        *sig.initial_members.lock().unwrap() = vec![test_call_member(&p1.0, &p1.1)];
+
+        let mut state = RtcState::new(HardwareCapabilities::default());
+        let mut rt = test_active_call_runtime();
+        rt.session = Some(Box::new(test_mock_session()));
+        rt.key_ring.ensure_known_peer(&p1.0, &p1.1);
+        rt.key_ring.mark_delivered(std::slice::from_ref(&p1), 0);
+        state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: p1_pid.clone(),
+            user_id: p1.0.clone(),
+            device_id: p1.1.clone(),
+            display_name: Some("Bob".to_owned()),
+        });
+
+        let (evt_tx, _evt_rx) = flume::bounded(32);
+        let shared_mixer = Arc::new(SharedMixerGains::default());
+        let mut limiter = SoundboardRateLimiter::default();
+        let mut active = Some(rt);
+
+        // Inject MissingKey error for P1.
+        handle_transport_event(
+            TransportEvent::E2eeTrackStateChanged {
+                participant_id: p1_pid.clone(),
+                track_id: "TR_AUDIO".to_owned(),
+                encrypted_ok: false,
+                state_label: "MissingKey".to_owned(),
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &shared_mixer,
+            &mut limiter,
+            &evt_tx,
+            false,
+        )
+        .await;
+        assert!(matches!(
+            state.telemetry.e2ee_status,
+            CallE2eeStatus::NegotiatingKeys {
+                keys_installed: 0,
+                expected_peers: 1
+            }
+        ));
+
+        let t0 = *active
+            .as_ref()
+            .unwrap()
+            .e2ee_error_since
+            .get(&p1_pid)
+            .expect("error timestamp recorded");
+        let now_unix = now_ms();
+
+        // t0 + 2 s: below 3 s threshold -> no recovery yet.
+        assert!(
+            !maybe_run_e2ee_recovery_tick(
+                active.as_mut().unwrap(),
+                &mut state,
+                &sig,
+                &evt_tx,
+                t0 + Duration::from_secs(2),
+                now_unix + 2_000,
+            )
+            .await
+        );
+        assert_eq!(sig.published.load(Ordering::SeqCst), 0);
+        assert!(sig.sent_keys.lock().unwrap().is_empty());
+
+        // t0 + 3 s: Attempt 1 runs -> republishes local call.member & re-sends local key to P1.
+        assert!(
+            maybe_run_e2ee_recovery_tick(
+                active.as_mut().unwrap(),
+                &mut state,
+                &sig,
+                &evt_tx,
+                t0 + Duration::from_secs(3),
+                now_unix + 3_000,
+            )
+            .await
+        );
+        assert_eq!(sig.published.load(Ordering::SeqCst), 1);
+        assert_eq!(sig.sent_keys.lock().unwrap().len(), 1);
+        assert!(sig.sent_keys.lock().unwrap()[0].1.contains(&p1));
+        assert_eq!(active.as_ref().unwrap().e2ee_recovery_state.unwrap().0, 1);
+
+        // t0 + 8 s: below 6 s second backoff -> skipped.
+        assert!(
+            !maybe_run_e2ee_recovery_tick(
+                active.as_mut().unwrap(),
+                &mut state,
+                &sig,
+                &evt_tx,
+                t0 + Duration::from_secs(8),
+                now_unix + 8_000,
+            )
+            .await
+        );
+        assert_eq!(sig.published.load(Ordering::SeqCst), 1);
+
+        // t0 + 9 s (3 + 6): Attempt 2 runs.
+        assert!(
+            maybe_run_e2ee_recovery_tick(
+                active.as_mut().unwrap(),
+                &mut state,
+                &sig,
+                &evt_tx,
+                t0 + Duration::from_secs(9),
+                now_unix + 9_000,
+            )
+            .await
+        );
+        assert_eq!(sig.published.load(Ordering::SeqCst), 2);
+        assert_eq!(sig.sent_keys.lock().unwrap().len(), 2);
+        assert_eq!(active.as_ref().unwrap().e2ee_recovery_state.unwrap().0, 2);
+
+        // t0 + 20 s: below 12 s third backoff -> skipped.
+        assert!(
+            !maybe_run_e2ee_recovery_tick(
+                active.as_mut().unwrap(),
+                &mut state,
+                &sig,
+                &evt_tx,
+                t0 + Duration::from_secs(20),
+                now_unix + 20_000,
+            )
+            .await
+        );
+        assert_eq!(sig.published.load(Ordering::SeqCst), 2);
+
+        // t0 + 21 s (3 + 6 + 12): Attempt 3 runs (final attempt).
+        assert!(
+            maybe_run_e2ee_recovery_tick(
+                active.as_mut().unwrap(),
+                &mut state,
+                &sig,
+                &evt_tx,
+                t0 + Duration::from_secs(21),
+                now_unix + 21_000,
+            )
+            .await
+        );
+        assert_eq!(sig.published.load(Ordering::SeqCst), 3);
+        assert_eq!(sig.sent_keys.lock().unwrap().len(), 3);
+        assert_eq!(active.as_ref().unwrap().e2ee_recovery_state.unwrap().0, 3);
+
+        // t0 + 60 s: capped at 3 attempts per stuck episode -> no 4th attempt.
+        assert!(
+            !maybe_run_e2ee_recovery_tick(
+                active.as_mut().unwrap(),
+                &mut state,
+                &sig,
+                &evt_tx,
+                t0 + Duration::from_secs(60),
+                now_unix + 60_000,
+            )
+            .await
+        );
+        assert_eq!(sig.published.load(Ordering::SeqCst), 3);
+        assert_eq!(sig.sent_keys.lock().unwrap().len(), 3);
+
+        // P1's remote key arrives, followed by E2eeTrackStateChanged(Ok) -> resets cleanly to
+        // Locked and clears `e2ee_recovery_state` and `e2ee_error_since`.
+        let p1_key = EncryptionKeysPayload {
+            room_id: Some("!r:localhost:8008".to_owned()),
+            call_id: ROOM_CALL_ID.to_owned(),
+            device_id: p1.1.clone(),
+            sent_ts: Some(5_000),
+            keys: vec![crate::EncodedMediaKey {
+                index: 0,
+                key: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    [0x77_u8; 32],
+                ),
+            }],
+        };
+        handle_signalling_event(
+            SignallingEvent::EncryptedCallKeysReceived {
+                sender_user_id: p1.0.clone(),
+                payload: p1_key,
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &evt_tx,
+        )
+        .await;
+        handle_transport_event(
+            TransportEvent::E2eeTrackStateChanged {
+                participant_id: p1_pid.clone(),
+                track_id: "TR_AUDIO".to_owned(),
+                encrypted_ok: true,
+                state_label: "Ok".to_owned(),
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &shared_mixer,
+            &mut limiter,
+            &evt_tx,
+            false,
+        )
+        .await;
+
+        assert_eq!(
+            state.telemetry.e2ee_status,
+            CallE2eeStatus::Locked {
+                cipher: "AES-GCM".to_owned(),
+                peers_verified: 1,
+            }
+        );
+        let rt = active.as_ref().unwrap();
+        assert!(
+            rt.e2ee_recovery_state.is_none(),
+            "e2ee_recovery_state must reset to None once Locked"
+        );
+        assert!(rt.e2ee_error_since.is_empty());
+        assert!(rt.e2ee_track_errors.is_empty());
     }
 }

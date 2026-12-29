@@ -203,7 +203,84 @@ const CALL_MEMBER_STABLE_EVENT_TYPE: &str = "m.call.member";
 const RTC_MEMBER_EVENT_TYPE: &str = "m.rtc.member";
 const MSC4143_RTC_MEMBER_EVENT_TYPE: &str = "org.matrix.msc4143.rtc.member";
 const DEFAULT_CALL_MEMBER_EXPIRES_MS: u64 = 14_400_000;
+const FALLBACK_CALL_MEMBER_TTL_MS: u64 = 120_000;
 const DEFAULT_MATRIX_RTC_SLOT_ID: &str = "m.call";
+const PRE_FANOUT_REFRESH_GATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[inline]
+fn compute_call_member_expires_at_ms(
+    origin_ts_ms: u64,
+    client_created_ts_ms: Option<u64>,
+    expires_ms: u64,
+) -> u64 {
+    let expiry_base_ms = match (origin_ts_ms, client_created_ts_ms) {
+        (o, Some(c)) if o > 0 && c > 0 => c.min(o),
+        (o, _) if o > 0 => o,
+        (_, Some(c)) => c,
+        _ => 0,
+    };
+    let spec_deadline_ms = expiry_base_ms.saturating_add(expires_ms);
+    let origin_floor_ms = if origin_ts_ms > 0 {
+        origin_ts_ms.saturating_add(expires_ms.min(FALLBACK_CALL_MEMBER_TTL_MS))
+    } else {
+        0
+    };
+    spec_deadline_ms.max(origin_floor_ms)
+}
+
+#[inline]
+fn persisted_auth_has_refresh_token(auth: &PersistedAuthSession) -> bool {
+    match auth {
+        PersistedAuthSession::Matrix { tokens, .. }
+        | PersistedAuthSession::OAuth { tokens, .. } => tokens
+            .refresh_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreFanoutRefreshGateOutcome {
+    SkippedNoRefreshToken,
+    Validated,
+    TimedOut,
+    TransientError,
+}
+
+async fn run_pre_fanout_refresh_gate<F, Fut, T, E>(
+    has_refresh_token: bool,
+    timeout: Duration,
+    probe: F,
+) -> PreFanoutRefreshGateOutcome
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    if !has_refresh_token {
+        return PreFanoutRefreshGateOutcome::SkippedNoRefreshToken;
+    }
+    match tokio::time::timeout(timeout, probe()).await {
+        Ok(Ok(_)) => {
+            tracing::debug!("Pre-fanout session refresh gate succeeded");
+            PreFanoutRefreshGateOutcome::Validated
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                %err,
+                "Pre-fanout session refresh gate returned non-fatal error; continuing session startup"
+            );
+            PreFanoutRefreshGateOutcome::TransientError
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = timeout.as_secs(),
+                "Pre-fanout session refresh gate timed out; continuing session startup"
+            );
+            PreFanoutRefreshGateOutcome::TimedOut
+        }
+    }
+}
 
 #[inline]
 fn is_call_member_state_event_type(ev_type: &str) -> bool {
@@ -2748,6 +2825,7 @@ impl MatrixBackend for MatrixSdkBackend {
         )));
         attach_session_callbacks(&client, Arc::clone(&persistence_guard))?;
 
+        let has_refresh_token = persisted_auth_has_refresh_token(&envelope.auth);
         let auth_session: AuthSession = match &envelope.auth {
             PersistedAuthSession::Matrix { meta, tokens } => {
                 let user_id: OwnedUserId = UserId::parse(&meta.user_id)
@@ -2786,6 +2864,12 @@ impl MatrixBackend for MatrixSdkBackend {
             .restore_session(auth_session)
             .await
             .map_err(|e| BackendError::Store(format!("failed to restore session: {e}")))?;
+
+        let _ =
+            run_pre_fanout_refresh_gate(has_refresh_token, PRE_FANOUT_REFRESH_GATE_TIMEOUT, || {
+                client.whoami()
+            })
+            .await;
 
         let meta = self
             .install_session(
@@ -9866,6 +9950,10 @@ fn build_native_sliding_sync_required_state() -> Vec<(StateEventType, String)> {
             "*".to_owned(),
         ),
         (StateEventType::from(RTC_MEMBER_EVENT_TYPE), "*".to_owned()),
+        (
+            StateEventType::from(MSC4143_RTC_MEMBER_EVENT_TYPE),
+            "*".to_owned(),
+        ),
         (StateEventType::from("m.room.image_pack"), "*".to_owned()),
         (
             StateEventType::from("im.ponies.room_emotes"),
@@ -11301,13 +11389,22 @@ fn parse_call_member_entry_candidate(
     } else {
         client_created_ts_ms.unwrap_or(0)
     };
-    let expires_ms = if let Some(exp) = entry.get("expires").and_then(json_u64_lenient) {
+    let raw_expires_ms = if let Some(exp) = entry.get("expires").and_then(json_u64_lenient) {
         exp
     } else if let Some(exp_ts) = entry.get("expires_ts").and_then(json_u64_lenient) {
-        exp_ts.saturating_sub(effective_ts)
+        let expiry_base_ms = match (origin_ts_ms, client_created_ts_ms) {
+            (o, Some(c)) if o > 0 && c > 0 => c.min(o),
+            (o, _) if o > 0 => o,
+            (_, Some(c)) => c,
+            _ => 0,
+        };
+        exp_ts.saturating_sub(expiry_base_ms)
     } else {
         DEFAULT_CALL_MEMBER_EXPIRES_MS
     };
+    let expires_at_ms =
+        compute_call_member_expires_at_ms(origin_ts_ms, client_created_ts_ms, raw_expires_ms);
+    let expires_ms = expires_at_ms.saturating_sub(effective_ts);
 
     out.push(ActiveCallMemberCandidate {
         sender: sender.to_owned(),
@@ -17212,5 +17309,225 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn call_member_candidate_expiry_and_sliding_sync_msc4143_parity() {
+        // 1. Sliding Sync required_state includes `org.matrix.msc4143.rtc.member`.
+        let req_state = build_native_sliding_sync_required_state();
+        assert!(
+            req_state.contains(&(
+                StateEventType::from(MSC4143_RTC_MEMBER_EVENT_TYPE),
+                "*".to_owned()
+            )),
+            "build_native_sliding_sync_required_state must subscribe to org.matrix.msc4143.rtc.member"
+        );
+
+        let t0 = 1_770_000_000_000u64;
+
+        // 2. Cumulative renewal at t = 180 s (expires = 300 s): live at t = 250 s,
+        //    expired at t = 300_001 ms.
+        let mut out = Vec::new();
+        parse_call_member_state_event_candidates(
+            "@alice:matrix.org",
+            "_@alice:matrix.org_DEV1_m.call",
+            t0 + 180_000,
+            &serde_json::json!({
+                "application": "m.call",
+                "scope": "m.room",
+                "call_id": "",
+                "device_id": "DEV1",
+                "created_ts": t0,
+                "expires": 300_000u64
+            }),
+            &mut out,
+        );
+        assert_eq!(deduplicate_active_call_members(&out, t0 + 250_000).len(), 1);
+        assert_eq!(deduplicate_active_call_members(&out, t0 + 300_000).len(), 1);
+        assert!(deduplicate_active_call_members(&out, t0 + 300_001).is_empty());
+
+        // 3. Crashed peer after a 1-hour call expires at exact last_renewal + 120 s.
+        out.clear();
+        let last_renewal_1h = t0 + 3_600_000;
+        parse_call_member_state_event_candidates(
+            "@alice:matrix.org",
+            "_@alice:matrix.org_DEV1_m.call",
+            last_renewal_1h,
+            &serde_json::json!({
+                "application": "m.call",
+                "scope": "m.room",
+                "call_id": "",
+                "device_id": "DEV1",
+                "created_ts": t0,
+                "expires": 3_720_000u64
+            }),
+            &mut out,
+        );
+        assert_eq!(
+            deduplicate_active_call_members(&out, last_renewal_1h + 120_000).len(),
+            1
+        );
+        assert!(
+            deduplicate_active_call_members(&out, last_renewal_1h + 120_001).is_empty(),
+            "1-hour renewed peer must expire at exact last_renewal + 120 s"
+        );
+
+        // 4. 3-min slow-clock peer on join is NOT instantly expired.
+        out.clear();
+        parse_call_member_state_event_candidates(
+            "@bob:matrix.org",
+            "_@bob:matrix.org_SLOWDEV_m.call",
+            t0,
+            &serde_json::json!({
+                "application": "m.call",
+                "scope": "m.room",
+                "call_id": "",
+                "device_id": "SLOWDEV",
+                "created_ts": t0 - 180_000,
+                "expires": 120_000u64
+            }),
+            &mut out,
+        );
+        assert_eq!(
+            deduplicate_active_call_members(&out, t0).len(),
+            1,
+            "3-min slow-clock peer must stay live on join"
+        );
+        assert!(deduplicate_active_call_members(&out, t0 + 120_001).is_empty());
+
+        // 5. Forged future `created_ts` is rejected and cannot extend expiry.
+        out.clear();
+        parse_call_member_state_event_candidates(
+            "@mallory:matrix.org",
+            "_@mallory:matrix.org_EVILDEV_m.call",
+            t0,
+            &serde_json::json!({
+                "application": "m.call",
+                "scope": "m.room",
+                "call_id": "",
+                "device_id": "EVILDEV",
+                "created_ts": t0 + 600_000,
+                "expires": 120_000u64
+            }),
+            &mut out,
+        );
+        assert!(
+            deduplicate_active_call_members(&out, t0).is_empty(),
+            "far-future forged created_ts must be rejected"
+        );
+        assert!(deduplicate_active_call_members(&out, t0 + 120_001).is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_pre_fanout_refresh_gate_runs_once_for_refresh_sessions_and_skips_without_refresh_token(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let meta = PersistedSessionMeta {
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+        };
+        let oauth_with_refresh = PersistedAuthSession::OAuth {
+            client_id: "ratrix-client".to_owned(),
+            meta: meta.clone(),
+            tokens: PersistedSessionTokens {
+                access_token: "acc".to_owned(),
+                refresh_token: Some("ref-tok-1".to_owned()),
+            },
+        };
+        let matrix_without_refresh = PersistedAuthSession::Matrix {
+            meta: meta.clone(),
+            tokens: PersistedSessionTokens {
+                access_token: "acc".to_owned(),
+                refresh_token: None,
+            },
+        };
+        let matrix_blank_refresh = PersistedAuthSession::Matrix {
+            meta,
+            tokens: PersistedSessionTokens {
+                access_token: "acc".to_owned(),
+                refresh_token: Some("   ".to_owned()),
+            },
+        };
+
+        assert!(persisted_auth_has_refresh_token(&oauth_with_refresh));
+        assert!(!persisted_auth_has_refresh_token(&matrix_without_refresh));
+        assert!(!persisted_auth_has_refresh_token(&matrix_blank_refresh));
+
+        // 1. Session WITH refresh_token runs the single gate to completion BEFORE parallel startup
+        //    tasks fan out.
+        let events = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let events_for_probe = Arc::clone(&events);
+        let calls_for_probe = Arc::clone(&probe_calls);
+        let outcome = run_pre_fanout_refresh_gate(
+            persisted_auth_has_refresh_token(&oauth_with_refresh),
+            Duration::from_secs(2),
+            move || async move {
+                calls_for_probe.fetch_add(1, Ordering::SeqCst);
+                events_for_probe
+                    .lock()
+                    .unwrap()
+                    .push("gate_start".to_owned());
+                tokio::task::yield_now().await;
+                events_for_probe
+                    .lock()
+                    .unwrap()
+                    .push("gate_done".to_owned());
+                Ok::<(), &'static str>(())
+            },
+        )
+        .await;
+        assert_eq!(outcome, PreFanoutRefreshGateOutcome::Validated);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate concurrent startup fan-out tasks running strictly after the gate returns.
+        let mut fanout_tasks = Vec::new();
+        for idx in 0..4 {
+            let ev = Arc::clone(&events);
+            fanout_tasks.push(tokio::spawn(async move {
+                ev.lock().unwrap().push(format!("fanout_{idx}"));
+            }));
+        }
+        for t in fanout_tasks {
+            t.await.expect("fanout task");
+        }
+        let log = events.lock().unwrap().clone();
+        assert_eq!(log[0], "gate_start");
+        assert_eq!(log[1], "gate_done");
+        assert_eq!(log.len(), 6);
+
+        // 2. Transient network error and timeout are both non-fatal.
+        let err_outcome = run_pre_fanout_refresh_gate(true, Duration::from_secs(1), || async {
+            Err::<(), &'static str>("temporary dns failure")
+        })
+        .await;
+        assert_eq!(err_outcome, PreFanoutRefreshGateOutcome::TransientError);
+
+        let timeout_outcome =
+            run_pre_fanout_refresh_gate(true, Duration::from_millis(10), || async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<(), &'static str>(())
+            })
+            .await;
+        assert_eq!(timeout_outcome, PreFanoutRefreshGateOutcome::TimedOut);
+
+        // 3. Session WITHOUT refresh_token skips the gate entirely (0 calls, 0 ms overhead).
+        let skip_calls = Arc::new(AtomicUsize::new(0));
+        let skip_calls_probe = Arc::clone(&skip_calls);
+        let skip_outcome = run_pre_fanout_refresh_gate(
+            persisted_auth_has_refresh_token(&matrix_without_refresh),
+            Duration::from_secs(5),
+            move || async move {
+                skip_calls_probe.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), &'static str>(())
+            },
+        )
+        .await;
+        assert_eq!(
+            skip_outcome,
+            PreFanoutRefreshGateOutcome::SkippedNoRefreshToken
+        );
+        assert_eq!(skip_calls.load(Ordering::SeqCst), 0);
     }
 }

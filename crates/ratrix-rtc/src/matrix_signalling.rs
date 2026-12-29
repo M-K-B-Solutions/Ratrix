@@ -50,6 +50,31 @@ const CALL_MEMBER_STABLE_EVENT_TYPE: &str = "m.call.member";
 const RTC_MEMBER_EVENT_TYPE: &str = "m.rtc.member";
 const MSC4143_RTC_MEMBER_EVENT_TYPE: &str = "org.matrix.msc4143.rtc.member";
 const DEFAULT_CALL_MEMBER_EXPIRES_MS: u64 = 14_400_000;
+const FALLBACK_CALL_MEMBER_TTL_MS: u64 = 120_000;
+
+/// Computes the clock-skew-safe expiry deadline (`expires_at_ms`) for an `m.call.member` /
+/// `m.rtc.member` record using the earlier of `origin_server_ts` and client `created_ts`
+/// plus a bounded `origin_server_ts` floor (capped at `FALLBACK_CALL_MEMBER_TTL_MS`).
+#[inline]
+fn compute_call_member_expires_at_ms(
+    origin_ts_ms: u64,
+    client_created_ts_ms: Option<u64>,
+    expires_ms: u64,
+) -> u64 {
+    let expiry_base_ms = match (origin_ts_ms, client_created_ts_ms) {
+        (o, Some(c)) if o > 0 && c > 0 => c.min(o),
+        (o, _) if o > 0 => o,
+        (_, Some(c)) => c,
+        _ => 0,
+    };
+    let spec_deadline_ms = expiry_base_ms.saturating_add(expires_ms);
+    let origin_floor_ms = if origin_ts_ms > 0 {
+        origin_ts_ms.saturating_add(expires_ms.min(FALLBACK_CALL_MEMBER_TTL_MS))
+    } else {
+        0
+    };
+    spec_deadline_ms.max(origin_floor_ms)
+}
 
 #[inline]
 fn is_call_member_state_event_type(ev_type: &str) -> bool {
@@ -657,8 +682,19 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
             device_id.as_str(),
             created_ts_ms,
         );
-        let content =
-            build_call_member_content(device_id, foci_preferred, preserved_created_ts, expires_ms);
+        let effective_expires_ms = match (preserved_created_ts, created_ts_ms) {
+            (Some(base), Some(req)) if req > base => req
+                .saturating_sub(base)
+                .saturating_add(expires_ms)
+                .max(expires_ms),
+            _ => expires_ms,
+        };
+        let content = build_call_member_content(
+            device_id,
+            foci_preferred,
+            preserved_created_ts,
+            effective_expires_ms,
+        );
 
         let raw_json = serde_json::value::to_raw_value(&content)
             .map_err(|e| RtcError::Signalling(format!("serialize call.member failed: {e}")))?;
@@ -1567,20 +1603,27 @@ fn parse_call_member_entry_json(
         return;
     };
 
-    let created_ts_ms = resolve_authoritative_member_created_ts(
-        origin_ts_ms,
-        entry.get("created_ts").and_then(json_u64_lenient),
-    );
-    let expires_ms = if let Some(exp) = entry.get("expires").and_then(json_u64_lenient) {
+    let client_created_ts_ms = entry.get("created_ts").and_then(json_u64_lenient);
+    let created_ts_ms = resolve_authoritative_member_created_ts(origin_ts_ms, client_created_ts_ms);
+    let raw_expires_ms = if let Some(exp) = entry.get("expires").and_then(json_u64_lenient) {
         exp
     } else if let Some(exp_ts) = entry.get("expires_ts").and_then(json_u64_lenient) {
-        exp_ts.saturating_sub(created_ts_ms)
+        let expiry_base_ms = match (origin_ts_ms, client_created_ts_ms) {
+            (o, Some(c)) if o > 0 && c > 0 => c.min(o),
+            (o, _) if o > 0 => o,
+            (_, Some(c)) => c,
+            _ => 0,
+        };
+        exp_ts.saturating_sub(expiry_base_ms)
     } else {
         DEFAULT_CALL_MEMBER_EXPIRES_MS
     };
-    if now_ms > created_ts_ms.saturating_add(expires_ms) {
+    let expires_at_ms =
+        compute_call_member_expires_at_ms(origin_ts_ms, client_created_ts_ms, raw_expires_ms);
+    if now_ms > expires_at_ms {
         return;
     }
+    let expires_ms = expires_at_ms.saturating_sub(created_ts_ms);
 
     let foci = extract_livekit_foci_from_json(entry);
     let dedup_key = (sender.to_owned(), device_id.clone(), state_key.to_owned());
@@ -1647,11 +1690,10 @@ fn push_active_call_memberships(
         if !m.is_room_call() {
             continue;
         }
-        let created_ts_ms = resolve_authoritative_member_created_ts(
-            origin_ts_ms,
-            m.created_ts().map(|t| u64::from(t.0)),
-        );
-        let expires_ms = match m {
+        let client_created_ts_ms = m.created_ts().map(|t| u64::from(t.0));
+        let created_ts_ms =
+            resolve_authoritative_member_created_ts(origin_ts_ms, client_created_ts_ms);
+        let raw_expires_ms = match m {
             MembershipData::Legacy(data) => {
                 u64::try_from(data.expires.as_millis()).unwrap_or(14_400_000)
             }
@@ -1661,9 +1703,12 @@ fn push_active_call_memberships(
             #[allow(unreachable_patterns)]
             _ => 14_400_000,
         };
-        if now_ms > created_ts_ms.saturating_add(expires_ms) {
+        let expires_at_ms =
+            compute_call_member_expires_at_ms(origin_ts_ms, client_created_ts_ms, raw_expires_ms);
+        if now_ms > expires_at_ms {
             continue;
         }
+        let expires_ms = expires_at_ms.saturating_sub(created_ts_ms);
 
         let mut foci = Vec::new();
         for focus in m.foci_preferred() {
@@ -2376,5 +2421,171 @@ mod tests {
             "org.matrix.msc4143.rtc.member"
         ));
         assert!(!is_call_member_state_event_type("m.room.member"));
+    }
+
+    #[test]
+    fn call_member_cumulative_renewal_non_dedup_and_clock_skew_expiry_bounds() {
+        let cache: StdMutex<HashMap<(String, String, String), u64>> = StdMutex::new(HashMap::new());
+        let t0 = 1_770_000_000_000u64;
+        let ttl = FALLBACK_CALL_MEMBER_TTL_MS;
+        let focus = vec![LivekitFocusSpec {
+            alias: "!room:matrix.org".to_owned(),
+            service_url: "https://livekit-jwt.call.matrix.org".to_owned(),
+        }];
+
+        // 1. Consecutive 60 s renewals keep `created_ts` constant while strictly increasing
+        //    `content.expires`, so serialized JSON differs on every PUT (no Synapse dedup).
+        let mut prev_json: Option<String> = None;
+        let mut prev_expires = 0u64;
+        for step in 0..=3u64 {
+            let renewal_now = t0 + step * 60_000;
+            let cumulative_expires = renewal_now.saturating_sub(t0).saturating_add(ttl).max(ttl);
+            let preserved = resolve_preserved_created_ts(
+                &cache,
+                "!room:matrix.org",
+                "@alice:matrix.org",
+                "DEV1",
+                Some(t0),
+            );
+            assert_eq!(preserved, Some(t0));
+            let content = build_call_member_content(
+                OwnedDeviceId::from("DEV1"),
+                focus.clone(),
+                preserved,
+                cumulative_expires,
+            );
+            let val = serde_json::to_value(&content).expect("serialize renewal");
+            assert_eq!(val["created_ts"], t0);
+            let exp = val["expires"].as_u64().expect("expires u64");
+            assert!(
+                exp > prev_expires,
+                "expires must strictly increase across renewals: prev={prev_expires}, cur={exp}"
+            );
+            let serialized = serde_json::to_string(&val).expect("json string");
+            if let Some(prev) = &prev_json {
+                assert_ne!(
+                    prev, &serialized,
+                    "serialized call.member JSON must differ across renewals to prevent Synapse dedup"
+                );
+            }
+            prev_expires = exp;
+            prev_json = Some(serialized);
+        }
+
+        // 2. Renewed at t = 180 s (expires = 300 s): live at t = 250 s, live at t = 300 s,
+        //    expired at t = 300_001 ms (exact last_renewal + 120 s).
+        let renewed_180s = serde_json::json!({
+            "application": "m.call",
+            "scope": "m.room",
+            "call_id": "",
+            "device_id": "DEV1",
+            "created_ts": t0,
+            "expires": 300_000u64
+        });
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        parse_call_member_state_event_json(
+            "@alice:matrix.org",
+            "_@alice:matrix.org_DEV1_m.call",
+            t0 + 180_000,
+            &renewed_180s,
+            t0 + 250_000,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1, "renewed member must stay live at t = 250 s");
+        assert!(!out[0].is_expired(t0 + 300_000));
+        assert!(out[0].is_expired(t0 + 300_001));
+
+        // 3. After a 1-hour call (last_renewal = t0 + 3_600_000, expires = 3_720_000):
+        //    live at last_renewal + 120 s, expired at exact last_renewal + 120_001 ms.
+        let last_renewal_1h = t0 + 3_600_000;
+        let renewed_1h = serde_json::json!({
+            "application": "m.call",
+            "scope": "m.room",
+            "call_id": "",
+            "device_id": "DEV1",
+            "created_ts": t0,
+            "expires": 3_720_000u64
+        });
+        seen.clear();
+        out.clear();
+        parse_call_member_state_event_json(
+            "@alice:matrix.org",
+            "_@alice:matrix.org_DEV1_m.call",
+            last_renewal_1h,
+            &renewed_1h,
+            last_renewal_1h + 120_000,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1, "1h renewed member must be live at +120 s");
+        seen.clear();
+        out.clear();
+        parse_call_member_state_event_json(
+            "@alice:matrix.org",
+            "_@alice:matrix.org_DEV1_m.call",
+            last_renewal_1h,
+            &renewed_1h,
+            last_renewal_1h + 120_001,
+            &mut seen,
+            &mut out,
+        );
+        assert!(
+            out.is_empty(),
+            "crashed peer after 1h call must expire at exact last_renewal + 120 s"
+        );
+
+        // 4. Slow local clock (3 min behind server on join) must NOT instantly expire on join.
+        let slow_clock_join = serde_json::json!({
+            "application": "m.call",
+            "scope": "m.room",
+            "call_id": "",
+            "device_id": "SLOWDEV",
+            "created_ts": t0 - 180_000,
+            "expires": 120_000u64
+        });
+        seen.clear();
+        out.clear();
+        parse_call_member_state_event_json(
+            "@bob:matrix.org",
+            "_@bob:matrix.org_SLOWDEV_m.call",
+            t0,
+            &slow_clock_join,
+            t0,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(
+            out.len(),
+            1,
+            "3-min slow-clock peer must not be instantly expired on join"
+        );
+        assert!(out[0].is_expired(t0 + 120_001));
+
+        // 5. Forged future `created_ts` cannot extend expiry beyond `origin_ts + expires`.
+        let forged_future = serde_json::json!({
+            "application": "m.call",
+            "scope": "m.room",
+            "call_id": "",
+            "device_id": "EVILDEV",
+            "created_ts": t0 + 600_000,
+            "expires": 120_000u64
+        });
+        seen.clear();
+        out.clear();
+        parse_call_member_state_event_json(
+            "@mallory:matrix.org",
+            "_@mallory:matrix.org_EVILDEV_m.call",
+            t0,
+            &forged_future,
+            t0 + 120_001,
+            &mut seen,
+            &mut out,
+        );
+        assert!(
+            out.is_empty(),
+            "forged future created_ts must not extend expiry beyond origin_ts + expires"
+        );
     }
 }
