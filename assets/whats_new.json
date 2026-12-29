@@ -1,5 +1,30 @@
 [
   {
+    "version": "0.5.0",
+    "headline": "Dual-app screenshare, per-app audio, global hotkeys & faster startup",
+    "all": [
+      "Share two apps or windows side by side at the same time with live layouts (side-by-side, top-and-bottom, focus, or picture-in-picture) and instant swap or solo controls.",
+      "Choose exactly which apps share their audio during a screenshare, or mute specific apps while streaming without restarting.",
+      "Zoom in and pan around shared streams with your scroll wheel and mouse drag, then double-click or middle-click to reset.",
+      "Customize keyboard shortcuts in Settings and optionally turn on global hotkeys that work while Ratrix is in the background.",
+      "Set your profile status to Online, Do Not Disturb (mutes alerts and incoming call rings), or Invisible from the bottom-left switcher.",
+      "Forward messages and media between chats, browse and join public rooms, and export or import your encrypted message keys with a passphrase.",
+      "Fixed loading older direct message history, limited @mentions to people currently in the room, and made startup sync faster and smoother."
+    ],
+    "linux": [
+      "Faster startup and lower memory usage on NVIDIA GPUs by preferring your graphics card over software rendering, with active renderer details shown in Graphics settings.",
+      "Pick both apps in a single Wayland sharing dialog, and use global shortcuts on Wayland or X11."
+    ],
+    "windows": [
+      "Native per-app audio capture lets you include or exclude individual apps directly during a call.",
+      "System-wide hotkeys work smoothly even while playing full-screen games or minimized to the system tray."
+    ],
+    "other_os_note": {
+      "for_linux": "Bug fixes and improvements for Windows — no changes needed on Linux.",
+      "for_windows": "Bug fixes and improvements for Linux — no changes needed on Windows."
+    }
+  },
+  {
     "version": "0.4.16",
     "headline": "Smoother encrypted voice calls & faster startup",
     "all": [

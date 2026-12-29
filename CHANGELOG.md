@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
+Major feature and performance release introducing dual-app simultaneous screenshare with a live layout compositor, per-app selective audio sharing, stream zoom and drag-pan, configurable in-app and cross-platform global hotkeys, Matrix server-saved profile status, message forwarding, public room directory, E2EE room key export/import, OS-aware "What's New" popup, hardware-first GPU selection, DM history backfill pagination, startup key-backup `429` storm elimination, and active-room `@` mention scoping.
+
+### Added
+- **Dual-App Simultaneous Screenshare & Live Layout Compositor (M5) (`4e11e93`, `7657f44`, `649f92f`):** Zero-allocation 60 Hz streamer-side `DualFrameCompositor` (`SideBySide`, `TopBottom`, `FocusSide` 70/30, `PictureInPicture` 4 corners, `[SWAP]`, `[SOLO A/B]`, `[CHANGE A/B]`) compositing into a single outgoing MatrixRTC/LiveKit video track, single `multiple: true` Wayland XDG ScreenCast picker, independent X11/Windows WGC dual capture, M4 per-app audio pairing, visual layout cards in Encoder Rack, and untouched single-app fast path.
+- **Per-App Selective Screenshare Audio Sharing (M4) (`7578ae5`):** Live-switchable `All Desktop Audio (Exclude)` and `Selected Apps Only (Include)` modes in Encoder Rack and mid-stream `CallStage` popover, backed by PipeWire multi-node capture on Linux and WASAPI multi-PID process loopback on Windows with permanent Ratrix/EasyEffects self-exclusion.
+- **Configurable In-App & Cross-Platform Global Hotkeys (M3) (`14e040a`, `c855fd6`):** 12 configurable actions with conflict detection and `Settings -> Keybindings` recorder, plus opt-in per-action `[GLOBAL]` background shortcuts via Linux Wayland `org.freedesktop.portal.GlobalShortcuts`, Linux X11 `XGrabKey`, and Windows `RegisterHotKey` (`MOD_NOREPEAT`), 150 ms focus deduplication, zero-listener idle fast path, and tray-hidden call control.
+- **Screenshare Viewer Zoom, Drag-Pan & Reset HUD (M2) (`f87f5e2`, `4c1d937`):** Cursor-anchored `100%–400%` scroll-wheel zoom, clamped drag-pan, middle-click/double-click reset, `100%` flash HUD pill, and stream/aspect auto-reset across `CallStage` and `StreamPopout` (with Wayland smooth-scroll and live bounds wiring fixes).
+- **Matrix Server-Saved Profile Status & Bottom-Left Switcher (`0a3dfc5`):** `Online`, `Do Not Disturb` (muting desktop notifications and incoming call rings), and `Invisible` persisted to Matrix global account data (`dev.ratrix.presence`) with best-effort `m.presence` / MSC3026, bounded automatic `Offline` publish on exit, and known-only peer status squares.
+- **Daily-Driver Matrix Extras (M6) (`2d0d12d`):** Message forwarding (text + decrypt/re-encrypt media), Public Room Directory (`/publicRooms` local and federated search with pagination), and passphrase-encrypted E2EE room key export/import (`SecretString` redaction, 64 MiB cap, Linux `0600` permissions).
+- **OS-Aware Plain-Language "What's New" Post-Update Popup (`1da85d9`):** Embedded `assets/whats_new.json` manifest with Linux/Windows filtering, fresh-install suppression, `[WHAT'S NEW]` trigger in `Settings -> General`, and `scripts/validate_packaging.py` verification.
+
+### Fixed
+- **Hardware GPU Selection & `lavapipe`/`libLLVM` Elimination (M1) (`00ccad0`):** Enforced 3-tier hardware-first adapter ranking (`Vulkan -> GL/DX12 -> software`), pinned `VK_DRIVER_FILES` on proprietary-NVIDIA-only Linux hosts (cutting idle/call/tray RSS by ~40–73 MB and startup/shutdown latency), added adapter diagnostics logging, and surfaced active `UI RENDERER` + `[SOFTWARE FALLBACK]` badge in `Settings -> Graphics`.
+- **DM & Room Message History Backfill Pagination (`e27b869`):** Persisted per-room `/messages` `end` cursors with `/context` fallback, fixed Sliding Sync `has_more_back` hydration, added bounded skipping over non-rendered event pages, prevented `active_room_timeline_cap` from evicting newly backfilled history, blocked synthetic `:call`/`:pin` server lookups, and added short-timeline backfill + `[LOAD OLDER MESSAGES]`.
+- **Startup Sync Latency & `429` Room-Key Backup Storm (`7657f44`):** Switched to `BackupDownloadStrategy::Manual`, removed bulk 64-room startup key downloads, added `BackupKeyFetchCoordinator` (singleflight `(room_id, session_id)` dedup, `<= 2` concurrency, 404 negative cache, 429 cooldown), and moved non-critical startup probes off the initial topology path.
+- **Active-Room `@` Mention Scoping (`b3d6814`):** Filtered `@` autocomplete, display names, and outbound `m.mentions.user_ids` strictly to `Joined` members of the active room and disabled `@room` in 1:1 DMs.
+- **Wayland PipeWire Dual-App Capture & Static-Window Brightness (`7657f44`, `649f92f`):** Connected portal streams via `stream.connect(Direction::Input, Some(node_id), ...)` (never raw `node_id` in `PW_KEY_TARGET_OBJECT`) and kept unchanged damage-driven dual-app windows at 100% brightness instead of dimming/pausing.
+
 ## [0.4.16] - 2026-12-29
 
 Fixes MatrixRTC call E2EE `[E2EE: SYNCING]` hangs and mutual silence after 2+ minutes on homeservers without MSC4140 (such as `matrix.org`) and eliminates startup OAuth token refresh storms.
@@ -547,7 +567,8 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.16...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.16...v0.5.0
 [0.4.16]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.15...v0.4.16
 [0.4.15]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.14...v0.4.15
 [0.4.14]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.13...v0.4.14

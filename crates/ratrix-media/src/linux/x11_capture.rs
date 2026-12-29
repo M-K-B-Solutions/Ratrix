@@ -359,7 +359,8 @@ fn run_x11_capture_loop(
         }
 
         // Check window map state when capturing a window so minimized/unmapped windows pause
-        // gracefully (triggering DualFrameCompositor's paused indicator) instead of crashing.
+        // frame emission gracefully instead of crashing (DualFrameCompositor keeps the last
+        // frame active until the slot disconnects).
         if source_kind == CaptureTargetKind::Window {
             match conn.get_window_attributes(drawable) {
                 Ok(cookie) => match cookie.reply() {
@@ -433,7 +434,7 @@ fn run_x11_capture_loop(
                 }
                 Err(_) => {
                     // BadMatch happens transiently when a window is minimized or partially offscreen;
-                    // sleep briefly and let the compositor show the paused indicator if prolonged.
+                    // sleep briefly and retry without tearing down the capture session.
                     thread::sleep(interval.min(Duration::from_millis(50)));
                 }
             },
