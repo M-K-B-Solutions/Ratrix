@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.16] - 2026-12-29
+
+Fixes MatrixRTC call E2EE `[E2EE: SYNCING]` hangs and mutual silence after 2+ minutes on homeservers without MSC4140 (such as `matrix.org`) and eliminates startup OAuth token refresh storms.
+
+### Fixed
+- **Cumulative MatrixRTC `call.member` TTL Renewal & Clock-Skew-Safe Expiry (`6f692bb`):** Preserved `created_ts` while advancing `expires` cumulatively on 60 s fallback renewals so Synapse (`matrix.org`) no longer deduplicates renewal state PUTs and expires live participants at 120 s; aligned clock-skew-safe expiry bounds across `ratrix-rtc` and `ratrix-core` and added `org.matrix.msc4143.rtc.member` to native Sliding Sync `required_state`.
+- **Authoritative `Matrix ∪ LiveKit SFU` E2EE Peer Set & Bounded `MissingKey` Recovery (`6f692bb`):** Prevented phantom local key ratchets and `FrameCryptor` desync when Matrix state lags behind connected LiveKit peers (`ensure_known_peer` + unified ratchet-sync helper), re-sent local keys on late SFU connect, and added bounded `3 s / 6 s / 12 s` (max 3 attempts) active-call recovery on the existing 1 Hz telemetry tick to republish expiring `call.member` state and re-sync stuck `MissingKey` peers.
+- **Startup OAuth Token Refresh Storm (`6f692bb`):** Added a single bounded pre-fanout `whoami` validation gate on restored sessions carrying a refresh token so expired access tokens trigger one clean refresh before parallel startup requests launch.
+
 ## [0.4.15] - 2026-12-27
 
 Crashed-client call zombie elimination with 5-layer MSC4140 delayed-leave, fallback TTL, and startup sweep cleanup; and one-shot cue hardware drain, extended chime release tails, and deafen/loopback cue race fixes.
@@ -538,7 +547,8 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.15...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.16...HEAD
+[0.4.16]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.15...v0.4.16
 [0.4.15]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.14...v0.4.15
 [0.4.14]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.13...v0.4.14
 [0.4.13]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.12...v0.4.13

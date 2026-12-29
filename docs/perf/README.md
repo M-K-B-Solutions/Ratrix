@@ -18,7 +18,7 @@ Run all 13 phases completely hands-free via the opt-in `RATRIX_PERF_CONTROL_FILE
 python3 scripts/perf_baseline.py \
   --auto \
   --launch target/release/ratrix \
-  --version v0.4.15 \
+  --version v0.4.16 \
   --sample-seconds 5 \
   --settle-seconds 3 \
   --compare docs/perf/baselines/v0.4.2.json \
@@ -32,7 +32,7 @@ Spin up a disposable local Matrix (Continuwuity) + LiveKit SFU + MatrixRTC JWT f
 ```bash
 python3 scripts/perf_baseline.py \
   --launch target/release/ratrix \
-  --version v0.4.15 \
+  --version v0.4.16 \
   --local-stack \
   --update-history
 ```
@@ -52,21 +52,21 @@ Launch a release binary (prefer an isolated `--store-dir` for clean test account
 ```bash
 python3 scripts/perf_baseline.py \
   --launch target/release/ratrix \
-  --version v0.4.15 \
-  --store-dir /tmp/ratrix-perf-v0.4.15 \
+  --version v0.4.16 \
+  --store-dir /tmp/ratrix-perf-v0.4.16 \
   --update-history
 ```
 
 Or attach to an already-running Ratrix PID:
 
 ```bash
-python3 scripts/perf_baseline.py --attach "$(pgrep -xo ratrix)" --version v0.4.15
+python3 scripts/perf_baseline.py --attach "$(pgrep -xo ratrix)" --version v0.4.16
 ```
 
 Extra flags for `--launch` go after `--`:
 
 ```bash
-python3 scripts/perf_baseline.py --launch target/release/ratrix --version v0.4.15 -- --some-flag
+python3 scripts/perf_baseline.py --launch target/release/ratrix --version v0.4.16 -- --some-flag
 ```
 
 ### The 13 Fixed Phases
@@ -113,7 +113,7 @@ Inline during capture:
 ```bash
 python3 scripts/perf_baseline.py \
   --launch target/release/ratrix \
-  --version v0.4.15 \
+  --version v0.4.16 \
   --compare docs/perf/baselines/v0.4.2.json \
   --fail-on-regression
 ```
@@ -122,7 +122,7 @@ Standalone diff (no Ratrix launch needed):
 
 ```bash
 python3 scripts/perf_baseline.py \
-  --diff docs/perf/baselines/v0.4.2.json docs/perf/baselines/v0.4.15.json \
+  --diff docs/perf/baselines/v0.4.2.json docs/perf/baselines/v0.4.16.json \
   --fail-on-regression
 ```
 
