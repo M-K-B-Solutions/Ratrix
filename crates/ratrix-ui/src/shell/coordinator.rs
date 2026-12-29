@@ -403,11 +403,12 @@ impl ForegroundCoordinator {
     fn sync_any_window_visibility(&mut self) {
         let visible =
             compute_any_window_visible(self.main_window_visible, self.popout_window.is_some());
-        if visible != self.last_any_window_visible {
-            self.last_any_window_visible = visible;
-            let _ = self
+        if visible != self.last_any_window_visible
+            && self
                 .desktop_bridge
-                .try_send(DesktopCommand::SetAnyWindowVisible { visible });
+                .try_send(DesktopCommand::SetAnyWindowVisible { visible })
+        {
+            self.last_any_window_visible = visible;
         }
     }
 
