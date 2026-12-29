@@ -1906,3 +1906,13 @@ fn hide_to_tray_ringtone_handoff_preserves_outgoing_ringback_for_coordinator_sto
     assert_eq!(desired, None);
     assert_ne!(desired, coord_active);
 }
+
+#[test]
+fn compute_any_window_visible_keeps_true_while_popout_remains_open() {
+    use super::coordinator::compute_any_window_visible;
+
+    assert!(!compute_any_window_visible(false, false));
+    assert!(compute_any_window_visible(true, false));
+    assert!(compute_any_window_visible(false, true));
+    assert!(compute_any_window_visible(true, true));
+}

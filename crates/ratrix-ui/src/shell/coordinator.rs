@@ -204,6 +204,11 @@ pub(super) fn should_mount_initial_main_viewport(
     !should_show_popout_placeholder(Some(key), popped_out_stream_key)
 }
 
+#[inline]
+pub(super) fn compute_any_window_visible(main_visible: bool, popout_open: bool) -> bool {
+    main_visible || popout_open
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PopoutCloseDisposition {
     NotPopout,
@@ -321,6 +326,7 @@ pub(super) struct ForegroundCoordinator {
     pub(super) active_ringtone: Option<RingtoneKind>,
     pub(super) active_window: Option<WindowHandle<RatrixShell>>,
     pub(super) main_window_visible: bool,
+    pub(super) last_any_window_visible: bool,
     pub(super) in_tray: bool,
     pub(super) pending_perf_select_room: Option<String>,
     pub(super) pending_perf_join_call_room: Option<String>,
@@ -394,6 +400,17 @@ impl ForegroundCoordinator {
         self.latest_state.system.minimize_to_tray_on_close && self.desktop_bridge.tray_available
     }
 
+    fn sync_any_window_visibility(&mut self) {
+        let visible =
+            compute_any_window_visible(self.main_window_visible, self.popout_window.is_some());
+        if visible != self.last_any_window_visible {
+            self.last_any_window_visible = visible;
+            let _ = self
+                .desktop_bridge
+                .try_send(DesktopCommand::SetAnyWindowVisible { visible });
+        }
+    }
+
     fn publish_tray_state(&mut self) {
         let update = build_tray_update(
             &self.latest_state,
@@ -401,6 +418,7 @@ impl ForegroundCoordinator {
             self.can_hide_to_tray(),
         );
         self.tray.publish(update, &self.desktop_bridge);
+        self.sync_any_window_visibility();
     }
 
     fn stage_activation_token(&self, token: Option<String>) {
@@ -628,6 +646,7 @@ pub(crate) fn close_popout_window_internally(cx: &mut App) -> Option<(String, St
         if let Some(h) = handle {
             coord.internally_closing_popouts.insert(h.window_id());
         }
+        coord.sync_any_window_visibility();
         coord.maybe_emit_perf_state();
         (handle, key)
     };
@@ -1346,7 +1365,9 @@ pub(super) fn open_or_replace_stream_popout(
                         });
                         return;
                     }
-                    cx.global_mut::<ForegroundCoordinator>().popout_window = Some(handle);
+                    let coord = cx.global_mut::<ForegroundCoordinator>();
+                    coord.popout_window = Some(handle);
+                    coord.sync_any_window_visibility();
                 }
                 Err(err) => {
                     tracing::error!(?err, "Failed to open pop-out screenshare window");
@@ -1842,6 +1863,7 @@ pub fn run_app_with_updater(
             active_ringtone: None,
             active_window: None,
             main_window_visible: false,
+            last_any_window_visible: true,
             in_tray: false,
             pending_perf_select_room: None,
             pending_perf_join_call_room: None,
@@ -2858,9 +2880,10 @@ pub fn run_app_with_updater(
                     coord.publish_tray_state();
                 }
                 if plan.clear_active_window
-                    || plan.clear_popped_out_stream_key
+                    || plan.clear_popout_window
                     || plan.publish_tray_hidden
                 {
+                    coord.sync_any_window_visibility();
                     coord.maybe_emit_perf_state();
                 }
                 (

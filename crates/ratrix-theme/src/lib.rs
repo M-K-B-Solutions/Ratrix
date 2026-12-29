@@ -18,9 +18,26 @@ pub use runtime::{
 };
 
 /// A 24-bit pure neutral grayscale RGB color (`0x00RRGGBB`) guaranteed to satisfy `R == G == B`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
 pub struct MonoColor {
     hex: u32,
+    slot: Option<u8>,
+}
+
+impl PartialEq for MonoColor {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hex == other.hex
+    }
+}
+
+impl Eq for MonoColor {}
+
+impl std::hash::Hash for MonoColor {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.hex.hash(state);
+    }
 }
 
 impl MonoColor {
@@ -37,7 +54,22 @@ impl MonoColor {
             r == g && g == b,
             "Ratrix monochrome invariant violated: R, G, and B channels must be equal"
         );
-        Self { hex }
+        Self { hex, slot: None }
+    }
+
+    /// Constructs a [`MonoColor`] bound to an explicit runtime theme override slot.
+    pub(crate) const fn with_slot(hex: u32, slot: u8) -> Self {
+        let base = Self::from_rgb_hex(hex);
+        Self {
+            hex: base.hex,
+            slot: Some(slot),
+        }
+    }
+
+    /// Returns the runtime override slot index for locked palette tokens, if bound.
+    #[inline]
+    pub(crate) const fn slot(self) -> Option<u8> {
+        self.slot
     }
 
     /// Constructs a [`MonoColor`] from a single 8-bit neutral luminance byte `v` (`0x00..=0xFF`).
@@ -45,6 +77,7 @@ impl MonoColor {
         let ch = v as u32;
         Self {
             hex: (ch << 16) | (ch << 8) | ch,
+            slot: None,
         }
     }
 
@@ -81,35 +114,40 @@ impl MonoColor {
 
 /// Locked 100% pure monochrome dark palette (`SPEC.md` §5.2).
 pub mod palette {
-    use crate::MonoColor;
+    use crate::{runtime, MonoColor};
 
     /// `#000000` — Deepest canvas, video stage backdrop, Space rail background.
-    pub const BG_VOID: MonoColor = MonoColor::from_rgb_hex(0x000000);
+    pub const BG_VOID: MonoColor = MonoColor::with_slot(0x000000, runtime::M_BG_VOID as u8);
     /// `#0A0A0A` — Primary window surface, clean chat feed background.
-    pub const BG_BASE: MonoColor = MonoColor::from_rgb_hex(0x0A0A0A);
+    pub const BG_BASE: MonoColor = MonoColor::with_slot(0x0A0A0A, runtime::M_BG_BASE as u8);
     /// `#141414` — Sidebars, composer box, panels, modals.
-    pub const BG_ELEVATED: MonoColor = MonoColor::from_rgb_hex(0x141414);
+    pub const BG_ELEVATED: MonoColor = MonoColor::with_slot(0x141414, runtime::M_BG_ELEVATED as u8);
     /// `#1F1F1F` — Subtle structural hover fill.
-    pub const BG_HOVER: MonoColor = MonoColor::from_rgb_hex(0x1F1F1F);
+    pub const BG_HOVER: MonoColor = MonoColor::with_slot(0x1F1F1F, runtime::M_BG_HOVER as u8);
 
     /// `#262626` — `1px` layout grid seams and structural dividers.
-    pub const BORDER_SUBTLE: MonoColor = MonoColor::from_rgb_hex(0x262626);
+    pub const BORDER_SUBTLE: MonoColor =
+        MonoColor::with_slot(0x262626, runtime::M_BORDER_SUBTLE as u8);
     /// `#525252` — Focused inputs, active containers, tactile buttons.
-    pub const BORDER_STRONG: MonoColor = MonoColor::from_rgb_hex(0x525252);
+    pub const BORDER_STRONG: MonoColor =
+        MonoColor::with_slot(0x525252, runtime::M_BORDER_STRONG as u8);
     /// `#FFFFFF` — Active selection frames, critical focus borders.
-    pub const BORDER_BRIGHT: MonoColor = MonoColor::from_rgb_hex(0xFFFFFF);
+    pub const BORDER_BRIGHT: MonoColor =
+        MonoColor::with_slot(0xFFFFFF, runtime::M_BORDER_BRIGHT as u8);
 
     /// `#7A7A7A` — Timestamps, secondary metadata, disabled labels.
-    pub const TEXT_MUTED: MonoColor = MonoColor::from_rgb_hex(0x7A7A7A);
+    pub const TEXT_MUTED: MonoColor = MonoColor::with_slot(0x7A7A7A, runtime::M_TEXT_MUTED as u8);
     /// `#B5B5B5` — Channel names, subtitles, settings descriptions.
-    pub const TEXT_SECONDARY: MonoColor = MonoColor::from_rgb_hex(0xB5B5B5);
+    pub const TEXT_SECONDARY: MonoColor =
+        MonoColor::with_slot(0xB5B5B5, runtime::M_TEXT_SECONDARY as u8);
     /// `#F2F2F2` — Message body text (crisp without harsh halation).
-    pub const TEXT_PRIMARY: MonoColor = MonoColor::from_rgb_hex(0xF2F2F2);
+    pub const TEXT_PRIMARY: MonoColor =
+        MonoColor::with_slot(0xF2F2F2, runtime::M_TEXT_PRIMARY as u8);
 
     /// `#FFFFFF` — Active inverted surfaces, bold headers, primary focus.
-    pub const PURE_WHITE: MonoColor = MonoColor::from_rgb_hex(0xFFFFFF);
+    pub const PURE_WHITE: MonoColor = MonoColor::with_slot(0xFFFFFF, runtime::M_PURE_WHITE as u8);
     /// `#000000` — Text and icons rendered on `#FFFFFF` inverted surfaces.
-    pub const INVERT_FG: MonoColor = MonoColor::from_rgb_hex(0x000000);
+    pub const INVERT_FG: MonoColor = MonoColor::with_slot(0x000000, runtime::M_INVERT_FG as u8);
 
     /// Exhaustive registry of all color tokens in `ratrix-theme` for invariant auditing.
     pub const ALL_COLOR_TOKENS: &[(&str, MonoColor)] = &[
@@ -140,10 +178,28 @@ pub enum SemanticHue {
 }
 
 /// A 24-bit dark-first semantic accent color (`0x00RRGGBB`) restricted to [`SemanticHue`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
 pub struct SemanticColor {
     hex: u32,
     hue: SemanticHue,
+    slot: Option<u8>,
+}
+
+impl PartialEq for SemanticColor {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hex == other.hex && self.hue == other.hue
+    }
+}
+
+impl Eq for SemanticColor {}
+
+impl std::hash::Hash for SemanticColor {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.hex.hash(state);
+        self.hue.hash(state);
+    }
 }
 
 impl SemanticColor {
@@ -165,7 +221,27 @@ impl SemanticColor {
                 assert!(r > g && r > b, "SemanticHue::Danger must be red-dominant")
             }
         }
-        Self { hex, hue }
+        Self {
+            hex,
+            hue,
+            slot: None,
+        }
+    }
+
+    /// Constructs a [`SemanticColor`] bound to an explicit runtime theme override slot.
+    pub(crate) const fn with_slot(hex: u32, hue: SemanticHue, slot: u8) -> Self {
+        let base = Self::from_rgb_hex(hex, hue);
+        Self {
+            hex: base.hex,
+            hue: base.hue,
+            slot: Some(slot),
+        }
+    }
+
+    /// Returns the runtime override slot index for locked semantic tokens, if bound.
+    #[inline]
+    pub(crate) const fn slot(self) -> Option<u8> {
+        self.slot
     }
 
     /// Returns the raw `0x00RRGGBB` value suitable for `gpui::rgb(...)`.
@@ -210,16 +286,20 @@ pub struct SemanticTone {
 
 /// Strictly scoped green/amber/red semantic accent tokens layered over the monochrome base.
 pub mod semantic {
-    use crate::{SemanticColor, SemanticHue, SemanticTone};
+    use crate::{runtime, SemanticColor, SemanticHue, SemanticTone};
 
     /// `#58C487` — Restrained green foreground for connected/live/low-ping/verified states.
-    pub const OK_FG: SemanticColor = SemanticColor::from_rgb_hex(0x58C487, SemanticHue::Ok);
+    pub const OK_FG: SemanticColor =
+        SemanticColor::with_slot(0x58C487, SemanticHue::Ok, runtime::S_OK_FG as u8);
     /// `#2D6A47` — Crisp `1px` green border for connected/verified badges.
-    pub const OK_BORDER: SemanticColor = SemanticColor::from_rgb_hex(0x2D6A47, SemanticHue::Ok);
+    pub const OK_BORDER: SemanticColor =
+        SemanticColor::with_slot(0x2D6A47, SemanticHue::Ok, runtime::S_OK_BORDER as u8);
     /// `#0D1C14` — Dark green surface tint (`BG_BASE` luminance range).
-    pub const OK_BG: SemanticColor = SemanticColor::from_rgb_hex(0x0D1C14, SemanticHue::Ok);
+    pub const OK_BG: SemanticColor =
+        SemanticColor::with_slot(0x0D1C14, SemanticHue::Ok, runtime::S_OK_BG as u8);
     /// `#132A1E` — Dark green hover surface tint.
-    pub const OK_BG_HOVER: SemanticColor = SemanticColor::from_rgb_hex(0x132A1E, SemanticHue::Ok);
+    pub const OK_BG_HOVER: SemanticColor =
+        SemanticColor::with_slot(0x132A1E, SemanticHue::Ok, runtime::S_OK_BG_HOVER as u8);
 
     /// Paired [`SemanticTone`] for [`SemanticHue::Ok`].
     pub const OK: SemanticTone = SemanticTone {
@@ -230,14 +310,17 @@ pub mod semantic {
     };
 
     /// `#E0B050` — Restrained amber foreground for degraded/medium-ping/unverified/warning states.
-    pub const WARN_FG: SemanticColor = SemanticColor::from_rgb_hex(0xE0B050, SemanticHue::Warn);
+    pub const WARN_FG: SemanticColor =
+        SemanticColor::with_slot(0xE0B050, SemanticHue::Warn, runtime::S_WARN_FG as u8);
     /// `#7A5C22` — Crisp `1px` amber border for warnings and unverified badges.
-    pub const WARN_BORDER: SemanticColor = SemanticColor::from_rgb_hex(0x7A5C22, SemanticHue::Warn);
+    pub const WARN_BORDER: SemanticColor =
+        SemanticColor::with_slot(0x7A5C22, SemanticHue::Warn, runtime::S_WARN_BORDER as u8);
     /// `#1C160B` — Dark amber surface tint.
-    pub const WARN_BG: SemanticColor = SemanticColor::from_rgb_hex(0x1C160B, SemanticHue::Warn);
+    pub const WARN_BG: SemanticColor =
+        SemanticColor::with_slot(0x1C160B, SemanticHue::Warn, runtime::S_WARN_BG as u8);
     /// `#2A2010` — Dark amber hover surface tint.
     pub const WARN_BG_HOVER: SemanticColor =
-        SemanticColor::from_rgb_hex(0x2A2010, SemanticHue::Warn);
+        SemanticColor::with_slot(0x2A2010, SemanticHue::Warn, runtime::S_WARN_BG_HOVER as u8);
 
     /// Paired [`SemanticTone`] for [`SemanticHue::Warn`].
     pub const WARN: SemanticTone = SemanticTone {
@@ -248,15 +331,23 @@ pub mod semantic {
     };
 
     /// `#EB7474` — Restrained red foreground for danger actions, errors, high ping, and mute alerts.
-    pub const DANGER_FG: SemanticColor = SemanticColor::from_rgb_hex(0xEB7474, SemanticHue::Danger);
+    pub const DANGER_FG: SemanticColor =
+        SemanticColor::with_slot(0xEB7474, SemanticHue::Danger, runtime::S_DANGER_FG as u8);
     /// `#7F3232` — Crisp `1px` red border for danger buttons and error banners.
-    pub const DANGER_BORDER: SemanticColor =
-        SemanticColor::from_rgb_hex(0x7F3232, SemanticHue::Danger);
+    pub const DANGER_BORDER: SemanticColor = SemanticColor::with_slot(
+        0x7F3232,
+        SemanticHue::Danger,
+        runtime::S_DANGER_BORDER as u8,
+    );
     /// `#1C0D0D` — Dark red surface tint.
-    pub const DANGER_BG: SemanticColor = SemanticColor::from_rgb_hex(0x1C0D0D, SemanticHue::Danger);
+    pub const DANGER_BG: SemanticColor =
+        SemanticColor::with_slot(0x1C0D0D, SemanticHue::Danger, runtime::S_DANGER_BG as u8);
     /// `#2B1414` — Dark red hover surface tint.
-    pub const DANGER_BG_HOVER: SemanticColor =
-        SemanticColor::from_rgb_hex(0x2B1414, SemanticHue::Danger);
+    pub const DANGER_BG_HOVER: SemanticColor = SemanticColor::with_slot(
+        0x2B1414,
+        SemanticHue::Danger,
+        runtime::S_DANGER_BG_HOVER as u8,
+    );
 
     /// Paired [`SemanticTone`] for [`SemanticHue::Danger`].
     pub const DANGER: SemanticTone = SemanticTone {
