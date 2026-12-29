@@ -173,6 +173,33 @@ fn resolve_target_from_selection(
 }
 
 #[cfg(target_os = "windows")]
+async fn open_platform_dual_pair_capture(
+    screen_capture: &PlatformScreenCapture,
+    req_a: ScreenCaptureRequest,
+    req_b: ScreenCaptureRequest,
+    wgc_pool: &ratrix_media::windows::WgcBufferPool,
+) -> Result<(ScreenCaptureSession, ScreenCaptureSession), MediaError> {
+    let mut sess_a = open_platform_dual_slot_capture(screen_capture, req_a, wgc_pool).await?;
+    match open_platform_dual_slot_capture(screen_capture, req_b, wgc_pool).await {
+        Ok(sess_b) => Ok((sess_a, sess_b)),
+        Err(err) => {
+            let _ = sess_a.stop().await;
+            Err(err)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn open_platform_dual_pair_capture(
+    screen_capture: &PlatformScreenCapture,
+    req_a: ScreenCaptureRequest,
+    req_b: ScreenCaptureRequest,
+    _wgc_pool: &(),
+) -> Result<(ScreenCaptureSession, ScreenCaptureSession), MediaError> {
+    screen_capture.start_dual_capture(req_a, req_b).await
+}
+
+#[cfg(target_os = "windows")]
 async fn open_platform_dual_slot_capture(
     screen_capture: &PlatformScreenCapture,
     req: ScreenCaptureRequest,
@@ -443,12 +470,6 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
                 persist_restore_token: false,
                 queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
             };
-            let mut sess_a =
-                open_platform_dual_slot_capture(&self.screen_capture, req_a, &wgc_pool)
-                    .await
-                    .map_err(|err| {
-                        RtcError::Transport(format!("dual-share App A capture start failed: {err}"))
-                    })?;
 
             let (target_b, _) =
                 resolve_target_from_selection(&self.selection, dual.slot_b_target_id.as_deref());
@@ -461,17 +482,12 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
                 persist_restore_token: false,
                 queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
             };
-            let mut sess_b =
-                match open_platform_dual_slot_capture(&self.screen_capture, req_b, &wgc_pool).await
-                {
-                    Ok(sess) => sess,
-                    Err(err) => {
-                        let _ = sess_a.stop().await;
-                        return Err(RtcError::Transport(format!(
-                            "dual-share App B capture start failed: {err}"
-                        )));
-                    }
-                };
+            let (mut sess_a, mut sess_b) =
+                open_platform_dual_pair_capture(&self.screen_capture, req_a, req_b, &wgc_pool)
+                    .await
+                    .map_err(|err| {
+                        RtcError::Transport(format!("dual-share capture start failed: {err}"))
+                    })?;
 
             let slot_a_dims = sess_a.metadata().width.zip(sess_a.metadata().height);
             let slot_b_dims = sess_b.metadata().width.zip(sess_b.metadata().height);

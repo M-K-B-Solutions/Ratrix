@@ -31,13 +31,16 @@ pub struct BackfillAnchor {
 }
 
 /// Returns `true` when `event_id` looks like a real homeserver event ID usable with
-/// `/rooms/{roomId}/context/{eventId}` rather than a local optimistic or synthetic ID.
+/// `/rooms/{roomId}/context/{eventId}`, `/event/{eventId}`, or `/receipt` rather than a
+/// local optimistic ID or a synthetic `:pin` / `:call` timeline ID.
 pub fn is_server_context_event_id(event_id: &str) -> bool {
     let trimmed = event_id.trim();
     trimmed.starts_with('$')
         && trimmed.len() > 1
         && !trimmed.contains(":pin:")
+        && !trimmed.ends_with(":pin")
         && !trimmed.ends_with(":call")
+        && !trimmed.contains(":call:")
 }
 
 /// Extracts the oldest real server event anchor from a room's chronological timeline slice.
@@ -46,8 +49,10 @@ pub fn extract_backfill_anchor(items: &[TimelineEventItem]) -> BackfillAnchor {
         if !matches!(item.delivery, DeliveryState::Sent) {
             continue;
         }
-        if !matches!(item.payload, TimelinePayload::SystemPinNotice { .. })
-            && is_server_context_event_id(&item.event_id)
+        if !matches!(
+            item.payload,
+            TimelinePayload::SystemPinNotice { .. } | TimelinePayload::SystemCallNotice { .. }
+        ) && is_server_context_event_id(&item.event_id)
         {
             return BackfillAnchor {
                 oldest_event_id: Some(item.event_id.clone()),
@@ -682,8 +687,52 @@ mod tests {
         assert_eq!(anchor.oldest_timestamp_ms, Some(40));
 
         // Synthesized call notice falls back to its real `notification_event_id`.
-        let anchor_call = extract_backfill_anchor(&[optimistic, pin_notice, synth_call]);
+        let anchor_call =
+            extract_backfill_anchor(&[optimistic.clone(), pin_notice.clone(), synth_call]);
         assert_eq!(anchor_call.oldest_event_id.as_deref(), Some("$notif1"));
         assert_eq!(anchor_call.oldest_timestamp_ms, Some(30));
+
+        // Synthetic `:call` notice with no real notification_event_id (or a synthetic one) is
+        // skipped identically to `:pin` and optimistic IDs.
+        let synth_call_no_notif = TimelineEventItem {
+            event_id: "$orphan1:call".to_owned(),
+            payload: TimelinePayload::SystemCallNotice {
+                kind: CallNoticeKind::Ended,
+                caller_mxid: "@bob:matrix.org".to_owned(),
+                caller_display_name: None,
+                duration_secs: Some(42),
+                notification_event_id: None,
+            },
+            ..make_text_item("$orphan1:call", 25)
+        };
+        let synth_call_bad_notif = TimelineEventItem {
+            event_id: "$orphan2:call".to_owned(),
+            payload: TimelinePayload::SystemCallNotice {
+                kind: CallNoticeKind::Missed,
+                caller_mxid: "@bob:matrix.org".to_owned(),
+                caller_display_name: None,
+                duration_secs: None,
+                notification_event_id: Some("$orphan2:call".to_owned()),
+            },
+            ..make_text_item("$orphan2:call", 28)
+        };
+        let real_after_calls = make_text_item("$real_after_call", 50);
+        let anchor_skipped = extract_backfill_anchor(&[
+            optimistic,
+            pin_notice,
+            synth_call_no_notif,
+            synth_call_bad_notif,
+            real_after_calls,
+        ]);
+        assert_eq!(
+            anchor_skipped.oldest_event_id.as_deref(),
+            Some("$real_after_call")
+        );
+        assert!(!is_server_context_event_id("$abc123:call"));
+        assert!(!is_server_context_event_id("$abc123:call:extra"));
+        assert!(!is_server_context_event_id("$state1:pin:$target1"));
+        assert!(!is_server_context_event_id("$state1:pin"));
+        assert!(!is_server_context_event_id("local-txn-1"));
+        assert!(is_server_context_event_id("$real_server_event_id"));
     }
 }

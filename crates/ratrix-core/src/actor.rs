@@ -954,18 +954,22 @@ async fn publish_outcome<B: MatrixBackend>(
     effect_tasks: &mut JoinSet<()>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Option<bool> {
-    if outcome.state_changed
-        && !send_ui_event(
+    if outcome.state_changed {
+        let active_room =
+            (!state.active_room_id.is_empty()).then_some(state.active_room_id.as_str());
+        backend.set_active_room(active_room);
+        if !send_ui_event(
             ui_evt_tx,
             CoreEvent::StateChanged(Arc::new(state.clone())),
             shutdown_rx,
         )
         .await
-    {
-        tracing::info!(
-            "UI event receiver dropped or shutdown requested; stopping ratrix-core actor"
-        );
-        return None;
+        {
+            tracing::info!(
+                "UI event receiver dropped or shutdown requested; stopping ratrix-core actor"
+            );
+            return None;
+        }
     }
 
     for edge in outcome.edge_events {

@@ -132,7 +132,7 @@ use mime::Mime;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{watch, Notify, RwLock},
+    sync::{watch, Notify, RwLock, Semaphore},
     task::{AbortHandle, JoinHandle, JoinSet},
 };
 
@@ -187,9 +187,10 @@ use crate::{
         CallbackOutcome, CallbackParseResult, MAX_CALLBACK_REQUEST_BYTES, OAUTH_CLIENT_NAME,
     },
     pagination::{
-        compute_next_cursor, page_has_items_older_than_anchor, plan_backfill_start,
-        resolve_fallback_backfill_token, run_backfill_page_loop, BackfillAnchor, BackfillStartPlan,
-        BoundedBackPaginationCursors, RawBackfillPage, MAX_CONSECUTIVE_EMPTY_BACKFILL_PAGES,
+        compute_next_cursor, is_server_context_event_id, page_has_items_older_than_anchor,
+        plan_backfill_start, resolve_fallback_backfill_token, run_backfill_page_loop,
+        BackfillAnchor, BackfillStartPlan, BoundedBackPaginationCursors, RawBackfillPage,
+        MAX_CONSECUTIVE_EMPTY_BACKFILL_PAGES,
     },
     protocol::BackendEvent,
     session_envelope::{
@@ -335,6 +336,10 @@ const UTD_RETRY_BACKOFFS: [Duration; 3] = [
     Duration::from_secs(30),
 ];
 const UTD_RETRY_TRACKER_MAX_ENTRIES: usize = 512;
+const BACKUP_KEY_NEGATIVE_CACHE_MAX_ENTRIES: usize = 512;
+const BACKUP_KEY_FETCH_MAX_CONCURRENCY: usize = 2;
+const BACKUP_KEY_429_DEFAULT_COOLDOWN: Duration = Duration::from_secs(10);
+const BACKUP_KEY_429_MAX_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_CACHED_MEDIA_SOURCES: usize = 4096;
 const MAX_SPACE_HIERARCHY_CACHE_ENTRIES: usize = 256;
 const SQLITE_POOL_MAX_SIZE: usize = 4;
@@ -378,13 +383,340 @@ fn lock_maps(maps: &StdMutex<SdkRuntimeMaps>) -> std::sync::MutexGuard<'_, SdkRu
 /// existing account must never race or overwrite the user's server-side cross-signing identity.
 /// Cross-signing is bootstrapped explicitly (and only when absent on the server) inside
 /// `enable_recovery` / `bootstrap_cross_signing`.
+///
+/// Uses `BackupDownloadStrategy::Manual` so all Megolm key backup downloads are strictly routed
+/// through Ratrix's deduplicated, concurrency-capped (`<= 2`), negative-cached, active-room
+/// `BackupKeyFetchCoordinator` instead of firing uncontrolled concurrent HTTP bursts during sync.
 #[inline]
 fn ratrix_encryption_settings() -> EncryptionSettings {
     EncryptionSettings {
         auto_enable_cross_signing: false,
         auto_enable_backups: true,
-        backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+        backup_download_strategy: BackupDownloadStrategy::Manual,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupKeyFetchOutcome {
+    Downloaded,
+    BackupsNotEnabled,
+    NotFound,
+    CachedNotFound,
+    RateLimited(Duration),
+    TransientError,
+}
+
+fn is_backup_key_not_found_detail(is_not_found_kind: bool, detail: &str) -> bool {
+    if is_not_found_kind {
+        return true;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("m_not_found")
+        || lower.contains("no room_keys found")
+        || lower.contains("404 not found")
+}
+
+fn is_backup_key_not_found_error(err: &matrix_sdk::Error) -> bool {
+    let is_not_found_kind = matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound));
+    is_backup_key_not_found_detail(is_not_found_kind, &err.to_string())
+}
+
+fn extract_backup_rate_limit_cooldown(err: &matrix_sdk::Error) -> Option<Duration> {
+    if let Some(ErrorKind::LimitExceeded(data)) = err.client_api_error_kind() {
+        let dur = match &data.retry_after {
+            Some(matrix_sdk::ruma::api::error::RetryAfter::Delay(d)) => *d,
+            Some(matrix_sdk::ruma::api::error::RetryAfter::DateTime(ts)) => ts
+                .duration_since(SystemTime::now())
+                .unwrap_or(BACKUP_KEY_429_DEFAULT_COOLDOWN),
+            None => BACKUP_KEY_429_DEFAULT_COOLDOWN,
+        };
+        return Some(dur.clamp(Duration::from_secs(1), BACKUP_KEY_429_MAX_COOLDOWN));
+    }
+    let msg = err.to_string();
+    if msg.contains("M_LIMIT_EXCEEDED") || msg.contains("429") || msg.contains("Too Many Requests")
+    {
+        return Some(BACKUP_KEY_429_DEFAULT_COOLDOWN);
+    }
+    None
+}
+
+#[derive(Default)]
+struct BackupKeyCoordinatorState {
+    in_flight: HashMap<(String, String), watch::Sender<Option<BackupKeyFetchOutcome>>>,
+    not_found_cache: HashSet<(String, String)>,
+    not_found_order: VecDeque<(String, String)>,
+    rate_limited_until: Option<Instant>,
+}
+
+/// Session-scoped coordinator for `GET /_matrix/client/v3/room_keys/keys/{room}/{session}`.
+///
+/// Enforces:
+/// 1. Strict singleflight deduplication by `(room_id, session_id)` (zero duplicate concurrent HTTP).
+/// 2. Bounded FIFO negative cache (`<= 512` entries) for `404 NotFound` / `"No room_keys found"`,
+///    cleared on logout, 4S recovery, or manual room-key import.
+/// 3. Concurrency cap (`<= 2` simultaneous fetches) and automatic `429` cooldown pacing.
+struct BackupKeyFetchCoordinator {
+    state: Arc<StdMutex<BackupKeyCoordinatorState>>,
+    semaphore: Arc<Semaphore>,
+    max_negative_entries: usize,
+}
+
+impl Default for BackupKeyFetchCoordinator {
+    fn default() -> Self {
+        Self::new(
+            BACKUP_KEY_NEGATIVE_CACHE_MAX_ENTRIES,
+            BACKUP_KEY_FETCH_MAX_CONCURRENCY,
+        )
+    }
+}
+
+enum BackupKeyFlightSlot {
+    Leader(BackupKeyInFlightGuard),
+    Follower(watch::Receiver<Option<BackupKeyFetchOutcome>>),
+}
+
+struct BackupKeyInFlightGuard {
+    state: Arc<StdMutex<BackupKeyCoordinatorState>>,
+    key: (String, String),
+    tx: Option<watch::Sender<Option<BackupKeyFetchOutcome>>>,
+    max_negative_entries: usize,
+    registered: bool,
+}
+
+impl BackupKeyInFlightGuard {
+    fn finish(mut self, outcome: BackupKeyFetchOutcome) -> BackupKeyFetchOutcome {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.registered {
+                st.in_flight.remove(&self.key);
+                self.registered = false;
+            }
+            match outcome {
+                BackupKeyFetchOutcome::NotFound => {
+                    if !st.not_found_cache.contains(&self.key) {
+                        while st.not_found_order.len() >= self.max_negative_entries {
+                            if let Some(evicted) = st.not_found_order.pop_front() {
+                                st.not_found_cache.remove(&evicted);
+                            }
+                        }
+                        st.not_found_order.push_back(self.key.clone());
+                        st.not_found_cache.insert(self.key.clone());
+                    }
+                }
+                BackupKeyFetchOutcome::Downloaded => {
+                    if st.not_found_cache.remove(&self.key) {
+                        st.not_found_order.retain(|k| k != &self.key);
+                    }
+                }
+                BackupKeyFetchOutcome::RateLimited(dur) => {
+                    let until = Instant::now() + dur;
+                    st.rate_limited_until = Some(
+                        st.rate_limited_until
+                            .map(|prev| prev.max(until))
+                            .unwrap_or(until),
+                    );
+                }
+                BackupKeyFetchOutcome::BackupsNotEnabled
+                | BackupKeyFetchOutcome::CachedNotFound
+                | BackupKeyFetchOutcome::TransientError => {}
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+        outcome
+    }
+}
+
+impl Drop for BackupKeyInFlightGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .in_flight
+                .remove(&self.key);
+            self.registered = false;
+        }
+    }
+}
+
+impl BackupKeyFetchCoordinator {
+    fn new(max_negative_entries: usize, max_concurrency: usize) -> Self {
+        Self {
+            state: Arc::new(StdMutex::new(BackupKeyCoordinatorState::default())),
+            semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            max_negative_entries: max_negative_entries.max(1),
+        }
+    }
+
+    fn is_negatively_cached(&self, room_id: &str, session_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .not_found_cache
+            .contains(&(room_id.to_owned(), session_id.to_owned()))
+    }
+
+    fn is_rate_limited_now(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rate_limited_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_rate_limit(&self, dur: Duration) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let until = Instant::now() + dur;
+        st.rate_limited_until = Some(
+            st.rate_limited_until
+                .map(|prev| prev.max(until))
+                .unwrap_or(until),
+        );
+    }
+
+    fn clear_negative_cache(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.not_found_cache.clear();
+        st.not_found_order.clear();
+        st.rate_limited_until = None;
+    }
+
+    #[cfg(test)]
+    fn negative_cache_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .not_found_cache
+            .len()
+    }
+
+    async fn fetch_room_key<F, Fut>(
+        &self,
+        room_id: &str,
+        session_id: &str,
+        bypass_negative_cache: bool,
+        fetcher: F,
+    ) -> BackupKeyFetchOutcome
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = BackupKeyFetchOutcome>,
+    {
+        let key = (room_id.to_owned(), session_id.to_owned());
+        let slot = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !bypass_negative_cache && st.not_found_cache.contains(&key) {
+                return BackupKeyFetchOutcome::CachedNotFound;
+            }
+            if !bypass_negative_cache {
+                if let Some(until) = st.rate_limited_until {
+                    let now = Instant::now();
+                    if now < until {
+                        return BackupKeyFetchOutcome::RateLimited(
+                            until.saturating_duration_since(now),
+                        );
+                    }
+                    st.rate_limited_until = None;
+                }
+            }
+            if let Some(existing_tx) = st.in_flight.get(&key) {
+                BackupKeyFlightSlot::Follower(existing_tx.subscribe())
+            } else {
+                let (tx, _rx) = watch::channel(None);
+                st.in_flight.insert(key.clone(), tx.clone());
+                BackupKeyFlightSlot::Leader(BackupKeyInFlightGuard {
+                    state: Arc::clone(&self.state),
+                    key,
+                    tx: Some(tx),
+                    max_negative_entries: self.max_negative_entries,
+                    registered: true,
+                })
+            }
+        };
+
+        match slot {
+            BackupKeyFlightSlot::Leader(guard) => {
+                let Ok(_permit) = self.semaphore.acquire().await else {
+                    return guard.finish(BackupKeyFetchOutcome::TransientError);
+                };
+                if !bypass_negative_cache {
+                    let active_cooldown = {
+                        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        st.rate_limited_until.and_then(|until| {
+                            let now = Instant::now();
+                            (now < until).then(|| until.saturating_duration_since(now))
+                        })
+                    };
+                    if let Some(rem) = active_cooldown {
+                        return guard.finish(BackupKeyFetchOutcome::RateLimited(rem));
+                    }
+                }
+                let outcome = fetcher().await;
+                guard.finish(outcome)
+            }
+            BackupKeyFlightSlot::Follower(mut rx) => loop {
+                if let Some(outcome) = *rx.borrow() {
+                    return outcome;
+                }
+                if rx.changed().await.is_err() {
+                    return BackupKeyFetchOutcome::TransientError;
+                }
+            },
+        }
+    }
+}
+
+async fn download_backup_room_key_coordinated(
+    client: &Client,
+    coordinator: &BackupKeyFetchCoordinator,
+    room_id: &RoomId,
+    session_id: &str,
+    bypass_negative_cache: bool,
+) -> BackupKeyFetchOutcome {
+    let rid_str = room_id.to_string();
+    let sid_owned = session_id.to_owned();
+    let client = client.clone();
+    let room_id_owned = room_id.to_owned();
+    coordinator
+        .fetch_room_key(&rid_str, session_id, bypass_negative_cache, move || async move {
+            match client
+                .encryption()
+                .backups()
+                .download_room_key(&room_id_owned, &sid_owned)
+                .await
+            {
+                Ok(true) => BackupKeyFetchOutcome::Downloaded,
+                Ok(false) => BackupKeyFetchOutcome::BackupsNotEnabled,
+                Err(err) => {
+                    if let Some(cooldown) = extract_backup_rate_limit_cooldown(&err) {
+                        tracing::warn!(
+                            room_id = %room_id_owned,
+                            session_id = %sid_owned,
+                            cooldown_ms = cooldown.as_millis() as u64,
+                            "Room key backup fetch hit 429 rate limit; pacing further fetches"
+                        );
+                        BackupKeyFetchOutcome::RateLimited(cooldown)
+                    } else if is_backup_key_not_found_error(&err) {
+                        tracing::debug!(
+                            room_id = %room_id_owned,
+                            session_id = %sid_owned,
+                            "Room key not found in server backup (404); negative-caching for session"
+                        );
+                        BackupKeyFetchOutcome::NotFound
+                    } else {
+                        tracing::debug!(
+                            ?err,
+                            room_id = %room_id_owned,
+                            session_id = %sid_owned,
+                            "Room key backup fetch returned transient error"
+                        );
+                        BackupKeyFetchOutcome::TransientError
+                    }
+                }
+            }
+        })
+        .await
 }
 
 #[derive(Clone)]
@@ -791,6 +1123,8 @@ struct SdkRuntimeMaps {
     utd_events: HashMap<(String, String), CachedUtdEvent>,
     utd_order: VecDeque<(String, String)>,
     utd_retry_tracker: UtdRetryTracker,
+    backup_key_coordinator: Arc<BackupKeyFetchCoordinator>,
+    active_room_id: Arc<StdMutex<Option<String>>>,
     /// `(room_id, target_event_id, key) -> own reaction OwnedEventId`
     own_reactions: HashMap<(String, String, String), OwnedEventId>,
     /// `(room_id, reaction_event_id) -> (target_event_id, sender, key)`
@@ -838,6 +1172,11 @@ struct SdkRuntimeMaps {
 }
 
 impl SdkRuntimeMaps {
+    fn push_watcher_abort(&mut self, handle: AbortHandle) {
+        self.watcher_aborts.retain(|h| !h.is_finished());
+        self.watcher_aborts.push(handle);
+    }
+
     fn record_utd(&mut self, entry: CachedUtdEvent) {
         let key = (entry.room_id.clone(), entry.event_id.clone());
         if !self.utd_events.contains_key(&key) {
@@ -884,6 +1223,14 @@ impl SdkRuntimeMaps {
         unique
             .into_iter()
             .filter_map(|r| RoomId::parse(&r).ok())
+            .collect()
+    }
+
+    fn utds_for_room(&self, room_id: &str) -> Vec<CachedUtdEvent> {
+        self.utd_events
+            .values()
+            .filter(|ev| ev.room_id == room_id)
+            .cloned()
             .collect()
     }
 
@@ -1422,6 +1769,9 @@ pub struct MatrixSdkBackend {
     /// Currently active local RTC call room (updated by `rtc_host` / `MatrixSdkSignalling`) so
     /// startup/reconnect self-zombie sweeps never touch a call we just joined.
     active_local_call_room: Arc<StdMutex<Option<String>>>,
+    /// Currently focused UI room ID (updated by `actor.rs`) so automatic UTD backup key fetches
+    /// prioritize the active room instead of bursting across background rooms at startup.
+    active_room_id: Arc<StdMutex<Option<String>>>,
     /// Local pre-sync fallback status hydrated from prefs so initial `/sync` respects `Invisible`
     /// even before `dev.ratrix.presence` account data arrives from the homeserver.
     initial_user_status: Arc<StdMutex<SelectableUserStatus>>,
@@ -1589,26 +1939,161 @@ async fn refresh_e2ee_status_and_devices(
     snapshot
 }
 
+/// Downloads backup room keys ONLY for rooms that actually have cached UTD events (prioritizing
+/// the currently active room first), rather than blindly re-downloading keys for up to 64 already-
+/// cached encrypted rooms on every startup.
+///
+/// Called only after explicit 4S recovery or a fresh `Unverified -> Verified` transition, so it
+/// clears the session negative cache before attempting downloads and immediately stops on `429`.
 async fn download_room_keys_for_known_rooms(client: &Client, maps: &Arc<StdMutex<SdkRuntimeMaps>>) {
-    let mut download_rooms: HashSet<OwnedRoomId> =
-        lock_maps(maps).utd_room_ids().into_iter().collect();
-    for room in client.joined_rooms().into_iter().take(64) {
-        if matches!(room.encryption_state(), EncryptionState::Encrypted) {
-            download_rooms.insert(room.room_id().to_owned());
+    let (coordinator, mut download_rooms, active_room_id) = {
+        let guard = lock_maps(maps);
+        let active = guard
+            .active_room_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        (
+            Arc::clone(&guard.backup_key_coordinator),
+            guard.utd_room_ids(),
+            active,
+        )
+    };
+    coordinator.clear_negative_cache();
+    if download_rooms.is_empty() {
+        return;
+    }
+    if let Some(ref active_rid) = active_room_id {
+        if let Some(pos) = download_rooms
+            .iter()
+            .position(|rid| rid.as_str() == active_rid.as_str())
+        {
+            let active = download_rooms.remove(pos);
+            download_rooms.insert(0, active);
         }
     }
     for rid in download_rooms {
+        if coordinator.is_rate_limited_now() {
+            tracing::debug!(
+                room_id = %rid,
+                "Skipping remaining room key backup downloads while 429 cooldown is active"
+            );
+            break;
+        }
         if let Err(err) = client
             .encryption()
             .backups()
             .download_room_keys_for_room(&rid)
             .await
         {
+            if let Some(cooldown) = extract_backup_rate_limit_cooldown(&err) {
+                coordinator.record_rate_limit(cooldown);
+                tracing::warn!(
+                    room_id = %rid,
+                    cooldown_ms = cooldown.as_millis() as u64,
+                    "Room key backup download hit 429; halting batch"
+                );
+                break;
+            }
             tracing::debug!(
                 ?err,
                 room_id = %rid,
                 "Room key backup download finished with non-fatal status"
             );
+        }
+    }
+}
+
+/// Fetches missing Megolm backup keys for cached UTD events in a single room (typically the newly
+/// selected active room), strictly deduplicated by `(room_id, session_id)` and paced to `<= 2`
+/// concurrent requests via [`BackupKeyFetchCoordinator`].
+async fn hydrate_room_utd_backup_keys(
+    client: Client,
+    maps: Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: flume::Sender<BackendEvent>,
+    room_id: String,
+) {
+    let Ok(parsed_rid) = RoomId::parse(&room_id) else {
+        return;
+    };
+    let Some(room) = client.get_room(&parsed_rid) else {
+        return;
+    };
+    let (coordinator, sessions_to_fetch) = {
+        let mut guard = lock_maps(&maps);
+        let coordinator = Arc::clone(&guard.backup_key_coordinator);
+        if coordinator.is_rate_limited_now() {
+            return;
+        }
+        let now = Instant::now();
+        let utds = guard.utds_for_room(&room_id);
+        let mut seen = HashSet::new();
+        let mut sessions = Vec::new();
+        for utd in utds {
+            let Some(sid) = utd.session_id else {
+                continue;
+            };
+            if !seen.insert(sid.clone()) || coordinator.is_negatively_cached(&room_id, &sid) {
+                continue;
+            }
+            let retry_key = (room_id.clone(), sid.clone());
+            if guard.utd_retry_tracker.can_attempt(&retry_key, now)
+                && guard
+                    .utd_retry_tracker
+                    .record_attempt(retry_key, now)
+                    .is_some()
+            {
+                sessions.push(sid);
+            }
+        }
+        (coordinator, sessions)
+    };
+    if sessions_to_fetch.is_empty() {
+        return;
+    }
+    let is_encrypted = matches!(room.encryption_state(), EncryptionState::Encrypted);
+    for sid in sessions_to_fetch {
+        if evt_tx.is_disconnected() || coordinator.is_rate_limited_now() {
+            break;
+        }
+        let outcome =
+            download_backup_room_key_coordinated(&client, &coordinator, &parsed_rid, &sid, false)
+                .await;
+        match outcome {
+            BackupKeyFetchOutcome::Downloaded => {
+                let candidates = lock_maps(&maps).take_utds_for_session(&room_id, &sid);
+                for utd in candidates {
+                    if let Ok(tl_ev) = room.decrypt_event(&utd.raw, None).await {
+                        if dispatch_decrypted_timeline_event(
+                            &client,
+                            &room_id,
+                            &tl_ev,
+                            is_encrypted,
+                            &maps,
+                            &evt_tx,
+                        )
+                        .await
+                        {
+                            let mut guard = lock_maps(&maps);
+                            guard
+                                .utd_retry_tracker
+                                .record_success(&(room_id.clone(), sid.clone()));
+                            guard
+                                .utd_retry_tracker
+                                .record_success(&(room_id.clone(), utd.event_id.clone()));
+                        } else {
+                            lock_maps(&maps).record_utd(utd);
+                        }
+                    } else {
+                        lock_maps(&maps).record_utd(utd);
+                    }
+                }
+            }
+            BackupKeyFetchOutcome::RateLimited(_) => break,
+            BackupKeyFetchOutcome::BackupsNotEnabled => break,
+            BackupKeyFetchOutcome::NotFound
+            | BackupKeyFetchOutcome::CachedNotFound
+            | BackupKeyFetchOutcome::TransientError => {}
         }
     }
 }
@@ -2066,6 +2551,22 @@ where
     }
 }
 
+/// Returns `true` only when the device actually transitions INTO `Verified` from an unverified
+/// or unknown prior state (NOT on initial startup hydration of an already-verified session).
+#[inline]
+fn should_download_room_keys_on_verification_transition(
+    prev_state: Option<VerificationState>,
+    next_state: VerificationState,
+) -> bool {
+    matches!(
+        (prev_state, next_state),
+        (
+            Some(VerificationState::Unverified | VerificationState::Unknown),
+            VerificationState::Verified
+        )
+    )
+}
+
 fn spawn_verification_state_watcher(
     client: Client,
     maps: Arc<StdMutex<SdkRuntimeMaps>>,
@@ -2073,7 +2574,11 @@ fn spawn_verification_state_watcher(
 ) -> AbortHandle {
     tokio::spawn(async move {
         let subscriber = client.encryption().verification_state();
+        let mut prev_observed: Option<VerificationState> = None;
         drive_verification_state_stream(subscriber, |ver_state| {
+            let should_download =
+                should_download_room_keys_on_verification_transition(prev_observed, ver_state);
+            prev_observed = Some(ver_state);
             let client = client.clone();
             let maps = Arc::clone(&maps);
             let evt_tx = evt_tx.clone();
@@ -2092,7 +2597,9 @@ fn spawn_verification_state_watcher(
                 emit_recovery_status_snapshot(&client, &evt_tx, None, None).await;
                 if matches!(ver_state, VerificationState::Verified) {
                     spawn_account_devices_refresh(client.clone(), evt_tx.clone());
-                    download_room_keys_for_known_rooms(&client, &maps).await;
+                    if should_download {
+                        download_room_keys_for_known_rooms(&client, &maps).await;
+                    }
                 }
                 !evt_tx.is_disconnected()
             }
@@ -2193,7 +2700,10 @@ impl MatrixSdkBackend {
             .await
             .is_some_and(|st| st.is_complete());
 
-        let maps = Arc::new(StdMutex::new(SdkRuntimeMaps::default()));
+        let maps = Arc::new(StdMutex::new(SdkRuntimeMaps {
+            active_room_id: Arc::clone(&self.active_room_id),
+            ..SdkRuntimeMaps::default()
+        }));
         register_client_handlers(&client, &maps, &evt_tx);
 
         // Warm own display name into `display_name_cache` without blocking session setup.
@@ -2982,11 +3492,18 @@ impl MatrixBackend for MatrixSdkBackend {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        *self
+            .active_room_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         let prev = {
             let mut guard = self.active.write().await;
             guard.take()
         };
         if let Some(mut active) = prev {
+            lock_maps(&active.maps)
+                .backup_key_coordinator
+                .clear_negative_cache();
             {
                 let mut pg = active
                     .persistence_guard
@@ -3022,6 +3539,10 @@ impl MatrixBackend for MatrixSdkBackend {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        *self
+            .active_room_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         self.stop_existing_session().await;
         Ok(())
     }
@@ -7088,6 +7609,11 @@ impl MatrixBackend for MatrixSdkBackend {
     async fn pin_message(&self, room_id: &str, event_id: &str) -> Result<(), BackendError> {
         let room_id_owned = room_id.trim().to_owned();
         let event_id_owned = event_id.trim().to_owned();
+        if !is_server_context_event_id(&event_id_owned) {
+            return Err(BackendError::InvalidInput(format!(
+                "cannot pin synthetic or local event_id `{event_id_owned}`"
+            )));
+        }
         self.with_client(|client, _maps, _evt_tx, _hs| async move {
             let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
                 BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
@@ -7110,6 +7636,11 @@ impl MatrixBackend for MatrixSdkBackend {
     async fn unpin_message(&self, room_id: &str, event_id: &str) -> Result<(), BackendError> {
         let room_id_owned = room_id.trim().to_owned();
         let event_id_owned = event_id.trim().to_owned();
+        if !is_server_context_event_id(&event_id_owned) {
+            return Err(BackendError::InvalidInput(format!(
+                "cannot unpin synthetic or local event_id `{event_id_owned}`"
+            )));
+        }
         self.with_client(|client, _maps, _evt_tx, _hs| async move {
             let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
                 BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
@@ -7443,6 +7974,11 @@ impl MatrixBackend for MatrixSdkBackend {
     ) -> Result<bool, BackendError> {
         let rid_str = room_id.trim().to_owned();
         let eid_str = event_id.trim().to_owned();
+        if !is_server_context_event_id(&eid_str) {
+            return Err(BackendError::InvalidInput(format!(
+                "cannot retry decryption on synthetic or local event_id `{eid_str}`"
+            )));
+        }
         let rid = RoomId::parse(&rid_str)
             .map_err(|e| BackendError::InvalidInput(format!("invalid room_id `{rid_str}`: {e}")))?;
         let eid = EventId::parse(&eid_str).map_err(|e| {
@@ -7454,20 +7990,28 @@ impl MatrixBackend for MatrixSdkBackend {
                 .get_room(&rid)
                 .ok_or_else(|| BackendError::RoomNotFound(rid_str.clone()))?;
             let is_encrypted = matches!(room.encryption_state(), EncryptionState::Encrypted);
-            let cached_utd = lock_maps(&maps).get_utd(&rid_str, &eid_str);
+            let (cached_utd, coordinator) = {
+                let guard = lock_maps(&maps);
+                (
+                    guard.get_utd(&rid_str, &eid_str),
+                    Arc::clone(&guard.backup_key_coordinator),
+                )
+            };
 
             if let Some(ref sid) = cached_utd.as_ref().and_then(|u| u.session_id.clone()) {
-                let _ = client
-                    .encryption()
-                    .backups()
-                    .download_room_key(&rid, sid)
+                let _ = download_backup_room_key_coordinated(&client, &coordinator, &rid, sid, true)
                     .await;
-            } else {
-                let _ = client
+            } else if !coordinator.is_rate_limited_now() {
+                if let Err(err) = client
                     .encryption()
                     .backups()
                     .download_room_keys_for_room(&rid)
-                    .await;
+                    .await
+                {
+                    if let Some(cooldown) = extract_backup_rate_limit_cooldown(&err) {
+                        coordinator.record_rate_limit(cooldown);
+                    }
+                }
             }
 
             if let Some(ref utd) = cached_utd {
@@ -7538,11 +8082,14 @@ impl MatrixBackend for MatrixSdkBackend {
                     .and_then(|u| u.session_id.as_ref())
                     != Some(sid)
                 {
-                    let _ = client
-                        .encryption()
-                        .backups()
-                        .download_room_key(&rid, sid)
-                        .await;
+                    let _ = download_backup_room_key_coordinated(
+                        &client,
+                        &coordinator,
+                        &rid,
+                        sid,
+                        true,
+                    )
+                    .await;
                     if let Ok(raw_enc) = serde_json::from_str::<Raw<OriginalSyncRoomEncryptedEvent>>(
                         fetched.raw().json().get(),
                     ) {
@@ -7810,6 +8357,11 @@ impl MatrixBackend for MatrixSdkBackend {
         let src_id = source_room_id.to_owned();
         let ev_id = event_id.to_owned();
         let dst_id = target_room_id.to_owned();
+        if !is_server_context_event_id(&ev_id) {
+            return Err(BackendError::InvalidInput(format!(
+                "cannot forward synthetic or local event_id `{ev_id}`"
+            )));
+        }
 
         self.with_client(|client, _maps, _evt_tx, _hs| async move {
             let parsed_src = RoomId::parse(&src_id).map_err(|e| {
@@ -8241,15 +8793,63 @@ impl MatrixBackend for MatrixSdkBackend {
     ) -> Result<(u64, u64), BackendError> {
         validate_room_key_import_request(&path, &passphrase).map_err(BackendError::InvalidInput)?;
 
-        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+        self.with_client(|client, maps, _evt_tx, _hs| async move {
             let res = client
                 .encryption()
                 .import_room_keys(path, passphrase.expose())
                 .await
                 .map_err(|e| BackendError::Store(format!("Failed to import room keys: {e}")))?;
+            lock_maps(&maps)
+                .backup_key_coordinator
+                .clear_negative_cache();
             Ok((res.imported_count as u64, res.total_count as u64))
         })
         .await
+    }
+
+    fn set_active_room(&self, room_id: Option<&str>) {
+        let next = room_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let changed = {
+            let mut guard = self
+                .active_room_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if *guard == next {
+                false
+            } else {
+                *guard = next.clone();
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        let Some(target_room_id) = next else {
+            return;
+        };
+        let active = Arc::clone(&self.active);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let active_for_spawn = Arc::clone(&active);
+            handle.spawn(async move {
+                let session_parts = {
+                    let guard = active_for_spawn.read().await;
+                    guard
+                        .as_ref()
+                        .map(|s| (s.client.clone(), Arc::clone(&s.maps), s.evt_tx.clone()))
+                };
+                if let Some((client, maps, evt_tx)) = session_parts {
+                    let maps_abort = Arc::clone(&maps);
+                    let abort = tokio::spawn(async move {
+                        hydrate_room_utd_backup_keys(client, maps, evt_tx, target_room_id).await;
+                    })
+                    .abort_handle();
+                    lock_maps(&maps_abort).push_watcher_abort(abort);
+                }
+            });
+        }
     }
 }
 
@@ -8326,11 +8926,15 @@ async fn resolve_room_backfill_token(
     anchor: &BackfillAnchor,
 ) -> crate::pagination::ResolvedBackfillToken {
     let context_prev_batch = if let Some(ref oldest_eid_str) = anchor.oldest_event_id {
-        if let Ok(parsed_eid) = EventId::parse(oldest_eid_str) {
-            room.event_with_context(&parsed_eid, true, UInt::from(0u32), None)
-                .await
-                .ok()
-                .and_then(|ctx| ctx.prev_batch_token)
+        if is_server_context_event_id(oldest_eid_str) {
+            if let Ok(parsed_eid) = EventId::parse(oldest_eid_str) {
+                room.event_with_context(&parsed_eid, true, UInt::from(0u32), None)
+                    .await
+                    .ok()
+                    .and_then(|ctx| ctx.prev_batch_token)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -8731,10 +9335,14 @@ impl MatrixSdkBackend {
                 .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
 
             let explicit_event_id: Option<OwnedEventId> = match event_id_owned {
-                Some(raw) => Some(EventId::parse(&raw).map_err(|e| {
-                    BackendError::InvalidInput(format!("invalid event_id `{raw}`: {e}"))
-                })?),
-                None => None,
+                Some(raw) if is_server_context_event_id(&raw) => {
+                    Some(EventId::parse(&raw).map_err(|e| {
+                        BackendError::InvalidInput(format!("invalid event_id `{raw}`: {e}"))
+                    })?)
+                }
+                // Synthetic IDs (`$...:call`, `$...:pin:...`) or optimistic local IDs are never
+                // valid homeserver receipt targets; fall back to `room.latest_event()`.
+                Some(_) | None => None,
             };
             let latest_event_id = if explicit_event_id.is_none() {
                 room.latest_event().event_id()
@@ -9333,32 +9941,51 @@ fn register_client_handlers(
                             })
                             .await;
 
-                        let retry_key = (
-                            room_id.clone(),
-                            session_id.clone().unwrap_or_else(|| event_id.clone()),
-                        );
-                        let should_retry = {
+                        // Only trigger an immediate backup key lookup for the currently active room
+                        // so initial Sliding Sync never fires a 429-inducing burst across every
+                        // background room. Background UTDs stay queued in `maps.utd_events` and
+                        // hydrate on demand when the user selects that room.
+                        let fetch_plan = if let Some(ref sid) = session_id {
                             let mut guard = lock_maps(&maps);
+                            let is_active_room = guard
+                                .active_room_id
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_deref()
+                                == Some(room_id.as_str());
+                            let coordinator = Arc::clone(&guard.backup_key_coordinator);
+                            let retry_key = (room_id.clone(), sid.clone());
                             let now = Instant::now();
-                            if guard.utd_retry_tracker.can_attempt(&retry_key, now) {
-                                guard
+                            if is_active_room
+                                && !coordinator.is_negatively_cached(&room_id, sid)
+                                && !coordinator.is_rate_limited_now()
+                                && guard.utd_retry_tracker.can_attempt(&retry_key, now)
+                                && guard
                                     .utd_retry_tracker
                                     .record_attempt(retry_key.clone(), now)
                                     .is_some()
+                            {
+                                Some((coordinator, sid.clone(), retry_key))
                             } else {
-                                false
+                                None
                             }
+                        } else {
+                            None
                         };
-                        if should_retry {
+                        if let Some((coordinator, sid, retry_key)) = fetch_plan {
                             let maps_bg = Arc::clone(&maps);
                             let evt_tx_bg = evt_tx.clone();
-                            tokio::spawn(async move {
-                                if let Some(ref sid) = session_id {
-                                    let _ = client
-                                        .encryption()
-                                        .backups()
-                                        .download_room_key(room.room_id(), sid)
-                                        .await;
+                            let abort = tokio::spawn(async move {
+                                let outcome = download_backup_room_key_coordinated(
+                                    &client,
+                                    &coordinator,
+                                    room.room_id(),
+                                    &sid,
+                                    false,
+                                )
+                                .await;
+                                if outcome != BackupKeyFetchOutcome::Downloaded {
+                                    return;
                                 }
                                 let is_encrypted =
                                     matches!(room.encryption_state(), EncryptionState::Encrypted);
@@ -9378,7 +10005,9 @@ fn register_client_handlers(
                                         guard.utd_retry_tracker.record_success(&retry_key);
                                     }
                                 }
-                            });
+                            })
+                            .abort_handle();
+                            lock_maps(&maps).push_watcher_abort(abort);
                         }
                     }
                 }
@@ -10360,7 +10989,7 @@ fn spawn_background_sync(
 
         emit_encryption_status(&client, &evt_tx).await;
 
-        let Some(mode) = discover_sync_transport_mode(
+        let Some((mode, supported_versions)) = discover_sync_transport_mode(
             &client,
             &evt_tx,
             &mut shutdown_rx,
@@ -10372,20 +11001,27 @@ fn spawn_background_sync(
             return;
         };
 
-        // Apply best-effort presence once `/_matrix/client/versions` has cached MSC3026 support.
+        // Apply best-effort presence asynchronously once `/_matrix/client/versions` has cached
+        // MSC3026 support so `/presence` PUT latency never delays initial Sliding Sync startup.
         {
             let status_now = *current_status.lock().unwrap_or_else(|p| p.into_inner());
             let busy_supported = msc3026_busy_supported
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .unwrap_or(false);
-            apply_matrix_presence_best_effort(
-                &client,
-                status_now,
-                busy_supported,
-                &presence_api_disabled,
-            )
-            .await;
+            let client_presence = client.clone();
+            let presence_disabled = Arc::clone(&presence_api_disabled);
+            let abort = tokio::spawn(async move {
+                apply_matrix_presence_best_effort(
+                    &client_presence,
+                    status_now,
+                    busy_supported,
+                    &presence_disabled,
+                )
+                .await;
+            })
+            .abort_handle();
+            lock_maps(&maps).watcher_aborts.push(abort);
         }
 
         // Never mix MSC4186 Sliding Sync and `/sync` v2 on the same session/store:
@@ -10400,6 +11036,7 @@ fn spawn_background_sync(
                     &evt_tx,
                     &mut shutdown_rx,
                     &active_local_call_room,
+                    &supported_versions,
                 )
                 .await;
             }
@@ -10426,7 +11063,7 @@ async fn discover_sync_transport_mode(
     shutdown_rx: &mut watch::Receiver<bool>,
     msc4140_supported: &Arc<StdMutex<Option<bool>>>,
     msc3026_busy_supported: &Arc<StdMutex<Option<bool>>>,
-) -> Option<SyncTransportMode> {
+) -> Option<(SyncTransportMode, SupportedVersions)> {
     let mut consecutive_errors: u32 = 0;
     loop {
         if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
@@ -10455,7 +11092,8 @@ async fn discover_sync_transport_mode(
                     msc3026_busy_supported = msc3026_busy,
                     "Discovered homeserver capabilities from /_matrix/client/versions"
                 );
-                return Some(select_sync_transport_mode(&supported));
+                let mode = select_sync_transport_mode(&supported);
+                return Some((mode, supported));
             }
             Err(err) => {
                 consecutive_errors = consecutive_errors.saturating_add(1);
@@ -10489,6 +11127,7 @@ async fn run_native_sliding_sync_loop(
     evt_tx: &flume::Sender<BackendEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
     active_local_call_room: &Arc<StdMutex<Option<String>>>,
+    supported_versions: &SupportedVersions,
 ) {
     let mut build_errors: u32 = 0;
     let sliding_sync = loop {
@@ -10503,7 +11142,7 @@ async fn run_native_sliding_sync_loop(
                 }
                 continue;
             }
-            res = build_native_sliding_sync(client) => res,
+            res = build_native_sliding_sync(client, supported_versions) => res,
         };
         match build_res {
             Ok(ss) => break ss,
@@ -10611,24 +11250,40 @@ async fn run_native_sliding_sync_loop(
                         } else {
                             None
                         };
-                        if self_zombie_sweep_pending {
-                            if let Some(hydrated) = hydrated_call_members.as_ref() {
-                                self_zombie_sweep_pending = false;
-                                sweep_stale_self_call_members(
-                                    client,
-                                    maps,
-                                    evt_tx,
-                                    hydrated,
-                                    active_local_call_room,
-                                    shutdown_rx,
-                                )
-                                .await;
-                            }
-                        }
                         if !first_sync_logged {
                             first_sync_logged = true;
                             tracing::info!("Initial Matrix sync topology ready");
-                            emit_initial_room_notification_modes(client, evt_tx).await;
+                            let client_notif = client.clone();
+                            let evt_tx_notif = evt_tx.clone();
+                            let abort = tokio::spawn(async move {
+                                emit_initial_room_notification_modes(&client_notif, &evt_tx_notif)
+                                    .await;
+                            })
+                            .abort_handle();
+                            lock_maps(maps).watcher_aborts.push(abort);
+                        }
+                        if self_zombie_sweep_pending {
+                            if let Some(hydrated) = hydrated_call_members {
+                                self_zombie_sweep_pending = false;
+                                let client_sweep = client.clone();
+                                let maps_sweep = Arc::clone(maps);
+                                let evt_tx_sweep = evt_tx.clone();
+                                let active_call_sweep = Arc::clone(active_local_call_room);
+                                let shutdown_sweep = shutdown_rx.clone();
+                                let abort = tokio::spawn(async move {
+                                    sweep_stale_self_call_members(
+                                        &client_sweep,
+                                        &maps_sweep,
+                                        &evt_tx_sweep,
+                                        &hydrated,
+                                        &active_call_sweep,
+                                        &shutdown_sweep,
+                                    )
+                                    .await;
+                                })
+                                .abort_handle();
+                                lock_maps(maps).watcher_aborts.push(abort);
+                            }
                         }
                         let has_updates = !summary.rooms.is_empty() || !summary.lists.is_empty();
                         if should_emit_keepalive_snapshots(initial_snapshots_emitted, has_updates) {
@@ -10815,24 +11470,39 @@ async fn run_legacy_sync_v2_loop(
                 } else {
                     None
                 };
-                if self_zombie_sweep_pending {
-                    if let Some(hydrated) = hydrated_call_members.as_ref() {
-                        self_zombie_sweep_pending = false;
-                        sweep_stale_self_call_members(
-                            client,
-                            maps,
-                            evt_tx,
-                            hydrated,
-                            active_local_call_room,
-                            shutdown_rx,
-                        )
-                        .await;
-                    }
-                }
                 if !first_sync_logged {
                     first_sync_logged = true;
                     tracing::info!("Initial Matrix sync topology ready");
-                    emit_initial_room_notification_modes(client, evt_tx).await;
+                    let client_notif = client.clone();
+                    let evt_tx_notif = evt_tx.clone();
+                    let abort = tokio::spawn(async move {
+                        emit_initial_room_notification_modes(&client_notif, &evt_tx_notif).await;
+                    })
+                    .abort_handle();
+                    lock_maps(maps).watcher_aborts.push(abort);
+                }
+                if self_zombie_sweep_pending {
+                    if let Some(hydrated) = hydrated_call_members {
+                        self_zombie_sweep_pending = false;
+                        let client_sweep = client.clone();
+                        let maps_sweep = Arc::clone(maps);
+                        let evt_tx_sweep = evt_tx.clone();
+                        let active_call_sweep = Arc::clone(active_local_call_room);
+                        let shutdown_sweep = shutdown_rx.clone();
+                        let abort = tokio::spawn(async move {
+                            sweep_stale_self_call_members(
+                                &client_sweep,
+                                &maps_sweep,
+                                &evt_tx_sweep,
+                                &hydrated,
+                                &active_call_sweep,
+                                &shutdown_sweep,
+                            )
+                            .await;
+                        })
+                        .abort_handle();
+                        lock_maps(maps).watcher_aborts.push(abort);
+                    }
                 }
                 let has_updates =
                     legacy_sync_has_updates(resp.rooms.is_empty(), resp.account_data.is_empty());
@@ -10946,6 +11616,7 @@ fn build_native_sliding_sync_required_state() -> Vec<(StateEventType, String)> {
 
 async fn build_native_sliding_sync(
     client: &Client,
+    supported: &SupportedVersions,
 ) -> Result<matrix_sdk::SlidingSync, matrix_sdk::Error> {
     let list = SlidingSyncList::builder("all_rooms")
         .sync_mode(SlidingSyncMode::new_growing(20))
@@ -10958,9 +11629,8 @@ async fn build_native_sliding_sync(
     let mut receipts = sliding_sync_v5::request::Receipts::default();
     receipts.enabled = Some(true);
 
-    let supported = client.supported_versions().await?;
     let version = SlidingSyncVersionBuilder::Discover
-        .build(Some(&supported))
+        .build(Some(supported))
         .unwrap_or(SlidingSyncVersion::Unstable);
 
     client
@@ -18700,5 +19370,171 @@ mod tests {
             .expect("import room keys");
         assert_eq!(imported.imported_count, 0);
         assert_eq!(imported.total_count, 0);
+    }
+
+    #[tokio::test]
+    async fn backup_key_coordinator_deduplicates_in_flight_negative_caches_404_and_clears_on_recovery(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let coordinator = Arc::new(BackupKeyFetchCoordinator::new(3, 2));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        // 1. Concurrent callers for the exact same (room_id, session_id) execute ONLY 1 fetch.
+        let mut tasks = Vec::new();
+        for _ in 0..5 {
+            let coord = Arc::clone(&coordinator);
+            let calls_c = Arc::clone(&calls);
+            let gate_c = Arc::clone(&gate);
+            tasks.push(tokio::spawn(async move {
+                coord
+                    .fetch_room_key(
+                        "!room:matrix.org",
+                        "sess_missing",
+                        false,
+                        move || async move {
+                            calls_c.fetch_add(1, Ordering::SeqCst);
+                            gate_c.notified().await;
+                            BackupKeyFetchOutcome::NotFound
+                        },
+                    )
+                    .await
+            }));
+        }
+        // Wait briefly for all 5 tasks to join singleflight on the same key.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        gate.notify_waiters();
+
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), BackupKeyFetchOutcome::NotFound);
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "identical concurrent (room_id, session_id) lookups must singleflight to 1 HTTP request"
+        );
+        assert!(coordinator.is_negatively_cached("!room:matrix.org", "sess_missing"));
+
+        // 2. Subsequent automatic lookup hits negative cache with ZERO HTTP calls.
+        let calls_before = calls.load(Ordering::SeqCst);
+        let cached_out = coordinator
+            .fetch_room_key("!room:matrix.org", "sess_missing", false, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                BackupKeyFetchOutcome::Downloaded
+            })
+            .await;
+        assert_eq!(cached_out, BackupKeyFetchOutcome::CachedNotFound);
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+
+        // 3. Clearing negative cache (logout / 4S recovery / manual import) allows fresh fetch.
+        coordinator.clear_negative_cache();
+        assert!(!coordinator.is_negatively_cached("!room:matrix.org", "sess_missing"));
+        let retry_out = coordinator
+            .fetch_room_key("!room:matrix.org", "sess_missing", false, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                BackupKeyFetchOutcome::Downloaded
+            })
+            .await;
+        assert_eq!(retry_out, BackupKeyFetchOutcome::Downloaded);
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+
+        // 4. Bounded negative cache evicts oldest entry beyond max capacity (3).
+        for idx in 0..4 {
+            let sid = format!("missing_{idx}");
+            let out = coordinator
+                .fetch_room_key("!room:matrix.org", &sid, false, || async {
+                    BackupKeyFetchOutcome::NotFound
+                })
+                .await;
+            assert_eq!(out, BackupKeyFetchOutcome::NotFound);
+        }
+        assert_eq!(coordinator.negative_cache_len(), 3);
+        assert!(!coordinator.is_negatively_cached("!room:matrix.org", "missing_0"));
+        assert!(coordinator.is_negatively_cached("!room:matrix.org", "missing_3"));
+
+        // 5. 429 cooldown blocks subsequent automatic fetches until cleared.
+        let rl_out = coordinator
+            .fetch_room_key("!room:matrix.org", "sess_rl", false, || async {
+                BackupKeyFetchOutcome::RateLimited(Duration::from_secs(10))
+            })
+            .await;
+        assert!(matches!(rl_out, BackupKeyFetchOutcome::RateLimited(_)));
+        assert!(coordinator.is_rate_limited_now());
+        let blocked = coordinator
+            .fetch_room_key("!room:matrix.org", "sess_other", false, || async {
+                panic!("rate-limited coordinator must not fire another background HTTP fetch");
+            })
+            .await;
+        assert!(matches!(blocked, BackupKeyFetchOutcome::RateLimited(_)));
+
+        // 6. Startup verification hydration (None -> Verified) must NOT trigger bulk room-key downloads;
+        //    only an actual transition Unverified/Unknown -> Verified does.
+        assert!(!should_download_room_keys_on_verification_transition(
+            None,
+            VerificationState::Verified
+        ));
+        assert!(should_download_room_keys_on_verification_transition(
+            Some(VerificationState::Unverified),
+            VerificationState::Verified
+        ));
+        assert!(should_download_room_keys_on_verification_transition(
+            Some(VerificationState::Unknown),
+            VerificationState::Verified
+        ));
+        assert!(!should_download_room_keys_on_verification_transition(
+            Some(VerificationState::Verified),
+            VerificationState::Verified
+        ));
+
+        // 7. Encryption settings use Manual strategy so SDK never bypasses our coordinator.
+        assert_eq!(
+            ratrix_encryption_settings().backup_download_strategy,
+            BackupDownloadStrategy::Manual
+        );
+
+        // 8. 404 detail detection recognizes both ErrorKind::NotFound and "No room_keys found".
+        assert!(is_backup_key_not_found_detail(true, "any"));
+        assert!(is_backup_key_not_found_detail(
+            false,
+            "M_NOT_FOUND: No room_keys found"
+        ));
+        assert!(!is_backup_key_not_found_detail(false, "502 Bad Gateway"));
+    }
+
+    #[tokio::test]
+    async fn sdk_event_lookup_guards_reject_synthetic_call_and_pin_event_ids() {
+        let backend = MatrixSdkBackend::new();
+
+        for synthetic in [
+            "$evt123:call",
+            "$evt123:call:extra",
+            "$st:pin:$t",
+            "local-txn-1",
+        ] {
+            let err_retry = backend
+                .retry_message_decryption("!room:matrix.org", synthetic)
+                .await
+                .expect_err("retry_message_decryption must reject synthetic ID");
+            assert!(matches!(err_retry, BackendError::InvalidInput(_)));
+
+            let err_fwd = backend
+                .forward_message("!room:matrix.org", synthetic, "!dst:matrix.org")
+                .await
+                .expect_err("forward_message must reject synthetic ID");
+            assert!(matches!(err_fwd, BackendError::InvalidInput(_)));
+
+            let err_pin = backend
+                .pin_message("!room:matrix.org", synthetic)
+                .await
+                .expect_err("pin_message must reject synthetic ID");
+            assert!(matches!(err_pin, BackendError::InvalidInput(_)));
+
+            let err_unpin = backend
+                .unpin_message("!room:matrix.org", synthetic)
+                .await
+                .expect_err("unpin_message must reject synthetic ID");
+            assert!(matches!(err_unpin, BackendError::InvalidInput(_)));
+        }
     }
 }

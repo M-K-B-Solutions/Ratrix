@@ -13,7 +13,7 @@ use std::{
     pin::Pin,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, Once,
     },
     thread::{self, JoinHandle},
@@ -54,11 +54,15 @@ use crate::{
     },
     capture_fps_gate::CaptureFpsGate,
     channel::{frame_channel, FrameSender},
+    dual_compositor::DualShareSlot,
     error::MediaError,
     frame::{FrameBufferRecycler, PixelFormat, RawVideoFrame},
     linux::{
         hotkeys::LinuxDisplaySession,
-        portal::open_screencast_portal,
+        portal::{
+            open_screencast_portal, plan_dual_portal_streams, request_screencast_portal_multi,
+            DualPortalStreamPlan, PortalScreenCastLease, PortalScreenCastStream,
+        },
         x11_capture::{enumerate_x11_targets, is_x11_capture_target, start_x11_capture},
     },
     screenshare_audio::{
@@ -83,10 +87,36 @@ pub fn ensure_pipewire_init() {
 }
 
 const PW_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const PW_VIDEO_READY_TIMEOUT: Duration = Duration::from_millis(800);
 
 enum PwControl {
     Stop,
+    DetachSlot(DualShareSlot),
     UpdateAudioFilter(ScreenshareAudioFilter),
+}
+
+/// Builds PipeWire stream properties for screen video capture.
+///
+/// NEVER sets `PW_KEY_TARGET_OBJECT` (`target.object`) to a raw XDG ScreenCast portal `node_id`
+/// (global ID): PipeWire 1.6 / WirePlumber expects `object.serial` or `node.name` in
+/// `target.object` and rejects raw global IDs with `StreamState::Error("no target node available")`.
+/// Portal video streams connect exclusively via `stream.connect(Direction::Input, Some(node_id), ...)`,
+/// passing `target_object_serial = None` here unless a genuine `object.serial` string is resolved.
+pub(crate) fn build_video_stream_properties(
+    target_object_serial: Option<&str>,
+) -> pw::properties::PropertiesBox {
+    let mut props = properties! {
+        *pw::keys::MEDIA_TYPE => "Video",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Screen",
+    };
+    if let Some(serial) = target_object_serial
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        props.insert(*pw::keys::TARGET_OBJECT, serial);
+    }
+    props
 }
 
 fn send_pw_stop_once(
@@ -254,6 +284,92 @@ impl Drop for PipeWireSessionController {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxScreenCapture;
 
+impl LinuxScreenCapture {
+    /// Starts a Dual-App capture pair on Linux.
+    ///
+    /// - **X11 targets**: opens two independent X11 SHM/XComposite capture sessions.
+    /// - **Wayland portal**: calls `request_screencast_portal_multi` (`multiple: true`) so KDE /
+    ///   Wayland presents ONE picker dialog.
+    ///   - If the portal returns `>= 2` streams, Stream 0 -> Slot A and Stream 1 -> Slot B are
+    ///     attached over that single shared portal PipeWire FD (keeping the portal session alive
+    ///     until both slots stop, while allowing independent single-slot replacement without
+    ///     interrupting the other slot).
+    ///   - If the user checked only `1` stream (or the compositor ignored `multiple: true`),
+    ///     Stream 0 attaches to Slot A and a second single-source picker opens ONLY for Slot B;
+    ///     if Slot B is cancelled or fails, Slot A is cleanly torn down with zero leaked nodes.
+    pub async fn start_dual_capture(
+        &self,
+        req_a: ScreenCaptureRequest,
+        req_b: ScreenCaptureRequest,
+    ) -> Result<(ScreenCaptureSession, ScreenCaptureSession), MediaError> {
+        if is_x11_capture_target(&req_a.target) || is_x11_capture_target(&req_b.target) {
+            let mut sess_a = self.start_capture(req_a).await?;
+            match self.start_capture(req_b).await {
+                Ok(sess_b) => return Ok((sess_a, sess_b)),
+                Err(err) => {
+                    let _ = sess_a.stop().await;
+                    return Err(err);
+                }
+            }
+        }
+
+        let lease = request_screencast_portal_multi(&req_a).await?;
+        let plan = match plan_dual_portal_streams(&lease.streams) {
+            Ok(plan) => plan,
+            Err(err) => {
+                close_portal_session_bounded(lease.session, "dual_portal_zero_streams").await;
+                return Err(err);
+            }
+        };
+
+        match plan {
+            DualPortalStreamPlan::DualStreams { slot_a, slot_b } => {
+                start_dual_video_sessions_from_shared_lease(
+                    lease.pw_fd,
+                    lease.session,
+                    slot_a,
+                    slot_b,
+                    &req_a,
+                    &req_b,
+                )
+                .await
+            }
+            DualPortalStreamPlan::SingleStreamFallback { slot_a } => {
+                tracing::info!(
+                    node_id = slot_a.node_id,
+                    "XDG ScreenCast multiple=true returned 1 stream; attaching Slot A and opening single picker for Slot B"
+                );
+                let mut sess_a = start_video_session_from_lease(
+                    PortalScreenCastLease {
+                        pw_fd: lease.pw_fd,
+                        node_id: slot_a.node_id,
+                        metadata: slot_a.metadata,
+                        session: lease.session,
+                    },
+                    req_a.preferred_format,
+                    req_a.target_fps,
+                    req_a.queue_capacity,
+                )
+                .await?;
+
+                match self.start_capture(req_b).await {
+                    Ok(sess_b) => Ok((sess_a, sess_b)),
+                    Err(MediaError::Cancelled) => {
+                        let _ = sess_a.stop().await;
+                        Err(MediaError::Cancelled)
+                    }
+                    Err(err) => {
+                        let _ = sess_a.stop().await;
+                        Err(MediaError::Backend(format!(
+                            "Dual-App second source selection failed: {err}"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl ScreenCaptureSource for LinuxScreenCapture {
     async fn list_targets(&self) -> Result<Vec<CaptureTargetDescriptor>, MediaError> {
         let mut targets = Vec::new();
@@ -280,132 +396,436 @@ impl ScreenCaptureSource for LinuxScreenCapture {
             return start_x11_capture(req).await;
         }
         let lease = open_screencast_portal(&req).await?;
-        let (frame_tx, frame_rx) = crate::channel::try_frame_channel(req.queue_capacity)?;
-        let (ctrl_tx, ctrl_rx) = pw::channel::channel::<PwControl>();
-        let ctrl_tx = Arc::new(ctrl_tx);
-        let ctrl_tx_loop = Arc::clone(&ctrl_tx);
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_flag_loop = Arc::clone(&stop_flag);
-        let stop_sent = Arc::new(AtomicBool::new(false));
-        let stop_sent_loop = Arc::clone(&stop_sent);
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-
-        let pw_fd = lease.pw_fd;
-        let node_id = lease.node_id;
-        let preferred_format = req.preferred_format;
-        let target_fps = req.target_fps.clamp(1, 240);
-
-        let spawn_res = thread::Builder::new()
-            .name("ratrix-pw-video".to_owned())
-            .spawn(move || {
-                run_video_loop(
-                    pw_fd,
-                    node_id,
-                    preferred_format,
-                    target_fps,
-                    frame_tx,
-                    ctrl_rx,
-                    ctrl_tx_loop,
-                    stop_flag_loop,
-                    stop_sent_loop,
-                    ready_tx,
-                );
-            });
-        let join_handle = match spawn_res {
-            Ok(h) => h,
-            Err(err) => {
-                close_portal_session_bounded(lease.session, "video_spawn_failed").await;
-                return Err(MediaError::Backend(format!(
-                    "failed to spawn PipeWire thread: {err}"
-                )));
-            }
-        };
-
-        match ready_rx.await {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => {
-                send_pw_stop_once(&ctrl_tx, &stop_flag, &stop_sent);
-                let _ = tokio::time::timeout(
-                    PW_STOP_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        let _ = join_handle.join();
-                    }),
-                )
-                .await;
-                close_portal_session_bounded(lease.session, "video_ready_err").await;
-                return Err(MediaError::Backend(reason));
-            }
-            Err(_) => {
-                send_pw_stop_once(&ctrl_tx, &stop_flag, &stop_sent);
-                let _ = tokio::time::timeout(
-                    PW_STOP_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        let _ = join_handle.join();
-                    }),
-                )
-                .await;
-                close_portal_session_bounded(lease.session, "video_ready_dropped").await;
-                return Err(MediaError::Backend(
-                    "PipeWire video capture thread exited during startup".to_owned(),
-                ));
-            }
-        }
-
-        let (portal_close_tx, portal_close_rx) = tokio::sync::oneshot::channel::<&'static str>();
-        let portal_session = lease.session;
-        let ctrl_tx_closed = Arc::clone(&ctrl_tx);
-        let stop_flag_closed = Arc::clone(&stop_flag);
-        let stop_sent_closed = Arc::clone(&stop_sent);
-        let portal_session_task = tokio::spawn(async move {
-            let mut closed_stream = match portal_session.receive_closed().await {
-                Ok(stream) => Some(stream),
-                Err(err) => {
-                    tracing::debug!(
-                        %err,
-                        "Unable to subscribe to XDG ScreenCast Session.Closed signal; relying on PipeWire stream state"
-                    );
-                    None
-                }
-            };
-            let close_ctx = tokio::select! {
-                biased;
-                reason_res = portal_close_rx => reason_res.unwrap_or("drop"),
-                maybe_details = async {
-                    match closed_stream.as_mut() {
-                        Some(stream) => stream.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if let Some(details) = maybe_details {
-                        tracing::info!(
-                            detail_keys = ?details.keys().collect::<Vec<_>>(),
-                            "XDG ScreenCast portal Session.Closed received; stopping PipeWire capture"
-                        );
-                        send_pw_stop_once(&ctrl_tx_closed, &stop_flag_closed, &stop_sent_closed);
-                    }
-                    "external_portal_closed"
-                }
-            };
-            drop(closed_stream);
-            close_portal_session_bounded(portal_session, close_ctx).await;
-        });
-
-        let controller = PipeWireSessionController {
-            stream_kind: "video",
-            ctrl_tx,
-            stop_flag,
-            stop_sent,
-            join_handle: Mutex::new(Some(join_handle)),
-            portal_close_tx: Mutex::new(Some(portal_close_tx)),
-            portal_session_task: tokio::sync::Mutex::new(Some(portal_session_task)),
-        };
-
-        Ok(ScreenCaptureSession::new(
-            frame_rx,
-            lease.metadata,
-            Box::new(controller),
-        ))
+        start_video_session_from_lease(
+            lease,
+            req.preferred_format,
+            req.target_fps,
+            req.queue_capacity,
+        )
+        .await
     }
+}
+
+async fn start_video_session_from_lease(
+    lease: PortalScreenCastLease,
+    preferred_format: PixelFormat,
+    target_fps: u32,
+    queue_capacity: usize,
+) -> Result<ScreenCaptureSession, MediaError> {
+    let (frame_tx, frame_rx) = crate::channel::try_frame_channel(queue_capacity)?;
+    let (ctrl_tx, ctrl_rx) = pw::channel::channel::<PwControl>();
+    let ctrl_tx = Arc::new(ctrl_tx);
+    let ctrl_tx_loop = Arc::clone(&ctrl_tx);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag_loop = Arc::clone(&stop_flag);
+    let stop_sent = Arc::new(AtomicBool::new(false));
+    let stop_sent_loop = Arc::clone(&stop_sent);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+
+    let pw_fd = lease.pw_fd;
+    let node_id = lease.node_id;
+    let target_fps = target_fps.clamp(1, 240);
+
+    let spawn_res = thread::Builder::new()
+        .name("ratrix-pw-video".to_owned())
+        .spawn(move || {
+            run_video_loop(
+                pw_fd,
+                node_id,
+                preferred_format,
+                target_fps,
+                frame_tx,
+                ctrl_rx,
+                ctrl_tx_loop,
+                stop_flag_loop,
+                stop_sent_loop,
+                ready_tx,
+            );
+        });
+    let join_handle = match spawn_res {
+        Ok(h) => h,
+        Err(err) => {
+            close_portal_session_bounded(lease.session, "video_spawn_failed").await;
+            return Err(MediaError::Backend(format!(
+                "failed to spawn PipeWire thread: {err}"
+            )));
+        }
+    };
+
+    match ready_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => {
+            send_pw_stop_once(&ctrl_tx, &stop_flag, &stop_sent);
+            let _ = tokio::time::timeout(
+                PW_STOP_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    let _ = join_handle.join();
+                }),
+            )
+            .await;
+            close_portal_session_bounded(lease.session, "video_ready_err").await;
+            return Err(MediaError::Backend(reason));
+        }
+        Err(_) => {
+            send_pw_stop_once(&ctrl_tx, &stop_flag, &stop_sent);
+            let _ = tokio::time::timeout(
+                PW_STOP_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    let _ = join_handle.join();
+                }),
+            )
+            .await;
+            close_portal_session_bounded(lease.session, "video_ready_dropped").await;
+            return Err(MediaError::Backend(
+                "PipeWire video capture thread exited during startup".to_owned(),
+            ));
+        }
+    }
+
+    let (portal_close_tx, portal_close_rx) = tokio::sync::oneshot::channel::<&'static str>();
+    let portal_session = lease.session;
+    let ctrl_tx_closed = Arc::clone(&ctrl_tx);
+    let stop_flag_closed = Arc::clone(&stop_flag);
+    let stop_sent_closed = Arc::clone(&stop_sent);
+    let portal_session_task = tokio::spawn(async move {
+        let mut closed_stream = match portal_session.receive_closed().await {
+            Ok(stream) => Some(stream),
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    "Unable to subscribe to XDG ScreenCast Session.Closed signal; relying on PipeWire stream state"
+                );
+                None
+            }
+        };
+        let close_ctx = tokio::select! {
+            biased;
+            reason_res = portal_close_rx => reason_res.unwrap_or("drop"),
+            maybe_details = async {
+                match closed_stream.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(details) = maybe_details {
+                    tracing::info!(
+                        detail_keys = ?details.keys().collect::<Vec<_>>(),
+                        "XDG ScreenCast portal Session.Closed received; stopping PipeWire capture"
+                    );
+                    send_pw_stop_once(&ctrl_tx_closed, &stop_flag_closed, &stop_sent_closed);
+                }
+                "external_portal_closed"
+            }
+        };
+        drop(closed_stream);
+        close_portal_session_bounded(portal_session, close_ctx).await;
+    });
+
+    let controller = PipeWireSessionController {
+        stream_kind: "video",
+        ctrl_tx,
+        stop_flag,
+        stop_sent,
+        join_handle: Mutex::new(Some(join_handle)),
+        portal_close_tx: Mutex::new(Some(portal_close_tx)),
+        portal_session_task: tokio::sync::Mutex::new(Some(portal_session_task)),
+    };
+
+    Ok(ScreenCaptureSession::new(
+        frame_rx,
+        lease.metadata,
+        Box::new(controller),
+    ))
+}
+
+struct SharedDualPipeWireRuntime {
+    ctrl_tx: Arc<pw::channel::Sender<PwControl>>,
+    stop_flag: Arc<AtomicBool>,
+    stop_sent: Arc<AtomicBool>,
+    active_slots: AtomicUsize,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
+    portal_close_tx: Mutex<Option<tokio::sync::oneshot::Sender<&'static str>>>,
+    portal_session_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl SharedDualPipeWireRuntime {
+    fn trigger_portal_close(&self, context: &'static str) {
+        if let Some(tx) = self
+            .portal_close_tx
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
+            let _ = tx.send(context);
+        }
+    }
+}
+
+struct PipeWireSharedSlotController {
+    runtime: Arc<SharedDualPipeWireRuntime>,
+    slot: DualShareSlot,
+    detached: AtomicBool,
+}
+
+impl PipeWireSharedSlotController {
+    /// Marks this slot detached and sends `DetachSlot` (or `Stop` if this was the last live slot).
+    /// Returns `true` iff this call detached the FINAL remaining slot on the shared runtime.
+    fn detach_once(&self) -> bool {
+        if self.detached.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let prev = self.runtime.active_slots.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            send_pw_stop_once(
+                &self.runtime.ctrl_tx,
+                &self.runtime.stop_flag,
+                &self.runtime.stop_sent,
+            );
+            true
+        } else {
+            let _ = self.runtime.ctrl_tx.send(PwControl::DetachSlot(self.slot));
+            false
+        }
+    }
+}
+
+impl SessionController for PipeWireSharedSlotController {
+    fn signal_stop(&self) {
+        let is_last = self.detach_once();
+        if is_last {
+            self.runtime.trigger_portal_close("dual_slot_signal_stop");
+        }
+    }
+
+    fn stop_blocking(&mut self) {
+        let is_last = self.detach_once();
+        if !is_last {
+            return;
+        }
+        let handle = self
+            .runtime
+            .join_handle
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        self.runtime.trigger_portal_close("dual_slot_stop_blocking");
+    }
+
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MediaError>> + Send + '_>> {
+        Box::pin(async move {
+            let is_last = self.detach_once();
+            if !is_last {
+                tracing::info!(
+                    slot = ?self.slot,
+                    "Detached Dual-App PipeWire slot while keeping shared portal session alive for sibling slot"
+                );
+                return Ok(());
+            }
+            let started = Instant::now();
+            let handle = self
+                .runtime
+                .join_handle
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(handle) = handle {
+                match tokio::time::timeout(
+                    PW_STOP_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        let _ = handle.join();
+                    }),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(?err, "Dual-App PipeWire capture join task panicked");
+                    }
+                    Err(_) => {
+                        tracing::warn!("Timed out waiting for Dual-App PipeWire thread exit");
+                    }
+                }
+            }
+            self.runtime.trigger_portal_close("dual_slot_stop_async");
+            if let Some(task) = self.runtime.portal_session_task.lock().await.take() {
+                if tokio::time::timeout(PW_STOP_TIMEOUT + Duration::from_millis(250), task)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "Timed out waiting for Dual-App XDG ScreenCast portal watcher exit"
+                    );
+                }
+            }
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Dual-App shared PipeWire capture runtime stopped"
+            );
+            Ok(())
+        })
+    }
+}
+
+impl Drop for PipeWireSharedSlotController {
+    fn drop(&mut self) {
+        if self.detach_once() {
+            self.runtime.trigger_portal_close("dual_slot_drop");
+        }
+    }
+}
+
+async fn start_dual_video_sessions_from_shared_lease(
+    pw_fd: OwnedFd,
+    portal_session: Session<Screencast>,
+    slot_a: PortalScreenCastStream,
+    slot_b: PortalScreenCastStream,
+    req_a: &ScreenCaptureRequest,
+    req_b: &ScreenCaptureRequest,
+) -> Result<(ScreenCaptureSession, ScreenCaptureSession), MediaError> {
+    let (frame_tx_a, frame_rx_a) = crate::channel::try_frame_channel(req_a.queue_capacity)?;
+    let (frame_tx_b, frame_rx_b) = crate::channel::try_frame_channel(req_b.queue_capacity)?;
+    let (ctrl_tx, ctrl_rx) = pw::channel::channel::<PwControl>();
+    let ctrl_tx = Arc::new(ctrl_tx);
+    let ctrl_tx_loop = Arc::clone(&ctrl_tx);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag_loop = Arc::clone(&stop_flag);
+    let stop_sent = Arc::new(AtomicBool::new(false));
+    let stop_sent_loop = Arc::clone(&stop_sent);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+
+    let node_id_a = slot_a.node_id;
+    let node_id_b = slot_b.node_id;
+    let fmt_a = req_a.preferred_format;
+    let fmt_b = req_b.preferred_format;
+    let fps_a = req_a.target_fps.clamp(1, 240);
+    let fps_b = req_b.target_fps.clamp(1, 240);
+
+    let spawn_res = thread::Builder::new()
+        .name("ratrix-pw-dual-video".to_owned())
+        .spawn(move || {
+            run_dual_video_loop(
+                pw_fd,
+                node_id_a,
+                fmt_a,
+                fps_a,
+                frame_tx_a,
+                node_id_b,
+                fmt_b,
+                fps_b,
+                frame_tx_b,
+                ctrl_rx,
+                ctrl_tx_loop,
+                stop_flag_loop,
+                stop_sent_loop,
+                ready_tx,
+            );
+        });
+    let join_handle = match spawn_res {
+        Ok(h) => h,
+        Err(err) => {
+            close_portal_session_bounded(portal_session, "dual_video_spawn_failed").await;
+            return Err(MediaError::Backend(format!(
+                "failed to spawn Dual-App PipeWire thread: {err}"
+            )));
+        }
+    };
+
+    match ready_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => {
+            send_pw_stop_once(&ctrl_tx, &stop_flag, &stop_sent);
+            let _ = tokio::time::timeout(
+                PW_STOP_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    let _ = join_handle.join();
+                }),
+            )
+            .await;
+            close_portal_session_bounded(portal_session, "dual_video_ready_err").await;
+            return Err(MediaError::Backend(reason));
+        }
+        Err(_) => {
+            send_pw_stop_once(&ctrl_tx, &stop_flag, &stop_sent);
+            let _ = tokio::time::timeout(
+                PW_STOP_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    let _ = join_handle.join();
+                }),
+            )
+            .await;
+            close_portal_session_bounded(portal_session, "dual_video_ready_dropped").await;
+            return Err(MediaError::Backend(
+                "Dual-App PipeWire capture thread exited during startup".to_owned(),
+            ));
+        }
+    }
+
+    let (portal_close_tx, portal_close_rx) = tokio::sync::oneshot::channel::<&'static str>();
+    let ctrl_tx_closed = Arc::clone(&ctrl_tx);
+    let stop_flag_closed = Arc::clone(&stop_flag);
+    let stop_sent_closed = Arc::clone(&stop_sent);
+    let portal_session_task = tokio::spawn(async move {
+        let mut closed_stream = match portal_session.receive_closed().await {
+            Ok(stream) => Some(stream),
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    "Unable to subscribe to Dual-App XDG ScreenCast Session.Closed signal"
+                );
+                None
+            }
+        };
+        let close_ctx = tokio::select! {
+            biased;
+            reason_res = portal_close_rx => reason_res.unwrap_or("drop"),
+            maybe_details = async {
+                match closed_stream.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(details) = maybe_details {
+                    tracing::info!(
+                        detail_keys = ?details.keys().collect::<Vec<_>>(),
+                        "Dual-App XDG ScreenCast Session.Closed received; stopping shared PipeWire capture"
+                    );
+                    send_pw_stop_once(&ctrl_tx_closed, &stop_flag_closed, &stop_sent_closed);
+                }
+                "external_portal_closed"
+            }
+        };
+        drop(closed_stream);
+        close_portal_session_bounded(portal_session, close_ctx).await;
+    });
+
+    let runtime = Arc::new(SharedDualPipeWireRuntime {
+        ctrl_tx,
+        stop_flag,
+        stop_sent,
+        active_slots: AtomicUsize::new(2),
+        join_handle: Mutex::new(Some(join_handle)),
+        portal_close_tx: Mutex::new(Some(portal_close_tx)),
+        portal_session_task: tokio::sync::Mutex::new(Some(portal_session_task)),
+    });
+
+    let ctrl_a = PipeWireSharedSlotController {
+        runtime: Arc::clone(&runtime),
+        slot: DualShareSlot::SlotA,
+        detached: AtomicBool::new(false),
+    };
+    let ctrl_b = PipeWireSharedSlotController {
+        runtime,
+        slot: DualShareSlot::SlotB,
+        detached: AtomicBool::new(false),
+    };
+
+    Ok((
+        ScreenCaptureSession::new(frame_rx_a, slot_a.metadata, Box::new(ctrl_a)),
+        ScreenCaptureSession::new(frame_rx_b, slot_b.metadata, Box::new(ctrl_b)),
+    ))
 }
 
 const CAPTURE_VIDEO_POOL_MAX_BUFFERS: usize = 3;
@@ -502,21 +922,15 @@ fn run_video_loop(
     let _ctrl_listener = ctrl_rx.attach(mainloop.loop_(), {
         let mainloop = mainloop.clone();
         move |msg| match msg {
-            PwControl::Stop => mainloop.quit(),
+            PwControl::Stop | PwControl::DetachSlot(_) => mainloop.quit(),
             PwControl::UpdateAudioFilter(_) => {}
         }
     });
 
-    let target_object = node_id.to_string();
     let stream = match StreamBox::new(
         &core,
         "ratrix-screen-capture",
-        properties! {
-            *pw::keys::MEDIA_TYPE => "Video",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Screen",
-            *pw::keys::TARGET_OBJECT => target_object.as_str(),
-        },
+        build_video_stream_properties(None),
     ) {
         Ok(s) => s,
         Err(err) => {
@@ -531,6 +945,9 @@ fn run_video_loop(
         fps_gate: CaptureFpsGate::new(target_fps),
         pool: CaptureVideoBufferPool::new(),
     }));
+    let ready_tx_cell = Rc::new(RefCell::new(Some(ready_tx)));
+    let ready_tx_state = Rc::clone(&ready_tx_cell);
+    let ready_tx_param = Rc::clone(&ready_tx_cell);
     let mainloop_err = mainloop.clone();
     let ctrl_tx_proc = Arc::clone(&ctrl_tx);
     let stop_flag_proc = Arc::clone(&stop_flag);
@@ -539,21 +956,50 @@ fn run_video_loop(
     let _listener = match stream
         .add_local_listener_with_user_data(state)
         .state_changed(move |_, _, old, new| {
-            tracing::debug!(?old, ?new, "PipeWire video stream state changed");
-            if matches!(new, StreamState::Error(_)) {
-                mainloop_err.quit();
-            } else if matches!(old, StreamState::Streaming | StreamState::Paused)
-                && matches!(new, StreamState::Unconnected)
-            {
-                tracing::info!(
-                    ?old,
-                    ?new,
-                    "PipeWire video stream ended externally; quitting mainloop"
-                );
-                mainloop_err.quit();
+            tracing::debug!(?old, ?new, node_id, "PipeWire video stream state changed");
+            match new {
+                StreamState::Error(msg) => {
+                    tracing::warn!(
+                        ?old,
+                        node_id,
+                        error = %msg,
+                        "PipeWire video stream entered Error state"
+                    );
+                    if let Some(tx) = ready_tx_state.borrow_mut().take() {
+                        let _ = tx.send(Err(format!(
+                            "PipeWire video stream failed to start ({msg})"
+                        )));
+                    }
+                    mainloop_err.quit();
+                }
+                StreamState::Streaming => {
+                    if let Some(tx) = ready_tx_state.borrow_mut().take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+                StreamState::Unconnected
+                    if matches!(
+                        old,
+                        StreamState::Connecting | StreamState::Paused | StreamState::Streaming
+                    ) =>
+                {
+                    if let Some(tx) = ready_tx_state.borrow_mut().take() {
+                        let _ = tx.send(Err(
+                            "PipeWire video stream disconnected before capture started".to_owned(),
+                        ));
+                    }
+                    tracing::info!(
+                        ?old,
+                        ?new,
+                        node_id,
+                        "PipeWire video stream ended externally; quitting mainloop"
+                    );
+                    mainloop_err.quit();
+                }
+                _ => {}
             }
         })
-        .param_changed(|stream, user_data, id, param| {
+        .param_changed(move |stream, user_data, id, param| {
             if id != ParamType::Format.as_raw() {
                 return;
             }
@@ -587,6 +1033,9 @@ fn run_video_loop(
                 return;
             }
             state.negotiated = true;
+            if let Some(tx) = ready_tx_param.borrow_mut().take() {
+                let _ = tx.send(Ok(()));
+            }
             let new_w = state.info.size().width;
             let new_h = state.info.size().height;
             let new_fmt = state.info.format();
@@ -668,9 +1117,11 @@ fn run_video_loop(
     {
         Ok(l) => l,
         Err(err) => {
-            let _ = ready_tx.send(Err(format!(
-                "PipeWire video listener registration failed: {err}"
-            )));
+            if let Some(tx) = ready_tx_cell.borrow_mut().take() {
+                let _ = tx.send(Err(format!(
+                    "PipeWire video listener registration failed: {err}"
+                )));
+            }
             return;
         }
     };
@@ -678,14 +1129,18 @@ fn run_video_loop(
     let format_bytes = match build_video_enum_format_pod(preferred_format, target_fps) {
         Ok(bytes) => bytes,
         Err(err) => {
-            let _ = ready_tx.send(Err(format!("Failed to serialize video format Pod: {err}")));
+            if let Some(tx) = ready_tx_cell.borrow_mut().take() {
+                let _ = tx.send(Err(format!("Failed to serialize video format Pod: {err}")));
+            }
             return;
         }
     };
     let Some(format_pod) = Pod::from_bytes(&format_bytes) else {
-        let _ = ready_tx.send(Err(
-            "Invalid serialized PipeWire video format Pod".to_owned()
-        ));
+        if let Some(tx) = ready_tx_cell.borrow_mut().take() {
+            let _ = tx.send(Err(
+                "Invalid serialized PipeWire video format Pod".to_owned()
+            ));
+        }
         return;
     };
 
@@ -696,14 +1151,26 @@ fn run_video_loop(
         StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
         &mut params,
     ) {
-        let _ = ready_tx.send(Err(format!("PipeWire video stream.connect failed: {err}")));
+        if let Some(tx) = ready_tx_cell.borrow_mut().take() {
+            let _ = tx.send(Err(format!("PipeWire video stream.connect failed: {err}")));
+        }
         return;
     }
 
-    let _ = ready_tx.send(Ok(()));
+    // One-shot startup readiness timer: if the portal target is minimized/idle in Paused without
+    // erroring, resolve startup cleanly instead of hanging.
+    let ready_tx_timer = Rc::clone(&ready_tx_cell);
+    let ready_timer = mainloop.loop_().add_timer(move |_| {
+        if let Some(tx) = ready_tx_timer.borrow_mut().take() {
+            let _ = tx.send(Ok(()));
+        }
+    });
+    let _ = ready_timer.update_timer(Some(PW_VIDEO_READY_TIMEOUT), None);
+
     if !stop_flag.load(Ordering::Acquire) {
         mainloop.run();
     }
+    drop(ready_timer);
     tracing::info!(
         stream_kind = "video",
         "PipeWire mainloop exited and disconnecting"
@@ -712,6 +1179,392 @@ fn run_video_loop(
     let _ = stream.disconnect();
     drop(_listener);
     drop(stream);
+    drop(_ctrl_listener);
+    drop(core);
+    drop(context);
+    drop(mainloop);
+}
+
+struct DualVideoSlotHandle {
+    _listener: pw::stream::StreamListener<Rc<RefCell<VideoStreamState>>>,
+    stream: pw::stream::StreamRc,
+}
+
+impl DualVideoSlotHandle {
+    fn shutdown(self) {
+        let DualVideoSlotHandle { _listener, stream } = self;
+        drop(_listener);
+        let _ = stream.set_active(false);
+        let _ = stream.disconnect();
+        drop(stream);
+    }
+}
+
+struct DualStartupGate {
+    slot_a_ready: bool,
+    slot_b_ready: bool,
+    ready_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+}
+
+impl DualStartupGate {
+    fn mark_slot_ready(&mut self, slot: DualShareSlot) {
+        match slot {
+            DualShareSlot::SlotA => self.slot_a_ready = true,
+            DualShareSlot::SlotB => self.slot_b_ready = true,
+        }
+        if self.slot_a_ready && self.slot_b_ready {
+            if let Some(tx) = self.ready_tx.take() {
+                let _ = tx.send(Ok(()));
+            }
+        }
+    }
+
+    fn force_ready_ok(&mut self) {
+        if let Some(tx) = self.ready_tx.take() {
+            let _ = tx.send(Ok(()));
+        }
+    }
+
+    fn fail_if_pending(&mut self, reason: String) -> bool {
+        if let Some(tx) = self.ready_tx.take() {
+            let _ = tx.send(Err(reason));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_dual_video_slot(
+    core: &pw::core::CoreRc,
+    slot: DualShareSlot,
+    node_id: u32,
+    preferred_format: PixelFormat,
+    target_fps: u32,
+    frame_tx: FrameSender<RawVideoFrame>,
+    startup_gate: Rc<RefCell<DualStartupGate>>,
+    mainloop: MainLoopRc,
+    ctrl_tx: Arc<pw::channel::Sender<PwControl>>,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<DualVideoSlotHandle, String> {
+    let stream_name = match slot {
+        DualShareSlot::SlotA => "ratrix-screen-capture-a",
+        DualShareSlot::SlotB => "ratrix-screen-capture-b",
+    };
+    let stream = pw::stream::StreamRc::new(
+        core.clone(),
+        stream_name,
+        build_video_stream_properties(None),
+    )
+    .map_err(|err| format!("PipeWire {} StreamRc failed: {err}", slot.label()))?;
+
+    let state = Rc::new(RefCell::new(VideoStreamState {
+        info: VideoInfoRaw::default(),
+        negotiated: false,
+        fps_gate: CaptureFpsGate::new(target_fps),
+        pool: CaptureVideoBufferPool::new(),
+    }));
+
+    let gate_state = Rc::clone(&startup_gate);
+    let gate_param = Rc::clone(&startup_gate);
+    let ml_state = mainloop;
+    let ctrl_state = Arc::clone(&ctrl_tx);
+    let ctrl_proc = ctrl_tx;
+    let stop_proc = stop_flag;
+
+    let listener = stream
+        .add_local_listener_with_user_data(state)
+        .state_changed(move |_, _, old, new| {
+            tracing::debug!(
+                ?slot,
+                ?old,
+                ?new,
+                node_id,
+                "Dual-App PipeWire video stream state changed"
+            );
+            match new {
+                StreamState::Error(msg) => {
+                    tracing::warn!(
+                        ?slot,
+                        ?old,
+                        node_id,
+                        error = %msg,
+                        "Dual-App PipeWire video stream entered Error state"
+                    );
+                    if gate_state.borrow_mut().fail_if_pending(format!(
+                        "PipeWire {} stream failed to start ({msg})",
+                        slot.label()
+                    )) {
+                        ml_state.quit();
+                    } else {
+                        let _ = ctrl_state.send(PwControl::DetachSlot(slot));
+                    }
+                }
+                StreamState::Streaming => {
+                    gate_state.borrow_mut().mark_slot_ready(slot);
+                }
+                StreamState::Unconnected
+                    if matches!(
+                        old,
+                        StreamState::Connecting | StreamState::Paused | StreamState::Streaming
+                    ) =>
+                {
+                    if gate_state.borrow_mut().fail_if_pending(format!(
+                        "PipeWire {} stream disconnected before capture started",
+                        slot.label()
+                    )) {
+                        ml_state.quit();
+                    } else {
+                        let _ = ctrl_state.send(PwControl::DetachSlot(slot));
+                    }
+                }
+                _ => {}
+            }
+        })
+        .param_changed(move |stream, user_data, id, param| {
+            if id != ParamType::Format.as_raw() {
+                return;
+            }
+            let Some(param) = param else {
+                let mut state = user_data.borrow_mut();
+                if state.negotiated {
+                    state.negotiated = false;
+                }
+                return;
+            };
+            let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
+                return;
+            };
+            if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
+                return;
+            }
+            let mut state = user_data.borrow_mut();
+            if let Err(err) = state.info.parse(param) {
+                tracing::warn!(
+                    ?slot,
+                    ?err,
+                    "Failed to parse Dual-App PipeWire VideoInfoRaw"
+                );
+                return;
+            }
+            state.negotiated = true;
+            gate_param.borrow_mut().mark_slot_ready(slot);
+            if let Ok(buf_pod_bytes) = build_cpu_mappable_buffers_pod() {
+                if let Some(buf_pod) = Pod::from_bytes(&buf_pod_bytes) {
+                    if let Err(err) = stream.update_params(&mut [buf_pod]) {
+                        tracing::warn!(
+                            ?slot,
+                            ?err,
+                            "Dual-App PipeWire update_params(Buffers) failed"
+                        );
+                    }
+                }
+            }
+        })
+        .process(move |stream, user_data| {
+            if stop_proc.load(Ordering::Acquire) || frame_tx.is_closed() {
+                let _ = ctrl_proc.send(PwControl::DetachSlot(slot));
+                return;
+            }
+            let accepted = {
+                let mut state = user_data.borrow_mut();
+                if !state.negotiated {
+                    return;
+                }
+                let width = state.info.size().width;
+                let height = state.info.size().height;
+                let spa_format = state.info.format();
+                let Some(mut buffer) = stream.dequeue_buffer() else {
+                    return;
+                };
+                if !state.fps_gate.should_accept(Instant::now()) {
+                    drop(buffer);
+                    return;
+                }
+                let datas = buffer.datas_mut();
+                if datas.is_empty() {
+                    return;
+                }
+                extract_video_frame(spa_format, width, height, datas, Some(&state.pool))
+            };
+            if let Some(frame) = accepted {
+                let _ = frame_tx.send_drop_oldest(frame);
+            }
+        })
+        .register()
+        .map_err(|err| {
+            format!(
+                "PipeWire {} listener registration failed: {err}",
+                slot.label()
+            )
+        })?;
+
+    let format_bytes = build_video_enum_format_pod(preferred_format, target_fps)
+        .map_err(|err| format!("Failed to serialize {} format Pod: {err}", slot.label()))?;
+    let format_pod = Pod::from_bytes(&format_bytes)
+        .ok_or_else(|| format!("Invalid serialized PipeWire {} format Pod", slot.label()))?;
+    let mut params = [format_pod];
+    stream
+        .connect(
+            pw::spa::utils::Direction::Input,
+            Some(node_id),
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|err| format!("PipeWire {} stream.connect failed: {err}", slot.label()))?;
+
+    Ok(DualVideoSlotHandle {
+        _listener: listener,
+        stream,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dual_video_loop(
+    pw_fd: OwnedFd,
+    node_id_a: u32,
+    preferred_format_a: PixelFormat,
+    target_fps_a: u32,
+    frame_tx_a: FrameSender<RawVideoFrame>,
+    node_id_b: u32,
+    preferred_format_b: PixelFormat,
+    target_fps_b: u32,
+    frame_tx_b: FrameSender<RawVideoFrame>,
+    ctrl_rx: pw::channel::Receiver<PwControl>,
+    ctrl_tx: Arc<pw::channel::Sender<PwControl>>,
+    stop_flag: Arc<AtomicBool>,
+    stop_sent: Arc<AtomicBool>,
+    ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+) {
+    ensure_pipewire_init();
+
+    let mainloop = match MainLoopRc::new(None) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = ready_tx.send(Err(format!("PipeWire MainLoop init failed: {err}")));
+            return;
+        }
+    };
+    let context = match ContextRc::new(&mainloop, None) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = ready_tx.send(Err(format!("PipeWire Context init failed: {err}")));
+            return;
+        }
+    };
+    let core = match context.connect_fd_rc(pw_fd, None) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = ready_tx.send(Err(format!("PipeWire connect_fd failed: {err}")));
+            return;
+        }
+    };
+
+    let startup_gate = Rc::new(RefCell::new(DualStartupGate {
+        slot_a_ready: false,
+        slot_b_ready: false,
+        ready_tx: Some(ready_tx),
+    }));
+
+    let slot_a_handle = match attach_dual_video_slot(
+        &core,
+        DualShareSlot::SlotA,
+        node_id_a,
+        preferred_format_a,
+        target_fps_a,
+        frame_tx_a,
+        Rc::clone(&startup_gate),
+        mainloop.clone(),
+        Arc::clone(&ctrl_tx),
+        Arc::clone(&stop_flag),
+    ) {
+        Ok(h) => h,
+        Err(reason) => {
+            startup_gate.borrow_mut().fail_if_pending(reason);
+            return;
+        }
+    };
+
+    let slot_b_handle = match attach_dual_video_slot(
+        &core,
+        DualShareSlot::SlotB,
+        node_id_b,
+        preferred_format_b,
+        target_fps_b,
+        frame_tx_b,
+        Rc::clone(&startup_gate),
+        mainloop.clone(),
+        Arc::clone(&ctrl_tx),
+        Arc::clone(&stop_flag),
+    ) {
+        Ok(h) => h,
+        Err(reason) => {
+            slot_a_handle.shutdown();
+            startup_gate.borrow_mut().fail_if_pending(reason);
+            return;
+        }
+    };
+
+    let slots: Rc<RefCell<(Option<DualVideoSlotHandle>, Option<DualVideoSlotHandle>)>> =
+        Rc::new(RefCell::new((Some(slot_a_handle), Some(slot_b_handle))));
+
+    let _ctrl_listener = ctrl_rx.attach(mainloop.loop_(), {
+        let mainloop = mainloop.clone();
+        let slots = Rc::clone(&slots);
+        let stop_flag = Arc::clone(&stop_flag);
+        let stop_sent = Arc::clone(&stop_sent);
+        let ctrl_tx = Arc::clone(&ctrl_tx);
+        move |msg| match msg {
+            PwControl::Stop => mainloop.quit(),
+            PwControl::DetachSlot(slot) => {
+                // Take the handle OUT of RefCell before calling shutdown() so any re-entrant
+                // PipeWire state_changed callback never trips a RefCell borrow conflict.
+                let (removed, both_gone) = {
+                    let mut guard = slots.borrow_mut();
+                    let removed = match slot {
+                        DualShareSlot::SlotA => guard.0.take(),
+                        DualShareSlot::SlotB => guard.1.take(),
+                    };
+                    let both_gone = guard.0.is_none() && guard.1.is_none();
+                    (removed, both_gone)
+                };
+                if let Some(handle) = removed {
+                    handle.shutdown();
+                }
+                if both_gone {
+                    send_pw_stop_once(&ctrl_tx, &stop_flag, &stop_sent);
+                    mainloop.quit();
+                }
+            }
+            PwControl::UpdateAudioFilter(_) => {}
+        }
+    });
+
+    let gate_timer = Rc::clone(&startup_gate);
+    let ready_timer = mainloop.loop_().add_timer(move |_| {
+        gate_timer.borrow_mut().force_ready_ok();
+    });
+    let _ = ready_timer.update_timer(Some(PW_VIDEO_READY_TIMEOUT), None);
+
+    if !stop_flag.load(Ordering::Acquire) {
+        mainloop.run();
+    }
+    drop(ready_timer);
+    tracing::info!(
+        stream_kind = "dual_video",
+        "Dual-App PipeWire mainloop exited and disconnecting remaining slots"
+    );
+    let (rem_a, rem_b) = {
+        let mut guard = slots.borrow_mut();
+        (guard.0.take(), guard.1.take())
+    };
+    if let Some(handle) = rem_a {
+        handle.shutdown();
+    }
+    if let Some(handle) = rem_b {
+        handle.shutdown();
+    }
     drop(_ctrl_listener);
     drop(core);
     drop(context);
@@ -2245,7 +3098,7 @@ fn run_audio_loop(
         let mainloop = mainloop.clone();
         move |msg| match msg {
             PwControl::Stop => mainloop.quit(),
-            PwControl::UpdateAudioFilter(_) => {}
+            PwControl::DetachSlot(_) | PwControl::UpdateAudioFilter(_) => {}
         }
     });
 
@@ -2974,6 +3827,7 @@ fn run_system_echo_free_audio_loop(
         let stop_flag_ctrl = Arc::clone(&stop_flag);
         move |msg| match msg {
             PwControl::Stop => mainloop.quit(),
+            PwControl::DetachSlot(_) => {}
             PwControl::UpdateAudioFilter(next_filter) => {
                 if stop_flag_ctrl.load(Ordering::Acquire) {
                     return;
@@ -3969,5 +4823,64 @@ mod tests {
             plan_audio_filter_reconcile(&known, &active, &incl_spotify_and_game, self_pid);
         assert_eq!(detach, vec![20]);
         assert!(attach.is_empty());
+    }
+
+    #[test]
+    fn video_stream_properties_never_set_target_object_to_raw_portal_node_id() {
+        // Portal video streams connect via `stream.connect(Direction::Input, Some(node_id), ...)`
+        // and MUST NEVER put a raw portal global `node_id` into `PW_KEY_TARGET_OBJECT`.
+        let portal_props = build_video_stream_properties(None);
+        assert_eq!(portal_props.get(*pw::keys::MEDIA_TYPE), Some("Video"));
+        assert_eq!(portal_props.get(*pw::keys::MEDIA_CATEGORY), Some("Capture"));
+        assert_eq!(portal_props.get(*pw::keys::MEDIA_ROLE), Some("Screen"));
+        assert_eq!(
+            portal_props.get(*pw::keys::TARGET_OBJECT),
+            None,
+            "portal video stream must not set PW_KEY_TARGET_OBJECT to a raw node_id"
+        );
+
+        // Blank/whitespace serial strings must also omit `PW_KEY_TARGET_OBJECT`.
+        let blank_props = build_video_stream_properties(Some("   "));
+        assert_eq!(blank_props.get(*pw::keys::TARGET_OBJECT), None);
+
+        // Only when a genuine resolved PipeWire object.serial / node.name is explicitly supplied
+        // may `PW_KEY_TARGET_OBJECT` be set.
+        let serial_props = build_video_stream_properties(Some("serial-987654"));
+        assert_eq!(
+            serial_props.get(*pw::keys::TARGET_OBJECT),
+            Some("serial-987654")
+        );
+    }
+
+    #[test]
+    fn dual_startup_gate_fails_immediately_on_error_and_requires_both_slots_when_streaming() {
+        // Error on either slot during startup surfaces a clear error immediately.
+        let (tx_err, mut rx_err) = tokio::sync::oneshot::channel();
+        let mut gate_err = DualStartupGate {
+            slot_a_ready: false,
+            slot_b_ready: false,
+            ready_tx: Some(tx_err),
+        };
+        assert!(gate_err.fail_if_pending(
+            "PipeWire APP A stream failed to start (no target node available)".to_owned()
+        ));
+        assert_eq!(
+            rx_err.try_recv().unwrap(),
+            Err("PipeWire APP A stream failed to start (no target node available)".to_owned())
+        );
+        // Subsequent errors after startup already failed do not claim startup failure again.
+        assert!(!gate_err.fail_if_pending("late error".to_owned()));
+
+        // Happy path: ready resolves once BOTH Slot A and Slot B negotiate/stream.
+        let (tx_ok, mut rx_ok) = tokio::sync::oneshot::channel();
+        let mut gate_ok = DualStartupGate {
+            slot_a_ready: false,
+            slot_b_ready: false,
+            ready_tx: Some(tx_ok),
+        };
+        gate_ok.mark_slot_ready(DualShareSlot::SlotA);
+        assert!(rx_ok.try_recv().is_err());
+        gate_ok.mark_slot_ready(DualShareSlot::SlotB);
+        assert_eq!(rx_ok.try_recv().unwrap(), Ok(()));
     }
 }

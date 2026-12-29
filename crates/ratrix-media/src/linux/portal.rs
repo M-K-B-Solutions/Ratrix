@@ -38,12 +38,85 @@ pub(crate) struct PortalScreenCastLease {
     pub session: Session<Screencast>,
 }
 
-/// Opens an XDG Desktop Portal `ScreenCast` session and returns the PipeWire remote `OwnedFd`,
-/// primary stream node ID, negotiated metadata, and live `Session<Screencast>`.
+/// Single stream descriptor returned by an XDG Desktop Portal `ScreenCast` session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalScreenCastStream {
+    pub node_id: u32,
+    pub metadata: ScreenCaptureMetadata,
+}
+
+/// Pure, unit-testable mapping plan for a `multiple: true` Dual-App ScreenCast portal response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DualPortalStreamPlan {
+    /// Single `multiple: true` dialog returned `>= 2` streams: Stream 0 -> Slot A, Stream 1 -> Slot B.
+    DualStreams {
+        slot_a: PortalScreenCastStream,
+        slot_b: PortalScreenCastStream,
+    },
+    /// Dialog returned only `1` stream (user selected one source or compositor ignored `multiple: true`);
+    /// attach Stream 0 -> Slot A and open a second single-source picker ONLY for Slot B.
+    SingleStreamFallback { slot_a: PortalScreenCastStream },
+}
+
+/// Maps the streams returned by a `multiple: true` XDG ScreenCast portal response into either a
+/// ready Dual-App pair (zero second picker) or a single-stream fallback requiring a Slot B picker.
+pub fn plan_dual_portal_streams(
+    streams: &[PortalScreenCastStream],
+) -> Result<DualPortalStreamPlan, MediaError> {
+    match streams {
+        [] => Err(MediaError::SourceUnavailable(
+            "XDG ScreenCast portal returned zero streams".to_owned(),
+        )),
+        [only] => Ok(DualPortalStreamPlan::SingleStreamFallback {
+            slot_a: only.clone(),
+        }),
+        [first, second, ..] => Ok(DualPortalStreamPlan::DualStreams {
+            slot_a: first.clone(),
+            slot_b: second.clone(),
+        }),
+    }
+}
+
+pub(crate) struct PortalScreenCastMultiLease {
+    pub pw_fd: OwnedFd,
+    pub streams: Vec<PortalScreenCastStream>,
+    pub session: Session<Screencast>,
+}
+
+/// Opens a single-source XDG Desktop Portal `ScreenCast` session and returns the PipeWire remote
+/// `OwnedFd`, primary stream node ID, negotiated metadata, and live `Session<Screencast>`.
 pub(crate) async fn open_screencast_portal(
     req: &ScreenCaptureRequest,
 ) -> Result<PortalScreenCastLease, MediaError> {
-    tracing::info!(target = ?req.target, "ScreenCast portal session requested");
+    let mut lease = open_screencast_portal_inner(req, false).await?;
+    let primary = lease.streams.drain(..).next().ok_or_else(|| {
+        MediaError::SourceUnavailable("XDG ScreenCast portal returned zero streams".to_owned())
+    })?;
+    Ok(PortalScreenCastLease {
+        pw_fd: lease.pw_fd,
+        node_id: primary.node_id,
+        metadata: primary.metadata,
+        session: lease.session,
+    })
+}
+
+/// Opens a `multiple: true` XDG Desktop Portal `ScreenCast` session so KDE/Wayland compositors
+/// present ONE picker dialog where the user can check 2 windows/screens and click Share once.
+pub(crate) async fn request_screencast_portal_multi(
+    req: &ScreenCaptureRequest,
+) -> Result<PortalScreenCastMultiLease, MediaError> {
+    open_screencast_portal_inner(req, true).await
+}
+
+async fn open_screencast_portal_inner(
+    req: &ScreenCaptureRequest,
+    multiple: bool,
+) -> Result<PortalScreenCastMultiLease, MediaError> {
+    tracing::info!(
+        target = ?req.target,
+        multiple,
+        "ScreenCast portal session requested"
+    );
     let proxy = Screencast::new().await.map_err(map_portal_error)?;
     let session = proxy
         .create_session(Default::default())
@@ -78,7 +151,7 @@ pub(crate) async fn open_screencast_portal(
         CursorMode::Metadata => PortalCursorMode::METADATA,
     };
 
-    let persist_mode = if req.persist_restore_token {
+    let persist_mode = if !multiple && req.persist_restore_token {
         PersistMode::ExplicitlyRevoked
     } else {
         PersistMode::DoNot
@@ -87,10 +160,12 @@ pub(crate) async fn open_screencast_portal(
     let mut select_opts = SelectSourcesOptions::default()
         .set_sources(source_types)
         .set_cursor_mode(cursor_mode)
-        .set_multiple(false)
+        .set_multiple(multiple)
         .set_persist_mode(persist_mode);
-    if let Some(token) = req.restore_token.as_deref() {
-        select_opts = select_opts.set_restore_token(token);
+    if !multiple {
+        if let Some(token) = req.restore_token.as_deref() {
+            select_opts = select_opts.set_restore_token(token);
+        }
     }
 
     if let Err(err) = proxy.select_sources(&session, select_opts).await {
@@ -112,27 +187,49 @@ pub(crate) async fn open_screencast_portal(
         }
     };
 
-    let streams = start_resp.streams();
-    let Some(primary) = streams.first() else {
+    let raw_streams = start_resp.streams();
+    if raw_streams.is_empty() {
         let _ = session.close().await;
         return Err(MediaError::SourceUnavailable(
             "XDG ScreenCast portal returned zero streams".to_owned(),
         ));
+    }
+
+    let restore_token = if multiple {
+        None
+    } else {
+        start_resp.restore_token().map(str::to_owned)
     };
 
-    let node_id = primary.pipe_wire_node_id();
-    let (width, height) = primary
-        .size()
-        .map(|(w, h)| (u32::try_from(w).ok(), u32::try_from(h).ok()))
-        .unwrap_or((None, None));
-
-    let source_kind = match primary.source_type() {
-        Some(SourceType::WINDOW) => CaptureTargetKind::Window,
-        Some(SourceType::MONITOR) => CaptureTargetKind::Monitor,
-        _ => CaptureTargetKind::PortalPicker,
-    };
-
-    let restore_token = start_resp.restore_token().map(str::to_owned);
+    let streams: Vec<PortalScreenCastStream> = raw_streams
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let node_id = s.pipe_wire_node_id();
+            let (width, height) = s
+                .size()
+                .map(|(w, h)| (u32::try_from(w).ok(), u32::try_from(h).ok()))
+                .unwrap_or((None, None));
+            let source_kind = match s.source_type() {
+                Some(SourceType::WINDOW) => CaptureTargetKind::Window,
+                Some(SourceType::MONITOR) => CaptureTargetKind::Monitor,
+                _ => CaptureTargetKind::PortalPicker,
+            };
+            PortalScreenCastStream {
+                node_id,
+                metadata: ScreenCaptureMetadata {
+                    source_kind,
+                    width,
+                    height,
+                    restore_token: if idx == 0 {
+                        restore_token.clone()
+                    } else {
+                        None
+                    },
+                },
+            }
+        })
+        .collect();
 
     let pw_fd = match proxy
         .open_pipe_wire_remote(&session, Default::default())
@@ -145,24 +242,18 @@ pub(crate) async fn open_screencast_portal(
         }
     };
 
+    let node_ids: Vec<u32> = streams.iter().map(|s| s.node_id).collect();
     tracing::info!(
-        node_id,
-        source_kind = ?source_kind,
-        width = ?width,
-        height = ?height,
+        multiple,
+        stream_count = streams.len(),
+        node_ids = ?node_ids,
         has_restore_token = restore_token.is_some(),
         "XDG ScreenCast portal session started"
     );
 
-    Ok(PortalScreenCastLease {
+    Ok(PortalScreenCastMultiLease {
         pw_fd,
-        node_id,
-        metadata: ScreenCaptureMetadata {
-            source_kind,
-            width,
-            height,
-            restore_token,
-        },
+        streams,
         session,
     })
 }
@@ -334,4 +425,72 @@ fn now_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_stream(
+        node_id: u32,
+        kind: CaptureTargetKind,
+        w: u32,
+        h: u32,
+    ) -> PortalScreenCastStream {
+        PortalScreenCastStream {
+            node_id,
+            metadata: ScreenCaptureMetadata {
+                source_kind: kind,
+                width: Some(w),
+                height: Some(h),
+                restore_token: None,
+            },
+        }
+    }
+
+    #[test]
+    fn dual_portal_stream_plan_maps_two_streams_to_slot_a_and_b_without_second_picker() {
+        let s0 = sample_stream(142, CaptureTargetKind::Window, 1920, 1080);
+        let s1 = sample_stream(143, CaptureTargetKind::Monitor, 2560, 1440);
+        let s2 = sample_stream(144, CaptureTargetKind::Window, 1280, 720);
+
+        // 2 streams -> maps Stream 0 -> Slot A and Stream 1 -> Slot B cleanly.
+        let plan_two = plan_dual_portal_streams(&[s0.clone(), s1.clone()])
+            .expect("2-stream portal response succeeds");
+        assert_eq!(
+            plan_two,
+            DualPortalStreamPlan::DualStreams {
+                slot_a: s0.clone(),
+                slot_b: s1.clone(),
+            }
+        );
+
+        // >= 2 streams (e.g. user checked 3) deterministically picks Stream 0 -> A and Stream 1 -> B.
+        let plan_three = plan_dual_portal_streams(&[s0.clone(), s1.clone(), s2])
+            .expect("3-stream portal response succeeds");
+        assert_eq!(
+            plan_three,
+            DualPortalStreamPlan::DualStreams {
+                slot_a: s0,
+                slot_b: s1,
+            }
+        );
+    }
+
+    #[test]
+    fn dual_portal_stream_plan_handles_single_stream_fallback_and_zero_streams() {
+        // 1 stream returned on a `multiple: true` portal dialog -> SingleStreamFallback for Slot A
+        // so caller opens a second single-source picker ONLY for Slot B.
+        let only = sample_stream(200, CaptureTargetKind::Window, 1600, 900);
+        let plan_one = plan_dual_portal_streams(std::slice::from_ref(&only))
+            .expect("1-stream portal response triggers single-stream fallback");
+        assert_eq!(
+            plan_one,
+            DualPortalStreamPlan::SingleStreamFallback { slot_a: only }
+        );
+
+        // 0 streams -> explicit SourceUnavailable error.
+        let err = plan_dual_portal_streams(&[]).expect_err("0 streams must fail");
+        assert!(matches!(err, MediaError::SourceUnavailable(_)));
+    }
 }

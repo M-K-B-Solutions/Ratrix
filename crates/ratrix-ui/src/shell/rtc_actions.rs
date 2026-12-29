@@ -1124,7 +1124,10 @@ impl RatrixShell {
         // On Wayland portal sessions (<= 1 generic portal target), immediately trigger the
         // compositor portal picker for JUST this slot; on X11 / Windows with enumerated windows,
         // open the Encoder Rack focused on this slot's target list.
-        if self.rtc_state.capture_targets.len() <= 1 {
+        if crate::views::encoder_rack::dual_share_source_selection_mode(
+            &self.rtc_state.capture_targets,
+        ) == crate::views::encoder_rack::DualShareSourceSelectionMode::WaylandPortal
+        {
             self.replace_dual_share_slot(slot, None, None, cx);
         } else {
             self.encoder_rack_form.active_dual_slot_picker = Some(slot);
@@ -1207,10 +1210,11 @@ impl RatrixShell {
     }
 
     pub fn submit_screenshare_config(&mut self, is_update: bool, cx: &mut Context<Self>) {
-        match self
-            .encoder_rack_form
-            .build_validated_config(&self.rtc_state.hardware, cx)
-        {
+        match self.encoder_rack_form.build_validated_config(
+            &self.rtc_state.hardware,
+            &self.rtc_state.capture_targets,
+            cx,
+        ) {
             Ok(cfg) => {
                 if is_update {
                     self.dispatch_rtc(RtcViewCommand::UpdateScreenshare(cfg));

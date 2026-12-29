@@ -4583,7 +4583,7 @@ impl AppState {
                 let effective_event_id = event_id
                     .and_then(|e| {
                         let t = e.trim();
-                        (!t.is_empty()).then(|| t.to_owned())
+                        crate::pagination::is_server_context_event_id(t).then(|| t.to_owned())
                     })
                     .or_else(|| {
                         self.timelines.get(&trimmed).and_then(|tl| {
@@ -4591,10 +4591,16 @@ impl AppState {
                                 .iter()
                                 .rev()
                                 .find(|i| {
-                                    i.event_id.starts_with('$')
-                                        || matches!(i.delivery, DeliveryState::Sent)
+                                    matches!(i.delivery, DeliveryState::Sent)
+                                        && !matches!(
+                                            i.payload,
+                                            TimelinePayload::SystemPinNotice { .. }
+                                                | TimelinePayload::SystemCallNotice { .. }
+                                        )
+                                        && crate::pagination::is_server_context_event_id(
+                                            &i.event_id,
+                                        )
                                 })
-                                .or_else(|| tl.items.last())
                                 .map(|i| i.event_id.clone())
                         })
                     });
@@ -7122,7 +7128,12 @@ impl AppState {
                             if item.sender == *me
                                 && item.thread_root_id.is_none()
                                 && !matches!(item.delivery, DeliveryState::Sending { .. })
-                                && item.event_id.starts_with('$')
+                                && !matches!(
+                                    item.payload,
+                                    TimelinePayload::SystemPinNotice { .. }
+                                        | TimelinePayload::SystemCallNotice { .. }
+                                )
+                                && crate::pagination::is_server_context_event_id(&item.event_id)
                             {
                                 latest_own_main_event_id = Some(item.event_id.clone());
                             }
@@ -19309,5 +19320,88 @@ mod tests {
         assert_eq!(state.forward_state, ForwardMessageState::default());
         assert_eq!(state.public_rooms, PublicRoomDirectoryState::default());
         assert_eq!(state.room_key_backup, RoomKeyBackupState::default());
+    }
+
+    #[test]
+    fn mark_room_as_read_skips_synthetic_call_and_pin_event_ids() {
+        let mut state = AppState::default();
+        let room_id = "!dm:matrix.org".to_owned();
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: room_id.clone(),
+            items: vec![
+                TimelineEventItem {
+                    event_id: "$real_msg_1".to_owned(),
+                    room_id: room_id.clone(),
+                    sender: "@bob:matrix.org".to_owned(),
+                    sender_display_name: Some("Bob".to_owned()),
+                    timestamp_ms: 100,
+                    formatted_time: "00:00:00".to_owned(),
+                    payload: TimelinePayload::Text {
+                        body: "hello".to_owned(),
+                        inline_emotes: BTreeMap::new(),
+                    },
+                    in_reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: Vec::new(),
+                    is_encrypted: true,
+                    delivery: DeliveryState::Sent,
+                    is_edited: false,
+                    latest_edit_ts_ms: None,
+                },
+                TimelineEventItem {
+                    event_id: "$notif99:call".to_owned(),
+                    room_id: room_id.clone(),
+                    sender: "@bob:matrix.org".to_owned(),
+                    sender_display_name: Some("Bob".to_owned()),
+                    timestamp_ms: 200,
+                    formatted_time: "00:00:01".to_owned(),
+                    payload: TimelinePayload::SystemCallNotice {
+                        kind: crate::domain::CallNoticeKind::Missed,
+                        caller_mxid: "@bob:matrix.org".to_owned(),
+                        caller_display_name: Some("Bob".to_owned()),
+                        duration_secs: None,
+                        notification_event_id: Some("$notif99".to_owned()),
+                    },
+                    in_reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: Vec::new(),
+                    is_encrypted: true,
+                    delivery: DeliveryState::Sent,
+                    is_edited: false,
+                    latest_edit_ts_ms: None,
+                },
+            ],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+
+        // Passing a synthetic `$...:call` ID explicitly must never leak into BackendEffect::MarkRoomAsRead;
+        // it must fall back to the newest real server event (`$real_msg_1`).
+        let out_explicit = state.reduce_command(CoreCommand::MarkRoomAsRead {
+            room_id: room_id.clone(),
+            event_id: Some("$notif99:call".to_owned()),
+        });
+        assert_eq!(
+            out_explicit.effects,
+            vec![BackendEffect::MarkRoomAsRead {
+                room_id: room_id.clone(),
+                event_id: Some("$real_msg_1".to_owned()),
+            }]
+        );
+
+        // Passing `None` must also skip `$notif99:call` and choose `$real_msg_1`.
+        let out_none = state.reduce_command(CoreCommand::MarkRoomAsRead {
+            room_id,
+            event_id: None,
+        });
+        assert_eq!(
+            out_none.effects,
+            vec![BackendEffect::MarkRoomAsRead {
+                room_id: "!dm:matrix.org".to_owned(),
+                event_id: Some("$real_msg_1".to_owned()),
+            }]
+        );
     }
 }

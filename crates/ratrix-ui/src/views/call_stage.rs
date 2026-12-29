@@ -3505,7 +3505,7 @@ pub fn render_call_stage(
                         .child(
                             mono_toggle_button(
                                 "stage-dual-5050",
-                                "50/50",
+                                "[A|B]",
                                 is_composite && cur_layout == UiDualShareLayout::SideBySide,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3515,7 +3515,7 @@ pub fn render_call_stage(
                         .child(
                             mono_toggle_button(
                                 "stage-dual-stack",
-                                "STACK",
+                                "[A/B]",
                                 is_composite && cur_layout == UiDualShareLayout::TopBottom,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3525,7 +3525,7 @@ pub fn render_call_stage(
                         .child(
                             mono_toggle_button(
                                 "stage-dual-7030",
-                                "70/30",
+                                "[70/30]",
                                 is_composite && cur_layout == UiDualShareLayout::FocusSide,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3535,7 +3535,7 @@ pub fn render_call_stage(
                         .child(
                             mono_toggle_button(
                                 "stage-dual-pip",
-                                "PiP",
+                                "[PiP]",
                                 is_composite && cur_layout.is_pip(),
                             )
                             .on_click(cx.listener(
@@ -3577,10 +3577,11 @@ pub fn render_call_stage(
                                 .bg(mono_rgb(palette::BORDER_SUBTLE)),
                         )
                         .child(
-                            mono_toggle_button("stage-dual-swap", "[SWAP A↔B]", dual.swapped)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            mono_toggle_button("stage-dual-swap", "[SWAP]", dual.swapped).on_click(
+                                cx.listener(|this, _, _, cx| {
                                     this.swap_dual_share_slots(cx);
-                                })),
+                                }),
+                            ),
                         )
                         .child(
                             mono_toggle_button(
@@ -3603,7 +3604,7 @@ pub fn render_call_stage(
                             })),
                         )
                         .child(
-                            mono_ghost_button("stage-dual-replace-a", "[REPLACE A]").on_click(
+                            mono_ghost_button("stage-dual-replace-a", "[CHANGE A]").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.trigger_call_stage_replace_dual_slot(
                                         UiDualShareSlot::SlotA,
@@ -3613,7 +3614,7 @@ pub fn render_call_stage(
                             ),
                         )
                         .child(
-                            mono_ghost_button("stage-dual-replace-b", "[REPLACE B]").on_click(
+                            mono_ghost_button("stage-dual-replace-b", "[CHANGE B]").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.trigger_call_stage_replace_dual_slot(
                                         UiDualShareSlot::SlotB,

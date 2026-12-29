@@ -1060,6 +1060,10 @@ pub trait MatrixBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(u64, u64), BackendError>> + Send {
         async { Err(BackendError::NotAuthenticated) }
     }
+
+    /// Notifies the backend of the currently focused room so automatic UTD key-backup fetches
+    /// prioritize the active room instead of firing a startup burst across background rooms.
+    fn set_active_room(&self, _room_id: Option<&str>) {}
 }
 
 /// Zero-network backend implementation used for offline UI tests or `--no-default-features` builds.

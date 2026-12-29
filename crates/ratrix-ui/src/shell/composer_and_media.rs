@@ -324,7 +324,12 @@ impl RatrixShell {
             .rev()
             .find(|i| {
                 !matches!(i.delivery, ratrix_core::DeliveryState::Sending { .. })
-                    && i.event_id.starts_with('$')
+                    && !matches!(
+                        i.payload,
+                        ratrix_core::TimelinePayload::SystemPinNotice { .. }
+                            | ratrix_core::TimelinePayload::SystemCallNotice { .. }
+                    )
+                    && ratrix_core::is_server_context_event_id(&i.event_id)
             })
             .map(|i| i.event_id.clone());
         let Some(latest_eid) = latest_eid else {
