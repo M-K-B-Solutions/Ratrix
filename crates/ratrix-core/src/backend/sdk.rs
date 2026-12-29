@@ -6101,7 +6101,10 @@ impl MatrixBackend for MatrixSdkBackend {
                 };
 
                 let can_notify_room = room_can_notify_room(&room, client.user_id()).await;
-                if let Some(mentions) = build_outbound_mentions(&req.body, can_notify_room) {
+                let joined_member_ids = room_joined_member_ids_for_mentions(&room, &req.body).await;
+                if let Some(mentions) =
+                    build_outbound_mentions(&req.body, can_notify_room, &joined_member_ids)
+                {
                     content = content.add_mentions(mentions);
                 }
 
@@ -6380,7 +6383,10 @@ impl MatrixBackend for MatrixSdkBackend {
                 None => RoomMessageEventContentWithoutRelation::text_plain(&req.new_body),
             };
             let can_notify_room = room_can_notify_room(&room, client.user_id()).await;
-            if let Some(mentions) = build_outbound_mentions(&req.new_body, can_notify_room) {
+            let joined_member_ids = room_joined_member_ids_for_mentions(&room, &req.new_body).await;
+            if let Some(mentions) =
+                build_outbound_mentions(&req.new_body, can_notify_room, &joined_member_ids)
+            {
                 base_content = base_content.add_mentions(mentions);
             }
             let edit_content = room
@@ -14679,11 +14685,17 @@ fn apply_canonical_alias_action(
 }
 
 /// Builds Matrix `m.mentions` payload for outbound sends and edits, combining explicit
-/// `@user:server` user IDs with `@room` (strictly gated on `can_notify_room`).
-fn build_outbound_mentions(body: &str, can_notify_room: bool) -> Option<Mentions> {
+/// `@user:server` user IDs (strictly filtered to `joined_member_ids` of the target room)
+/// with `@room` (strictly gated on `can_notify_room`).
+fn build_outbound_mentions(
+    body: &str,
+    can_notify_room: bool,
+    joined_member_ids: &BTreeSet<OwnedUserId>,
+) -> Option<Mentions> {
     let user_ids: Vec<OwnedUserId> = extract_mentioned_user_ids(body)
         .into_iter()
         .filter_map(|id| UserId::parse(&id).ok())
+        .filter(|uid| joined_member_ids.contains(uid))
         .collect();
     let room_mention = can_notify_room && body_contains_room_mention(body);
     if user_ids.is_empty() && !room_mention {
@@ -14698,6 +14710,26 @@ fn build_outbound_mentions(body: &str, can_notify_room: bool) -> Option<Mentions
         mentions.user_ids.extend(user_ids);
     }
     Some(mentions)
+}
+
+/// Fetches the set of currently joined member user IDs for `room` only when `body`
+/// contains at least one `@user:server` token, avoiding extra store/network work on
+/// regular messages without user mentions.
+async fn room_joined_member_ids_for_mentions(room: &Room, body: &str) -> BTreeSet<OwnedUserId> {
+    if extract_mentioned_user_ids(body).is_empty() {
+        return BTreeSet::new();
+    }
+    let members = match room.members(RoomMemberships::JOIN).await {
+        Ok(members) => members,
+        Err(_) => room
+            .members_no_sync(RoomMemberships::JOIN)
+            .await
+            .unwrap_or_default(),
+    };
+    members
+        .into_iter()
+        .map(|m| m.user_id().to_owned())
+        .collect()
 }
 
 /// Ensures outbound messages containing `@user:server` mentions emit standard Matrix HTML
@@ -14736,18 +14768,37 @@ mod tests {
 
     #[test]
     fn outbound_mentions_gate_room_on_power_level_and_emit_html_fallback() {
-        let user_only = build_outbound_mentions("hi @alice:hs and @room", false)
-            .expect("explicit user mention present");
+        let joined: BTreeSet<OwnedUserId> = [
+            UserId::parse("@alice:hs").expect("alice"),
+            UserId::parse("@bob:hs").expect("bob"),
+        ]
+        .into_iter()
+        .collect();
+
+        let user_only =
+            build_outbound_mentions("hi @alice:hs, @outsider:hs and @room", false, &joined)
+                .expect("explicit joined user mention present");
         assert!(!user_only.room);
         assert_eq!(user_only.user_ids.len(), 1);
         assert!(user_only.user_ids.iter().any(|u| u.as_str() == "@alice:hs"));
+        assert!(!user_only
+            .user_ids
+            .iter()
+            .any(|u| u.as_str() == "@outsider:hs"));
 
-        let room_denied = build_outbound_mentions("@room wake up", false);
+        let non_member_only = build_outbound_mentions("hi @outsider:hs", false, &joined);
+        assert!(
+            non_member_only.is_none(),
+            "non-member user IDs must never leak into outgoing m.mentions"
+        );
+
+        let room_denied = build_outbound_mentions("@room wake up", false, &joined);
         assert!(room_denied.is_none());
 
-        let room_allowed = build_outbound_mentions("@room and @bob:hs", true)
-            .expect("room + user mentions present");
+        let room_allowed = build_outbound_mentions("@room and @bob:hs @stranger:hs", true, &joined)
+            .expect("room + joined user mentions present");
         assert!(room_allowed.room);
+        assert_eq!(room_allowed.user_ids.len(), 1);
         assert!(room_allowed
             .user_ids
             .iter()

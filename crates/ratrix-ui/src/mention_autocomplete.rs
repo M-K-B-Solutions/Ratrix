@@ -3,7 +3,10 @@
 
 use std::{collections::BTreeSet, ops::Range};
 
-use ratrix_core::{mxid_localpart, RoomItem, RoomMembersSnapshot, TimelineEventItem};
+use ratrix_core::{
+    mxid_localpart, AppState, RoomItem, RoomMemberMembership, RoomMembersSnapshot,
+    TimelineEventItem,
+};
 
 /// Maximum candidates displayed simultaneously in the inline `@mention` autocomplete popup.
 pub const MAX_MENTION_CANDIDATES: usize = 8;
@@ -84,18 +87,17 @@ pub fn extract_mention_trigger(
     })
 }
 
-/// Collects deduplicated mention candidates from:
-/// 1. `RoomMembersSnapshot` (preferred for authoritative display names),
-/// 2. Instant DM peer seeding from `room` topology metadata (`is_direct` + `dm_peer_mxid`),
-///    so `@` works immediately in DMs even before `FetchRoomMembers` completes,
-/// 3. Visible timeline senders, and
-/// 4. `@room` when `can_notify_room` is `true` (gated on `notifications.room` power level).
+/// Collects deduplicated mention candidates strictly from:
+/// 1. `RoomMembersSnapshot` entries with `RoomMemberMembership::Joined` (excluding `own_user_id`),
+///    never falling back to DM contacts, invited/left/banned users, or historical timeline senders,
+/// 2. `@room` when `can_notify_room` is `true` and the room is not a 1:1 DM (`!is_direct`).
 ///
-/// Excludes `own_user_id`.
+/// `_timeline` is accepted for call-site compatibility and intentionally ignored so departed,
+/// kicked, or banned historical senders never leak into `@` autocomplete.
 pub fn collect_mention_candidates(
     members: Option<&RoomMembersSnapshot>,
     room: Option<&RoomItem>,
-    timeline: &[&TimelineEventItem],
+    _timeline: &[&TimelineEventItem],
     own_user_id: Option<&str>,
     can_notify_room: bool,
 ) -> Vec<MentionCandidate> {
@@ -104,6 +106,9 @@ pub fn collect_mention_candidates(
 
     if let Some(snap) = members {
         for m in &snap.members {
+            if m.membership != RoomMemberMembership::Joined {
+                continue;
+            }
             let uid = m.user_id.trim();
             if uid.is_empty() || own_user_id == Some(uid) {
                 continue;
@@ -125,53 +130,6 @@ pub fn collect_mention_candidates(
         }
     }
 
-    // Instant DM peer seeding from room topology metadata (works before FetchRoomMembers finishes).
-    if let Some(dm_room) = room.filter(|r| r.is_direct) {
-        if let Some(peer_mxid) = dm_room.dm_peer_mxid.as_deref().map(str::trim) {
-            if !peer_mxid.is_empty()
-                && own_user_id != Some(peer_mxid)
-                && seen.insert(peer_mxid.to_owned())
-            {
-                let localpart = mxid_localpart(peer_mxid).to_owned();
-                let room_name = dm_room.name.trim();
-                let display_name =
-                    if !room_name.is_empty() && room_name != dm_room.id && room_name != peer_mxid {
-                        room_name.to_owned()
-                    } else {
-                        localpart.clone()
-                    };
-                out.push(MentionCandidate {
-                    user_id: peer_mxid.to_owned(),
-                    display_name,
-                    localpart,
-                });
-            }
-        }
-    }
-
-    for item in timeline {
-        let uid = item.sender.trim();
-        if uid.is_empty() || own_user_id == Some(uid) {
-            continue;
-        }
-        if !seen.insert(uid.to_owned()) {
-            continue;
-        }
-        let localpart = mxid_localpart(uid).to_owned();
-        let display_name = item
-            .sender_display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| localpart.clone());
-        out.push(MentionCandidate {
-            user_id: uid.to_owned(),
-            display_name,
-            localpart,
-        });
-    }
-
     if can_notify_room
         && !room.is_some_and(|r| r.is_direct)
         && seen.insert(ROOM_MENTION_ID.to_owned())
@@ -184,6 +142,24 @@ pub fn collect_mention_candidates(
     }
 
     out
+}
+
+/// Collects mention candidates strictly scoped to the currently active room in `state`.
+///
+/// Never falls back to DM contacts, other rooms, Space-level members, or historical timeline
+/// senders when the active room's `RoomMembersSnapshot` is not yet hydrated.
+pub fn collect_active_room_mention_candidates(state: &AppState) -> Vec<MentionCandidate> {
+    let room_id = state.active_room_id.trim();
+    if room_id.is_empty() {
+        return Vec::new();
+    }
+    collect_mention_candidates(
+        state.room_members_for(room_id),
+        state.active_room(),
+        &[],
+        state.auth.user_id(),
+        state.can_notify_room(room_id),
+    )
 }
 
 /// Ranks mention candidates by match quality against `query`:
@@ -278,27 +254,38 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::Arc};
 
     use ratrix_core::{
-        DeliveryState, RoomMemberItem, RoomMemberMembership, RoomMemberRole, RoomMembersSnapshot,
-        TimelineEventItem, TimelinePayload,
+        AppState, AuthState, BannedMemberItem, DeliveryState, KnockedMemberItem, RoomItem,
+        RoomKind, RoomMemberItem, RoomMemberMembership, RoomMemberRole, RoomMembersSnapshot,
+        RoomTimelineState, SessionMeta, SpaceItem, TimelineEventItem, TimelinePayload,
+        SYNTHETIC_DM_SPACE_ID,
     };
 
     use super::{
-        build_mention_replacement, collect_mention_candidates, extract_mention_trigger,
-        rank_mention_candidates, MentionCandidate,
+        build_mention_replacement, collect_active_room_mention_candidates,
+        collect_mention_candidates, extract_mention_trigger, rank_mention_candidates,
+        MentionCandidate,
     };
 
-    fn member(user_id: &str, display_name: &str) -> RoomMemberItem {
+    fn member_with_membership(
+        user_id: &str,
+        display_name: &str,
+        membership: RoomMemberMembership,
+    ) -> RoomMemberItem {
         RoomMemberItem {
             user_id: user_id.to_owned(),
             display_name: display_name.to_owned(),
             avatar_url: None,
-            membership: RoomMemberMembership::Joined,
+            membership,
             power_level: 0,
             role: RoomMemberRole::Member,
         }
+    }
+
+    fn member(user_id: &str, display_name: &str) -> RoomMemberItem {
+        member_with_membership(user_id, display_name, RoomMemberMembership::Joined)
     }
 
     fn timeline_msg(id: &str, sender: &str, display_name: Option<&str>) -> TimelineEventItem {
@@ -322,6 +309,40 @@ mod tests {
             is_edited: false,
             latest_edit_ts_ms: None,
         }
+    }
+
+    fn make_room(
+        id: &str,
+        space_id: &str,
+        name: &str,
+        is_direct: bool,
+        dm_peer: Option<&str>,
+    ) -> RoomItem {
+        RoomItem {
+            id: id.to_owned(),
+            space_id: space_id.to_owned(),
+            name: name.to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Text,
+            is_encrypted: is_direct,
+            is_direct,
+            dm_peer_mxid: dm_peer.map(str::to_owned),
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+            last_activity_ts: None,
+        }
+    }
+
+    fn logged_in_state(own_uid: &str) -> AppState {
+        let mut state = AppState::default();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "https://hs.example".to_owned(),
+            user_id: own_uid.to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        });
+        state
     }
 
     #[test]
@@ -354,19 +375,40 @@ mod tests {
     }
 
     #[test]
-    fn collect_candidates_merges_members_and_timeline_excludes_self_and_dedups() {
+    fn collect_candidates_only_includes_joined_members_and_excludes_self_and_non_joined() {
         let snap = RoomMembersSnapshot {
             members: vec![
                 member("@me:hs", "Myself"),
                 member("@alice:hs", "Alice"),
                 member("@blank:hs", "   "),
+                member_with_membership(
+                    "@invited:hs",
+                    "Invited User",
+                    RoomMemberMembership::Invited,
+                ),
             ],
+            banned_members: vec![BannedMemberItem {
+                user_id: "@banned:hs".to_owned(),
+                display_name: "Banned User".to_owned(),
+                avatar_url: None,
+                reason: None,
+                power_level: 0,
+            }],
+            knocked_members: vec![KnockedMemberItem {
+                user_id: "@knocked:hs".to_owned(),
+                display_name: "Knocked User".to_owned(),
+                avatar_url: None,
+                reason: None,
+                power_level: 0,
+            }],
             ..Default::default()
         };
+        // Historical timeline senders who left, were kicked, or were banned must NOT appear.
         let t1 = timeline_msg("$1", "@alice:hs", Some("Alice Old"));
-        let t2 = timeline_msg("$2", "@bob:hs", Some("Bob"));
-        let t3 = timeline_msg("$3", "@me:hs", Some("Myself"));
-        let tl = [&t1, &t2, &t3];
+        let t2 = timeline_msg("$2", "@left_former:hs", Some("Left Former"));
+        let t3 = timeline_msg("$3", "@banned:hs", Some("Banned User"));
+        let t4 = timeline_msg("$4", "@me:hs", Some("Myself"));
+        let tl = [&t1, &t2, &t3, &t4];
 
         let collected = collect_mention_candidates(Some(&snap), None, &tl, Some("@me:hs"), false);
         assert_eq!(
@@ -381,11 +423,6 @@ mod tests {
                     user_id: "@blank:hs".to_owned(),
                     display_name: "blank".to_owned(),
                     localpart: "blank".to_owned(),
-                },
-                MentionCandidate {
-                    user_id: "@bob:hs".to_owned(),
-                    display_name: "Bob".to_owned(),
-                    localpart: "bob".to_owned(),
                 },
             ]
         );
@@ -439,26 +476,27 @@ mod tests {
     }
 
     #[test]
-    fn instant_dm_peer_seeding_and_room_mention_gating() {
-        use ratrix_core::{RoomItem, RoomKind, SYNTHETIC_DM_SPACE_ID};
-
-        let dm_room = RoomItem {
-            id: "!dm:hs".to_owned(),
-            space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
-            name: "Alice Wonder".to_owned(),
-            topic: String::new(),
-            kind: RoomKind::Text,
-            is_encrypted: true,
-            is_direct: true,
-            dm_peer_mxid: Some("@alice:hs".to_owned()),
-            is_invited: false,
-            unread_count: 0,
-            active_participants: 0,
-            last_activity_ts: None,
+    fn room_mention_gating_excludes_dms_and_respects_power_level() {
+        let dm_room = make_room(
+            "!dm:hs",
+            SYNTHETIC_DM_SPACE_ID,
+            "Alice Wonder",
+            true,
+            Some("@alice:hs"),
+        );
+        let dm_snap = RoomMembersSnapshot {
+            members: vec![
+                member("@me:hs", "Myself"),
+                member("@alice:hs", "Alice Wonder"),
+            ],
+            local_power_level: 100,
+            notifications_room: 50,
+            ..Default::default()
         };
 
-        // Even with members=None and empty timeline, DM peer is immediately seeded and @room is excluded in DMs.
-        let dm_cands = collect_mention_candidates(None, Some(&dm_room), &[], Some("@me:hs"), true);
+        // Joined DM peer appears once hydrated, and @room is excluded in 1:1 DMs.
+        let dm_cands =
+            collect_mention_candidates(Some(&dm_snap), Some(&dm_room), &[], Some("@me:hs"), true);
         assert_eq!(
             dm_cands,
             vec![MentionCandidate {
@@ -468,20 +506,7 @@ mod tests {
             }]
         );
 
-        let group_room = RoomItem {
-            id: "!grp:hs".to_owned(),
-            space_id: "!sp:hs".to_owned(),
-            name: "general".to_owned(),
-            topic: String::new(),
-            kind: RoomKind::Text,
-            is_encrypted: false,
-            is_direct: false,
-            dm_peer_mxid: None,
-            is_invited: false,
-            unread_count: 0,
-            active_participants: 0,
-            last_activity_ts: None,
-        };
+        let group_room = make_room("!grp:hs", "!sp:hs", "general", false, None);
 
         // @room is excluded when can_notify_room == false.
         let denied =
@@ -496,5 +521,163 @@ mod tests {
         let ranked = rank_mention_candidates(&allowed, "ro", 8);
         assert_eq!(ranked[0].user_id, "@room");
         assert_eq!(build_mention_replacement(&ranked[0].user_id), "@room ");
+    }
+
+    #[test]
+    fn excludes_non_member_friends_dm_peers_and_space_only_members() {
+        let mut state = logged_in_state("@me:hs");
+        state.spaces = Arc::new(vec![SpaceItem {
+            id: "!space:hs".to_owned(),
+            code: "EN".to_owned(),
+            name: "Engineering".to_owned(),
+            child_room_ids: vec!["!chan_a:hs".to_owned()],
+            is_synthetic_dm_bucket: false,
+        }]);
+        state.rooms = Arc::new(vec![
+            make_room("!chan_a:hs", "!space:hs", "general", false, None),
+            make_room(
+                "!dm_friend:hs",
+                SYNTHETIC_DM_SPACE_ID,
+                "Best Friend",
+                true,
+                Some("@friend:hs"),
+            ),
+        ]);
+        state.active_room_id = "!chan_a:hs".to_owned();
+
+        let members = Arc::make_mut(&mut state.room_members);
+        // Active room only has @me:hs and @alice:hs joined.
+        members.insert(
+            "!chan_a:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![member("@me:hs", "Myself"), member("@alice:hs", "Alice")],
+                local_power_level: 0,
+                notifications_room: 50,
+                ..Default::default()
+            }),
+        );
+        // DM room has @friend:hs joined.
+        members.insert(
+            "!dm_friend:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![
+                    member("@me:hs", "Myself"),
+                    member("@friend:hs", "Best Friend"),
+                ],
+                ..Default::default()
+            }),
+        );
+        // Parent Space has @space_only:hs who has NOT joined !chan_a:hs.
+        members.insert(
+            "!space:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![
+                    member("@me:hs", "Myself"),
+                    member("@alice:hs", "Alice"),
+                    member("@space_only:hs", "Space Only"),
+                ],
+                ..Default::default()
+            }),
+        );
+
+        let cands = collect_active_room_mention_candidates(&state);
+        let ids: Vec<&str> = cands.iter().map(|c| c.user_id.as_str()).collect();
+        assert_eq!(ids, vec!["@alice:hs"]);
+    }
+
+    #[test]
+    fn switching_rooms_updates_candidates_immediately_with_zero_cross_room_leakage() {
+        let mut state = logged_in_state("@me:hs");
+        state.rooms = Arc::new(vec![
+            make_room("!room_a:hs", "!space:hs", "alpha", false, None),
+            make_room("!room_b:hs", "!space:hs", "beta", false, None),
+        ]);
+        let members = Arc::make_mut(&mut state.room_members);
+        members.insert(
+            "!room_a:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![member("@me:hs", "Myself"), member("@alice_a:hs", "Alice A")],
+                local_power_level: 100,
+                notifications_room: 50,
+                ..Default::default()
+            }),
+        );
+        members.insert(
+            "!room_b:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![member("@me:hs", "Myself"), member("@bob_b:hs", "Bob B")],
+                local_power_level: 0,
+                notifications_room: 50,
+                ..Default::default()
+            }),
+        );
+
+        state.active_room_id = "!room_a:hs".to_owned();
+        let a_ids: Vec<String> = collect_active_room_mention_candidates(&state)
+            .into_iter()
+            .map(|c| c.user_id)
+            .collect();
+        assert_eq!(a_ids, vec!["@alice_a:hs", "@room"]);
+
+        // Switch immediately to Room B: Room A's members and @room privilege must not leak.
+        state.active_room_id = "!room_b:hs".to_owned();
+        let b_ids: Vec<String> = collect_active_room_mention_candidates(&state)
+            .into_iter()
+            .map(|c| c.user_id)
+            .collect();
+        assert_eq!(b_ids, vec!["@bob_b:hs"]);
+    }
+
+    #[test]
+    fn unhydrated_active_room_never_falls_back_to_dm_contacts_or_timeline() {
+        let mut state = logged_in_state("@me:hs");
+        state.rooms = Arc::new(vec![
+            make_room("!cold_room:hs", "!space:hs", "cold", false, None),
+            make_room(
+                "!cold_dm:hs",
+                SYNTHETIC_DM_SPACE_ID,
+                "Cold DM",
+                true,
+                Some("@cold_peer:hs"),
+            ),
+            make_room(
+                "!other_dm:hs",
+                SYNTHETIC_DM_SPACE_ID,
+                "Other Friend",
+                true,
+                Some("@friend:hs"),
+            ),
+        ]);
+        // Populate another DM's members and a historical timeline in !cold_room:hs,
+        // but leave !cold_room:hs and !cold_dm:hs unhydrated in state.room_members.
+        Arc::make_mut(&mut state.room_members).insert(
+            "!other_dm:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![
+                    member("@me:hs", "Myself"),
+                    member("@friend:hs", "Other Friend"),
+                ],
+                ..Default::default()
+            }),
+        );
+        Arc::make_mut(&mut state.timelines).insert(
+            "!cold_room:hs".to_owned(),
+            Arc::new(RoomTimelineState {
+                items: vec![timeline_msg("$1", "@departed:hs", Some("Departed"))],
+                ..Default::default()
+            }),
+        );
+
+        state.active_room_id = "!cold_room:hs".to_owned();
+        assert!(
+            collect_active_room_mention_candidates(&state).is_empty(),
+            "unhydrated group room must not fall back to DM contacts or timeline senders"
+        );
+
+        state.active_room_id = "!cold_dm:hs".to_owned();
+        assert!(
+            collect_active_room_mention_candidates(&state).is_empty(),
+            "unhydrated DM must wait for RoomMembersSnapshot instead of seeding dm_peer_mxid"
+        );
     }
 }

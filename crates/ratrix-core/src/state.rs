@@ -1033,8 +1033,11 @@ impl AppState {
     }
 
     /// Returns `true` when the local user has sufficient power level to trigger `@room`
-    /// notifications in `room_id` (`notifications.room`).
+    /// notifications in `room_id` (`notifications.room`). Always `false` in 1:1 DMs.
     pub fn can_notify_room(&self, room_id: &str) -> bool {
+        if self.rooms.iter().any(|r| r.id == room_id && r.is_direct) {
+            return false;
+        }
         if let Some(snap) = self.room_members.get(room_id) {
             return snap.can_notify_room();
         }
@@ -1061,49 +1064,36 @@ impl AppState {
         false
     }
 
-    /// Resolves known `user_id -> display_name` mappings for `room_id` from room members,
-    /// DM peer topology metadata, and timeline senders for outbound HTML mention pills.
+    /// Resolves known `user_id -> display_name` mappings for joined members of `room_id`
+    /// for outbound HTML mention pills.
     pub fn mention_display_names_for_room(&self, room_id: &str) -> BTreeMap<String, String> {
         let mut names = BTreeMap::new();
         if let Some(snap) = self.room_members.get(room_id) {
             for m in &snap.members {
+                if m.membership != RoomMemberMembership::Joined {
+                    continue;
+                }
                 let uid = m.user_id.trim();
                 let dn = m.display_name.trim();
                 if !uid.is_empty() && !dn.is_empty() {
                     names.insert(uid.to_owned(), dn.to_owned());
                 }
             }
+            return names;
         }
-        if let Some(room) = self.rooms.iter().find(|r| r.id == room_id) {
-            if room.is_direct {
-                if let Some(peer_mxid) = room.dm_peer_mxid.as_deref().map(str::trim) {
-                    if !peer_mxid.is_empty() && !names.contains_key(peer_mxid) {
-                        let room_name = room.name.trim();
-                        let label = if !room_name.is_empty()
-                            && room_name != room.id
-                            && room_name != peer_mxid
-                        {
-                            room_name.to_owned()
-                        } else {
-                            mxid_localpart(peer_mxid).to_owned()
-                        };
-                        names.insert(peer_mxid.to_owned(), label);
-                    }
-                }
-            }
-        }
-        if let Some(tl) = self.timelines.get(room_id) {
-            for item in tl.items.iter().rev() {
-                let uid = item.sender.trim();
-                if !uid.is_empty() && !names.contains_key(uid) {
-                    if let Some(dn) = item
-                        .sender_display_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+        if let Some(room) = self.rooms.iter().find(|r| r.id == room_id && r.is_direct) {
+            if let Some(peer_mxid) = room.dm_peer_mxid.as_deref().map(str::trim) {
+                if !peer_mxid.is_empty() {
+                    let room_name = room.name.trim();
+                    let label = if !room_name.is_empty()
+                        && room_name != room.id
+                        && room_name != peer_mxid
                     {
-                        names.insert(uid.to_owned(), dn.to_owned());
-                    }
+                        room_name.to_owned()
+                    } else {
+                        mxid_localpart(peer_mxid).to_owned()
+                    };
+                    names.insert(peer_mxid.to_owned(), label);
                 }
             }
         }

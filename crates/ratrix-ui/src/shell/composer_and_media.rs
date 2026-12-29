@@ -21,7 +21,7 @@ use crate::{
     },
     media_assets::{decode_bytes_to_render_image, probe_image_dimensions, MAX_SOURCE_DIMENSION},
     mention_autocomplete::{
-        build_mention_replacement, collect_mention_candidates, extract_mention_trigger,
+        build_mention_replacement, collect_active_room_mention_candidates, extract_mention_trigger,
         rank_mention_candidates, MentionCandidate, MentionTrigger, MAX_MENTION_CANDIDATES,
     },
     modals::pack_manager_modal::StagedPackImage,
@@ -160,6 +160,9 @@ impl RatrixShell {
         if room_id.trim().is_empty() {
             return None;
         }
+        if target == PickerTarget::Thread && self.state.active_thread_root_id.is_none() {
+            return None;
+        }
         let (input_ent, ac) = match target {
             PickerTarget::Main => (&self.composer_input, &self.main_mention_autocomplete),
             PickerTarget::Thread => (
@@ -175,17 +178,7 @@ impl RatrixShell {
                 return None;
             }
         }
-        let timeline = match target {
-            PickerTarget::Main => self.state.main_timeline_for_active_room(),
-            PickerTarget::Thread => self.state.thread_timeline_for_active_room(),
-        };
-        let collected = collect_mention_candidates(
-            self.state.room_members_for(room_id),
-            self.state.active_room(),
-            &timeline,
-            self.state.auth.user_id(),
-            self.state.can_notify_room(room_id),
-        );
+        let collected = collect_active_room_mention_candidates(&self.state);
         let candidates =
             rank_mention_candidates(&collected, &trigger.query, MAX_MENTION_CANDIDATES);
         if candidates.is_empty() {
@@ -432,6 +425,7 @@ impl RatrixShell {
                 mention_ac.selected_idx = 0;
                 if current_mention_trig.is_some()
                     && !self.state.active_room_id.trim().is_empty()
+                    && !self.state.active_room().is_some_and(|r| r.is_invited)
                     && self
                         .state
                         .room_members_for(&self.state.active_room_id)
