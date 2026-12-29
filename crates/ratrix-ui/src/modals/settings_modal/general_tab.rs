@@ -657,13 +657,26 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
                 .child(mono_section_overline("Updates & About"))
                 .child(
                     div()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                        .child(SharedString::from(format!(
-                            "v{} · {}",
-                            upd.current_version, upd.install_method_label
-                        ))),
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(format!(
+                                    "v{} · {}",
+                                    upd.current_version, upd.install_method_label
+                                ))),
+                        )
+                        .child(
+                            mono_ghost_button("settings-whats-new-btn", "[WHAT'S NEW]").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_whats_new_modal(cx);
+                                }),
+                            ),
+                        ),
                 ),
         )
         .child(

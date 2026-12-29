@@ -283,6 +283,7 @@ pub struct RatrixShell {
     window_lifecycle: WindowLifecycleState,
     timeline_sync: TimelineSyncState,
     toasts_and_updates: ToastAndUpdateState,
+    whats_new_modal: Option<(crate::whats_new::ResolvedWhatsNew, bool)>,
     composer_runtime: ComposerRuntimeState,
     _subscriptions: Vec<Subscription>,
 }
@@ -1425,6 +1426,7 @@ impl RatrixShell {
                 update_banner_dismissed_version: None,
                 update_toast: None,
             },
+            whats_new_modal: None,
             composer_runtime: ComposerRuntimeState {
                 mention_members_fetched_rooms: HashSet::new(),
                 avatar_members_fetched_rooms: HashSet::new(),

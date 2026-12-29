@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -334,6 +335,66 @@ def validate_release_signing(root: pathlib.Path) -> None:
             raise ValidationError(f"release.yml missing '{tok}'")
 
 
+def validate_whats_new_manifest(root: pathlib.Path) -> None:
+    manifest_path = root / "assets/whats_new.json"
+    if not manifest_path.is_file():
+        raise ValidationError(f"Missing release notes manifest: {manifest_path}")
+    cargo_toml = root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        raise ValidationError(f"Missing Cargo.toml: {cargo_toml}")
+
+    cargo_text = cargo_toml.read_text(encoding="utf-8")
+    in_ws_pkg = False
+    workspace_version: str | None = None
+    for line in cargo_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_ws_pkg = stripped == "[workspace.package]"
+            continue
+        if in_ws_pkg:
+            m = re.match(r'^version\s*=\s*"([^"]+)"$', stripped)
+            if m:
+                workspace_version = m.group(1).strip()
+                break
+    if not workspace_version:
+        raise ValidationError(f"Could not read [workspace.package].version from {cargo_toml}")
+
+    try:
+        entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"Invalid JSON in {manifest_path}: {exc}") from exc
+
+    if not isinstance(entries, list) or not entries:
+        raise ValidationError(f"{manifest_path} must be a non-empty JSON array")
+
+    def _norm(ver: str) -> str:
+        return ver.strip().lstrip("vV")
+
+    matching = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("version"), str)
+        and _norm(entry["version"]) == _norm(workspace_version)
+    ]
+    if not matching:
+        raise ValidationError(
+            f"{manifest_path} missing entry for Cargo.toml workspace.package.version '{workspace_version}'"
+        )
+
+    entry = matching[0]
+    bullets: list[str] = []
+    for key in ("all", "linux", "windows"):
+        vals = entry.get(key, [])
+        if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
+            raise ValidationError(f"{manifest_path} entry '{workspace_version}' field '{key}' must be a list of strings")
+        bullets.extend(v.strip() for v in vals if v.strip())
+    if not bullets:
+        raise ValidationError(
+            f"{manifest_path} entry '{workspace_version}' must contain at least one non-empty bullet across all/linux/windows"
+        )
+
+
 def validate_repo(root: pathlib.Path) -> int:
     suites = (
         validate_install_script,
@@ -342,6 +403,7 @@ def validate_repo(root: pathlib.Path) -> int:
         validate_windows_installer,
         validate_winget_and_signing_docs,
         validate_release_signing,
+        validate_whats_new_manifest,
     )
     for check in suites:
         check(root)
@@ -456,6 +518,58 @@ def run_self_test() -> None:
         try:
             validate_winget_and_signing_docs(_make_winget_fixture(signing_override=bad_signing))
             raise AssertionError("Expected ValidationError for missing Approvers section")
+        except ValidationError:
+            passed += 1
+
+        def _make_whats_new_fixture(cargo_ver: str, manifest_content: str) -> pathlib.Path:
+            fx = tmp_path / f"whats_new_fx_{passed}"
+            (fx / "assets").mkdir(parents=True, exist_ok=True)
+            (fx / "Cargo.toml").write_text(
+                f'[workspace.package]\nversion = "{cargo_ver}"\n',
+                encoding="utf-8",
+            )
+            (fx / "assets/whats_new.json").write_text(manifest_content, encoding="utf-8")
+            return fx
+
+        # Valid manifest passes
+        validate_whats_new_manifest(
+            _make_whats_new_fixture(
+                "0.4.16",
+                json.dumps([{"version": "0.4.16", "headline": "Fix", "all": ["Fixed audio."]}]),
+            )
+        )
+        passed += 1
+
+        # Invalid JSON fails
+        try:
+            validate_whats_new_manifest(_make_whats_new_fixture("0.4.16", "{bad json"))
+            raise AssertionError("Expected ValidationError for invalid whats_new.json")
+        except ValidationError:
+            passed += 1
+
+        # Missing matching version fails
+        try:
+            validate_whats_new_manifest(
+                _make_whats_new_fixture(
+                    "0.4.17",
+                    json.dumps([{"version": "0.4.16", "headline": "Fix", "all": ["Fixed audio."]}]),
+                )
+            )
+            raise AssertionError("Expected ValidationError for missing version in whats_new.json")
+        except ValidationError:
+            passed += 1
+
+        # Empty bullets across all/linux/windows fails
+        try:
+            validate_whats_new_manifest(
+                _make_whats_new_fixture(
+                    "0.4.16",
+                    json.dumps(
+                        [{"version": "0.4.16", "headline": "Empty", "all": [], "linux": ["  "], "windows": []}]
+                    ),
+                )
+            )
+            raise AssertionError("Expected ValidationError for empty bullets in whats_new.json")
         except ValidationError:
             passed += 1
 

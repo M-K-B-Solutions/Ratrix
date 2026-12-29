@@ -171,6 +171,8 @@ pub struct PersistedRtcPrefs {
     pub room_drafts: BTreeMap<String, RoomDraft>,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub last_seen_whats_new_version: Option<String>,
     #[serde(default = "default_minimize_to_tray_on_close")]
     pub minimize_to_tray_on_close: bool,
     #[serde(default)]
@@ -214,6 +216,7 @@ impl Default for PersistedRtcPrefs {
             participant_volumes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
             auto_check_updates: true,
+            last_seen_whats_new_version: None,
             minimize_to_tray_on_close: true,
             minimize_to_tray_default_on_migrated: true,
             noise_suppression_enabled: true,
@@ -436,6 +439,13 @@ impl PersistedRtcPrefs {
 #[inline]
 pub fn rtc_prefs_path(store_dir: &Path) -> PathBuf {
     store_dir.join(RTC_PREFS_FILENAME)
+}
+
+/// Returns `true` when `store_dir` already contains persisted install state
+/// (`rtc_prefs.json` or `ratrix_session.enc`) before first-boot defaults are written.
+#[inline]
+pub fn has_existing_install_state(store_dir: &Path) -> bool {
+    rtc_prefs_path(store_dir).is_file() || store_dir.join("ratrix_session.enc").is_file()
 }
 
 /// Loads persisted preferences from `<store_dir>/rtc_prefs.json`, returning defaults if absent or invalid.
@@ -762,6 +772,7 @@ mod tests {
                 },
             )]),
             auto_check_updates: false,
+            last_seen_whats_new_version: Some("0.4.15".to_owned()),
             minimize_to_tray_on_close: false,
             minimize_to_tray_default_on_migrated: true,
             noise_suppression_enabled: false,
@@ -1136,6 +1147,7 @@ mod tests {
                 },
             )]),
             auto_check_updates: true,
+            last_seen_whats_new_version: None,
             minimize_to_tray_on_close: true,
             minimize_to_tray_default_on_migrated: true,
             noise_suppression_enabled: true,

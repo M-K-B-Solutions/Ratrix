@@ -32,6 +32,7 @@ mod typing_idle;
 pub mod updater_bridge;
 pub mod viewport_report;
 pub mod views;
+pub mod whats_new;
 
 pub use desktop_bridge::{
     create_desktop_bridge, ActivationTokenSinkFn, DesktopBridge, DesktopCommand, DesktopEvent,
@@ -66,3 +67,8 @@ pub use updater_bridge::{
 };
 pub use views::login_view::SessionBootstrapInfo;
 pub use views::stream_popout::{NativePopoutHandle, WindowAlwaysOnTopFn, POPOUT_WINDOW_APP_ID};
+pub use whats_new::{
+    load_embedded_whats_new_manifest, parse_whats_new_manifest, resolve_whats_new_for_launch,
+    resolve_whats_new_for_review, OtherOsNote, PlatformTarget, ResolvedWhatsNew, WhatsNewBody,
+    WhatsNewEntry, WhatsNewResolution, WHATS_NEW_MANIFEST_JSON,
+};

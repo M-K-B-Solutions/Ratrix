@@ -336,6 +336,7 @@ pub(super) struct ForegroundCoordinator {
     pub(super) saved_window_geometry: SavedMainWindowGeometry,
     pub(super) initial_settings_tab: Option<SettingsTab>,
     pub(super) initial_telemetry_hud_expanded: bool,
+    pub(super) initial_whats_new: Option<crate::whats_new::ResolvedWhatsNew>,
     pub(super) diagnostic_log_path: Option<PathBuf>,
     pub(super) quitting: bool,
     pub(super) quit_dispatched: bool,
@@ -361,6 +362,7 @@ pub struct ShellLaunchOptions {
     pub window_height: f32,
     pub initial_settings_tab: Option<SettingsTab>,
     pub initial_telemetry_hud_expanded: bool,
+    pub initial_whats_new: Option<crate::whats_new::ResolvedWhatsNew>,
     pub initial_mic_meter: UiMicMeter,
     pub initial_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
     pub diagnostic_log_path: Option<PathBuf>,
@@ -377,6 +379,7 @@ impl Default for ShellLaunchOptions {
             window_height: 800.0,
             initial_settings_tab: None,
             initial_telemetry_hud_expanded: false,
+            initial_whats_new: None,
             initial_mic_meter: UiMicMeter::default(),
             initial_video_streams: BTreeMap::new(),
             diagnostic_log_path: None,
@@ -1476,6 +1479,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             preferred_active_video_stream,
             initial_settings_tab,
             initial_telemetry_hud_expanded,
+            initial_whats_new,
             diagnostic_log_path,
             initial_audio_warning,
             initial_outgoing_ringing_room_id,
@@ -1504,6 +1508,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
                 coord.preferred_active_video_stream.take(),
                 coord.initial_settings_tab.take(),
                 std::mem::take(&mut coord.initial_telemetry_hud_expanded),
+                coord.initial_whats_new.take(),
                 coord.diagnostic_log_path.clone(),
                 coord.screenshare_audio_warning.clone(),
                 coord.outgoing_ringing_room_id.clone(),
@@ -1555,6 +1560,11 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             }
             if let Some(tab) = initial_settings_tab {
                 shell.open_settings_tab(tab, window, cx);
+            } else if let Some(notes) = initial_whats_new {
+                if shell.active_modal.is_none() {
+                    shell.whats_new_modal = Some((notes, true));
+                    shell.active_modal = Some(ActiveModal::WhatsNew);
+                }
             }
             shell
         });
@@ -1860,6 +1870,7 @@ pub fn run_app_with_updater(
             ),
             initial_settings_tab: options.initial_settings_tab,
             initial_telemetry_hud_expanded: options.initial_telemetry_hud_expanded,
+            initial_whats_new: options.initial_whats_new,
             diagnostic_log_path: options.diagnostic_log_path,
             quitting: false,
             quit_dispatched: false,

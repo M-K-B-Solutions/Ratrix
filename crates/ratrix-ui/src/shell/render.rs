@@ -185,6 +185,10 @@ impl Render for RatrixShell {
             Some(ActiveModal::SpaceInvite) => Some(render_space_invite_modal(self, cx)),
             Some(ActiveModal::SpaceSettings) => Some(render_space_settings_modal(self, cx)),
             Some(ActiveModal::RoomSettings) => Some(render_room_settings_modal(self, cx)),
+            Some(ActiveModal::WhatsNew) => self
+                .whats_new_modal
+                .as_ref()
+                .map(|(notes, _)| crate::whats_new::render_whats_new_modal(notes, cx)),
             None => None,
         };
         let encoder_rack_overlay =

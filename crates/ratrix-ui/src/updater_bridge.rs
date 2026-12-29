@@ -73,6 +73,7 @@ pub enum UpdateUiCommand {
     CancelInAppDownload,
     ApplyDownloadedUpdate,
     RestartNow,
+    MarkWhatsNewSeen { version: String },
 }
 
 /// Events emitted by `ratrix`'s background updater actor into `ratrix-ui`.

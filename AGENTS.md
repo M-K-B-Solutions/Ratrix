@@ -100,3 +100,10 @@ Treat **CPU cycles, RAM (`PSS`/`Private_Dirty`/`heap_plus_anon`), and VRAM** as 
 - Performance & action-correlation profiler:
   `python3 scripts/perf_profile.py --self-test`
   `python3 scripts/perf_profile.py --bin ./target/release/ratrix --store-dir /tmp/ratrix-live`
+
+## Release Checklist
+
+- **Dual Release Notes (Required on Every Version Bump):** Every release bump in `Cargo.toml` (`[workspace.package].version`) MUST update both:
+  1. `CHANGELOG.md` — full technical release notes for developers and operators.
+  2. `assets/whats_new.json` — plain-language, end-user highlights (no crate names, commit hashes, function names, or protocol jargon) with OS-tagged `all` / `linux` / `windows` arrays and `other_os_note` copy (`for_linux` / `for_windows`).
+- **Automated Gate:** `python3 scripts/validate_packaging.py` enforces that `assets/whats_new.json` parses cleanly, contains an entry matching `Cargo.toml`'s `workspace.package.version`, and has at least one non-empty bullet across `all` / `linux` / `windows`.

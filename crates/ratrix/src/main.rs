@@ -50,7 +50,8 @@ use ratrix_theme as _;
 use crate::{
     desktop::start_desktop_host,
     prefs::{
-        apply_pre_probe_startup_gpu_preference, load_rtc_prefs, resolve_active_startup_gpu_id,
+        apply_pre_probe_startup_gpu_preference, has_existing_install_state, load_rtc_prefs,
+        resolve_active_startup_gpu_id, save_rtc_prefs,
     },
     rtc_host::start_rtc_host,
     session_store::{
@@ -265,7 +266,33 @@ fn main() {
     // The probe itself then runs on a short-lived worker thread that is joined before
     // `bg_runtime` and GPUI start: on Windows it initializes COM as MTA, which on the main thread
     // would make GPUI's `OleInitialize` (STA) fail with RPC_E_CHANGED_MODE (0x80010106).
-    let rtc_prefs = load_rtc_prefs(&store_dir);
+    let had_existing_install_state = has_existing_install_state(&store_dir);
+    let mut rtc_prefs = load_rtc_prefs(&store_dir);
+    let perf_harness_active =
+        std::env::var_os("RATRIX_PERF_CONTROL_FILE").is_some_and(|v| !v.is_empty());
+    let initial_whats_new = match ratrix_ui::resolve_whats_new_for_launch(
+        &ratrix_ui::load_embedded_whats_new_manifest(),
+        env!("CARGO_PKG_VERSION"),
+        rtc_prefs.last_seen_whats_new_version.as_deref(),
+        had_existing_install_state,
+        ratrix_ui::PlatformTarget::current(),
+    ) {
+        ratrix_ui::WhatsNewResolution::Show(notes) => {
+            if perf_harness_active {
+                None
+            } else {
+                Some(notes)
+            }
+        }
+        ratrix_ui::WhatsNewResolution::SeedOnly(version) => {
+            rtc_prefs.last_seen_whats_new_version = Some(version);
+            if let Err(err) = save_rtc_prefs(&store_dir, &rtc_prefs) {
+                tracing::warn!(%err, "Failed seeding last_seen_whats_new_version preference");
+            }
+            None
+        }
+        ratrix_ui::WhatsNewResolution::None => None,
+    };
     let applied_linux_dev_id = apply_pre_probe_startup_gpu_preference(&rtc_prefs);
     let hardware_caps = run_hardware_probe_isolated(|| PlatformHardwareProbe.probe());
     let active_startup_gpu_id =
@@ -410,6 +437,7 @@ fn main() {
             activation_token_sink: None,
             perf_state_sink: build_perf_state_sink_from_env(),
             perf_control_rx,
+            initial_whats_new,
             ..Default::default()
         },
         Some(initial_update_status),

@@ -1070,6 +1070,7 @@ fn main() {
         window_height: 900.0,
         initial_settings_tab: (scene == ShowcaseScene::Settings).then_some(SettingsTab::Audio),
         initial_telemetry_hud_expanded: scene == ShowcaseScene::Call,
+        initial_whats_new: None,
         initial_mic_meter: if scene == ShowcaseScene::Settings {
             UiMicMeter {
                 rms_dbfs: -34.0,

@@ -1,0 +1,32 @@
+[
+  {
+    "version": "0.4.16",
+    "headline": "Smoother encrypted voice calls & faster startup",
+    "all": [
+      "Fixed an issue where voice calls could go quiet or get stuck syncing encryption after a couple of minutes.",
+      "Improved call recovery so participants stay connected and audible on long calls.",
+      "Fixed slow or repeated sign-in refreshes when opening Ratrix with a saved session."
+    ],
+    "linux": [],
+    "windows": [],
+    "other_os_note": {
+      "for_linux": "Bug fixes and improvements for Windows — no changes needed on Linux.",
+      "for_windows": "Bug fixes and improvements for Linux — no changes needed on Windows."
+    }
+  },
+  {
+    "version": "0.4.15",
+    "headline": "Cleaner call leave handling & crisper notification sounds",
+    "all": [
+      "Cleaned up stuck call participants faster when someone loses connection or closes the app unexpectedly.",
+      "Fixed cut-off sound effects so join, leave, mute, and deafen chimes play cleanly to the end.",
+      "Fixed an issue where deafening yourself could play a duplicate mute sound."
+    ],
+    "linux": [],
+    "windows": [],
+    "other_os_note": {
+      "for_linux": "Bug fixes and improvements for Windows — no changes needed on Linux.",
+      "for_windows": "Bug fixes and improvements for Linux — no changes needed on Windows."
+    }
+  }
+]

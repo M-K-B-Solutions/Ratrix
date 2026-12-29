@@ -2981,7 +2981,28 @@ impl RatrixShell {
             {
                 self.dispatch(CoreCommand::ClearActiveVerification);
             }
+            Some(ActiveModal::WhatsNew) => {
+                if let Some((notes, true)) = self.whats_new_modal.take() {
+                    self.send_update_command(UpdateUiCommand::MarkWhatsNewSeen {
+                        version: notes.version,
+                    });
+                }
+            }
             _ => {}
+        }
+    }
+
+    pub fn open_whats_new_modal(&mut self, cx: &mut Context<Self>) {
+        let manifest = crate::whats_new::load_embedded_whats_new_manifest();
+        if let Some(notes) = crate::whats_new::resolve_whats_new_for_review(
+            &manifest,
+            &self.toasts_and_updates.update_status.current_version,
+            crate::whats_new::PlatformTarget::current(),
+        ) {
+            self.whats_new_modal = Some((notes, false));
+            self.active_modal = Some(ActiveModal::WhatsNew);
+            self.sync_mic_meter_streaming();
+            cx.notify();
         }
     }
 

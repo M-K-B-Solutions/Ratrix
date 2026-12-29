@@ -26,6 +26,7 @@ pub(super) enum ActiveModal {
     SpaceInvite,
     SpaceSettings,
     RoomSettings,
+    WhatsNew,
 }
 
 pub(super) const TYPING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);

@@ -2605,6 +2605,24 @@ pub fn start_updater_host(
                                 let _ = evt_tx.send_async(UpdateUiEvent::RequestAppQuit).await;
                             }
                         }
+                        UpdateUiCommand::MarkWhatsNewSeen { version } => {
+                            let clean = version.trim().trim_start_matches(['v', 'V']).to_owned();
+                            if !clean.is_empty() {
+                                let sd = store_dir.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let mut prefs = load_rtc_prefs(&sd);
+                                    if prefs.last_seen_whats_new_version.as_deref()
+                                        != Some(clean.as_str())
+                                    {
+                                        prefs.last_seen_whats_new_version = Some(clean);
+                                        if let Err(err) = save_rtc_prefs(&sd, &prefs) {
+                                            tracing::warn!(%err, "Failed saving last_seen_whats_new_version preference");
+                                        }
+                                    }
+                                })
+                                .await;
+                            }
+                        }
                     }
                 }
                 () = &mut startup_delay, if pending_startup_auto_check => {
