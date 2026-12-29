@@ -1844,15 +1844,31 @@ impl RatrixShell {
         self.report_main_viewport_state(cx);
     }
 
-    pub fn handle_stream_zoom_scroll(&mut self, ev: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+    pub fn handle_stream_zoom_scroll(
+        &mut self,
+        ev: &gpui::ScrollEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.remote_stream_context_menu.is_some()
             || self.local_preview.context_menu_pos.is_some()
         {
-            return;
+            return false;
         }
-        self.video_viewport.update(cx, |vp, cx| {
-            vp.handle_scroll_wheel(ev, cx);
+        let vp_size = window.viewport_size();
+        let fallback = crate::views::video_viewport::RectF {
+            x: 0.0,
+            y: 0.0,
+            w: f32::from(vp_size.width),
+            h: f32::from(vp_size.height),
+        };
+        let changed = self.video_viewport.update(cx, |vp, cx| {
+            vp.handle_scroll_wheel_with_fallback(ev, Some(fallback), cx)
         });
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     #[inline]
@@ -1866,9 +1882,12 @@ impl RatrixShell {
         pointer_y: f32,
         cx: &mut Context<Self>,
     ) {
-        self.video_viewport.update(cx, |vp, cx| {
-            vp.start_zoom_drag(pointer_x, pointer_y, cx);
-        });
+        let started = self
+            .video_viewport
+            .update(cx, |vp, cx| vp.start_zoom_drag(pointer_x, pointer_y, cx));
+        if started {
+            cx.notify();
+        }
     }
 
     pub fn update_stream_zoom_drag(
@@ -1884,16 +1903,23 @@ impl RatrixShell {
 
     pub fn finish_stream_zoom_drag(&mut self, cx: &mut Context<Self>) {
         if self.video_viewport.read(cx).is_zoom_dragging() {
-            self.video_viewport.update(cx, |vp, cx| {
-                vp.finish_zoom_drag(cx);
-            });
+            let finished = self
+                .video_viewport
+                .update(cx, |vp, cx| vp.finish_zoom_drag(cx));
+            if finished {
+                cx.notify();
+            }
         }
     }
 
     /// Resets the active Call Stage stream zoom to `100%` and pan to `(0, 0)`.
     /// Exposed directly for mouse controls, HUD `[RESET]`, and M3 keybindings.
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) -> bool {
-        self.video_viewport.update(cx, |vp, cx| vp.reset_zoom(cx))
+        let changed = self.video_viewport.update(cx, |vp, cx| vp.reset_zoom(cx));
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     pub fn set_call_stage_expanded(

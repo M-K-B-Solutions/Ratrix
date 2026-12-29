@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, FontWeight, MouseButton, ScrollDelta, ScrollEvent,
-    SharedString, Window,
+    div, prelude::*, px, AnyElement, App, FontWeight, MouseButton, ScrollEvent, SharedString,
+    Window,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -64,25 +64,15 @@ impl StreamZoomHudState {
     }
 }
 
-/// Converts a GPUI `ScrollEvent` into signed zoom steps (`+1.0` = one `+20%` notch in,
-/// `-1.0` = one `-20%` notch out).
+/// Converts a GPUI `ScrollEvent` into signed zoom steps (`+1.0` = one `+20%` step in,
+/// `-1.0` = one `-20%` step out) using `ScrollDelta::pixel_delta`, matching `lightbox.rs`'s
+/// exact Wayland/X11/Windows wheel-delta conversion and sign handling.
 pub fn scroll_event_zoom_steps(ev: &ScrollEvent) -> f32 {
-    match ev.delta {
-        ScrollDelta::Lines(delta) => {
-            if !delta.y.is_finite() || delta.y.abs() <= f32::EPSILON {
-                0.0
-            } else {
-                delta.y.signum()
-            }
-        }
-        ScrollDelta::Pixels(delta) => {
-            let dy = f32::from(delta.y);
-            if !dy.is_finite() || dy.abs() <= f32::EPSILON {
-                0.0
-            } else {
-                (dy / STREAM_WHEEL_STEP_PX).clamp(-5.0, 5.0)
-            }
-        }
+    let dy = f32::from(ev.delta.pixel_delta(px(STREAM_WHEEL_STEP_PX)).y);
+    if !dy.is_finite() || dy.abs() <= f32::EPSILON {
+        0.0
+    } else {
+        (dy / STREAM_WHEEL_STEP_PX).clamp(-5.0, 5.0)
     }
 }
 
@@ -292,13 +282,15 @@ impl StreamZoomState {
         };
         let raw_next =
             (old_zoom + steps * STREAM_ZOOM_STEP).clamp(STREAM_MIN_ZOOM, STREAM_MAX_ZOOM);
-        // Snap discrete integer-step wheel notches cleanly to exact 20% increments (no float drift).
+        // Snap discrete integer-step wheel notches cleanly to exact 20% increments (no float drift),
+        // while allowing small smooth-scroll pixel increments to leave 100% cleanly without
+        // snapping back to `STREAM_MIN_ZOOM`.
         let new_zoom = if (steps - steps.round()).abs() < 0.001 {
             ((raw_next / STREAM_ZOOM_STEP).round() * STREAM_ZOOM_STEP)
                 .clamp(STREAM_MIN_ZOOM, STREAM_MAX_ZOOM)
-        } else if raw_next <= STREAM_MIN_ZOOM + 0.001 {
+        } else if steps < 0.0 && raw_next <= STREAM_MIN_ZOOM + 0.001 {
             STREAM_MIN_ZOOM
-        } else if raw_next >= STREAM_MAX_ZOOM - 0.001 {
+        } else if steps > 0.0 && raw_next >= STREAM_MAX_ZOOM - 0.001 {
             STREAM_MAX_ZOOM
         } else {
             raw_next
@@ -566,9 +558,6 @@ pub fn render_stream_zoom_hud(
         .on_mouse_down(MouseButton::Right, |_, _, cx| {
             cx.stop_propagation();
         })
-        .on_scroll(|_, _, cx| {
-            cx.stop_propagation();
-        })
         .child(
             div()
                 .font_family(typography::FONT_TABULAR_MONO)
@@ -788,5 +777,84 @@ mod tests {
         let base = compute_display_rect(container, 1920, 1080);
         let zoomed_1x = compute_zoomed_display_rect(container, 1920, 1080, 1.0, 99.0, -55.0);
         assert_eq!(zoomed_1x, base);
+    }
+
+    #[test]
+    fn scroll_event_zoom_steps_matches_lightbox_lines_and_pixels_and_smooth_scroll_leaves_100() {
+        use gpui::{point, ScrollDelta};
+
+        // Discrete mouse-wheel notch (Wayland/X11/Windows: +3.0 lines up, -3.0 lines down).
+        let up_lines = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            ..Default::default()
+        };
+        let down_lines = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            ..Default::default()
+        };
+        assert!((scroll_event_zoom_steps(&up_lines) - 3.0).abs() < 0.001);
+        assert!((scroll_event_zoom_steps(&down_lines) + 3.0).abs() < 0.001);
+
+        // Single-line discrete delta -> exact +1.0 step.
+        let one_line = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, 1.0)),
+            ..Default::default()
+        };
+        assert!((scroll_event_zoom_steps(&one_line) - 1.0).abs() < 0.001);
+
+        // High-res Wayland AxisValue120 fractional line delta -> proportional fractional step.
+        let hires_line = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, 0.375)),
+            ..Default::default()
+        };
+        assert!((scroll_event_zoom_steps(&hires_line) - 0.375).abs() < 0.001);
+
+        // Continuous pixel scroll (touchpad / Wayland smooth wheel) scales by STREAM_WHEEL_STEP_PX.
+        let px_up = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.0), px(20.0))),
+            ..Default::default()
+        };
+        let px_down = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-10.0))),
+            ..Default::default()
+        };
+        assert!((scroll_event_zoom_steps(&px_up) - 1.0).abs() < 0.001);
+        assert!((scroll_event_zoom_steps(&px_down) + 0.5).abs() < 0.001);
+
+        // Zero / non-finite deltas yield 0.0; extreme deltas clamp to [-5.0, 5.0].
+        let zero_px = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+            ..Default::default()
+        };
+        let nan_lines = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, f32::NAN)),
+            ..Default::default()
+        };
+        let huge_px = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.0), px(999.0))),
+            ..Default::default()
+        };
+        assert_eq!(scroll_event_zoom_steps(&zero_px), 0.0);
+        assert_eq!(scroll_event_zoom_steps(&nan_lines), 0.0);
+        assert_eq!(scroll_event_zoom_steps(&huge_px), 5.0);
+
+        // Regression: tiny positive smooth-scroll pixel deltas at 100% (raw_next <= 1.001) must
+        // advance zoom instead of snapping back to 1.0 and trapping the user at 100%.
+        let tiny_px = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.0), px(0.08))),
+            ..Default::default()
+        };
+        let tiny_steps = scroll_event_zoom_steps(&tiny_px);
+        assert!(tiny_steps > 0.0 && tiny_steps < 0.01);
+        let mut state = StreamZoomState::default();
+        assert!(state.zoom_at_steps(tiny_steps, 500.0, 400.0, (1920, 1080), 1000.0, 800.0));
+        assert!(state.is_zoomed());
+        assert!(state.hud_state().is_some());
+
+        // Scrolling back out with a tiny negative delta near 100% still snaps cleanly to 100%.
+        assert!(state.zoom_at_steps(-tiny_steps, 500.0, 400.0, (1920, 1080), 1000.0, 800.0));
+        assert!(!state.is_zoomed());
+        assert_eq!(state.zoom_percent(), 100);
+        assert_eq!(state.hud_state(), None);
     }
 }

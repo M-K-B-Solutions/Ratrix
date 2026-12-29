@@ -609,16 +609,41 @@ impl VideoViewport {
         self.zoom.is_dragging()
     }
 
-    /// Applies cursor-anchored scroll-wheel zoom (`100%–400%`, `20%` steps) relative to the
-    /// painted video canvas bounds.
-    pub fn handle_scroll_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) -> bool {
+    #[inline]
+    pub fn set_canvas_bounds(&self, bounds: RectF) {
+        self.last_canvas_bounds.set(bounds);
+    }
+
+    #[inline]
+    pub fn canvas_bounds(&self) -> RectF {
+        self.last_canvas_bounds.get()
+    }
+
+    #[inline]
+    pub(crate) fn resolve_canvas_bounds(&self, fallback: Option<RectF>) -> Option<RectF> {
+        let cached = self.last_canvas_bounds.get();
+        if cached.w > 0.0 && cached.h > 0.0 {
+            Some(cached)
+        } else {
+            fallback.filter(|b| b.w > 0.0 && b.h > 0.0)
+        }
+    }
+
+    /// Applies cursor-anchored scroll-wheel zoom (`100%–400%`) relative to the painted video
+    /// canvas bounds, falling back to `fallback_bounds` if `prepaint`/`paint` has not yet
+    /// recorded non-zero canvas bounds.
+    pub fn handle_scroll_wheel_with_fallback(
+        &mut self,
+        ev: &ScrollEvent,
+        fallback_bounds: Option<RectF>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(dims) = self.content_dimensions() else {
             return false;
         };
-        let canvas = self.last_canvas_bounds.get();
-        if canvas.w <= 0.0 || canvas.h <= 0.0 {
+        let Some(canvas) = self.resolve_canvas_bounds(fallback_bounds) else {
             return false;
-        }
+        };
         let steps = scroll_event_zoom_steps(ev);
         let cursor_x = f32::from(ev.position.x) - canvas.x;
         let cursor_y = f32::from(ev.position.y) - canvas.y;
@@ -631,6 +656,12 @@ impl VideoViewport {
             cx.notify();
         }
         changed
+    }
+
+    /// Applies cursor-anchored scroll-wheel zoom (`100%–400%`) relative to the painted video
+    /// canvas bounds.
+    pub fn handle_scroll_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) -> bool {
+        self.handle_scroll_wheel_with_fallback(ev, None, cx)
     }
 
     /// Starts a left-button pan drag when zoomed (`zoom > 1.0`).
@@ -1006,11 +1037,20 @@ impl Element for VideoViewportCanvas {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
+        let container = RectF {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            w: f32::from(bounds.size.width),
+            h: f32::from(bounds.size.height),
+        };
+        if container.w > 0.0 && container.h > 0.0 {
+            self.viewport.read(cx).set_canvas_bounds(container);
+        }
     }
 
     fn paint(
@@ -1747,5 +1787,88 @@ mod tests {
         assert!(vp.zoom.on_stream_reset());
         assert_eq!(vp.zoom_hud_state(), None);
         assert!(!vp.zoom.expire_reset_flash(gen));
+    }
+
+    #[test]
+    fn video_viewport_bounds_resolution_and_local_plus_remote_zoom_wiring() {
+        use crate::rtc_bridge::{LOCAL_PREVIEW_PARTICIPANT_ID, LOCAL_PREVIEW_TRACK_ID};
+        use gpui::{point, ScrollDelta};
+
+        let mut vp = VideoViewport::new();
+        // Before prepaint/paint, cached bounds are zero -> resolves to None without fallback,
+        // or uses valid fallback bounds when provided.
+        assert_eq!(vp.resolve_canvas_bounds(None), None);
+        let fallback = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 1280.0,
+            h: 720.0,
+        };
+        assert_eq!(vp.resolve_canvas_bounds(Some(fallback)), Some(fallback));
+        assert_eq!(
+            vp.resolve_canvas_bounds(Some(RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 720.0,
+            })),
+            None
+        );
+
+        // Once prepaint/paint records canvas bounds, cached bounds take precedence over fallback.
+        let painted = RectF {
+            x: 240.0,
+            y: 44.0,
+            w: 1000.0,
+            h: 600.0,
+        };
+        vp.set_canvas_bounds(painted);
+        assert_eq!(vp.canvas_bounds(), painted);
+        assert_eq!(vp.resolve_canvas_bounds(Some(fallback)), Some(painted));
+
+        // Both local screenshare preview and remote screenshare share the same VideoViewport zoom
+        // state & HUD lifecycle.
+        let local_key = (
+            LOCAL_PREVIEW_PARTICIPANT_ID.to_owned(),
+            LOCAL_PREVIEW_TRACK_ID.to_owned(),
+        );
+        let remote_key = ("@peer:example.org".to_owned(), "TR_screen".to_owned());
+        assert!(is_local_preview_stream_key(&local_key));
+        assert!(!is_local_preview_stream_key(&remote_key));
+
+        let wheel_up = ScrollEvent {
+            position: point(px(740.0), px(344.0)),
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            ..Default::default()
+        };
+        let steps = scroll_event_zoom_steps(&wheel_up);
+
+        for key in [local_key, remote_key] {
+            vp.active_stream_key = Some(key);
+            let canvas = vp.resolve_canvas_bounds(Some(fallback)).unwrap();
+            let cursor_x = f32::from(wheel_up.position.x) - canvas.x;
+            let cursor_y = f32::from(wheel_up.position.y) - canvas.y;
+            assert!(vp.zoom.zoom_at_steps(
+                steps,
+                cursor_x,
+                cursor_y,
+                (1920, 1080),
+                canvas.w,
+                canvas.h
+            ));
+            assert!(vp.is_zoomed());
+            assert_eq!(
+                vp.zoom_hud_state(),
+                Some(StreamZoomHudState::Zoomed { percent: 160 })
+            );
+            assert!(vp.zoom.start_drag(500.0, 300.0));
+            assert!(vp
+                .zoom
+                .update_drag(420.0, 260.0, (1920, 1080), canvas.w, canvas.h));
+            assert!(vp.zoom.finish_drag());
+            assert!(vp.zoom.on_stream_reset());
+            assert!(!vp.is_zoomed());
+            assert_eq!(vp.zoom_hud_state(), None);
+        }
     }
 }

@@ -2019,9 +2019,9 @@ pub fn render_call_stage(
             .when(is_zoomed && !is_zoom_dragging, |canvas| {
                 canvas.cursor(CursorStyle::OpenHand)
             })
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 cx.stop_propagation();
-                this.handle_stream_zoom_scroll(ev, cx);
+                this.handle_stream_zoom_scroll(ev, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Middle,

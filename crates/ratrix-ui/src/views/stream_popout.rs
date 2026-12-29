@@ -467,14 +467,21 @@ impl StreamPopoutView {
     /// Resets the pop-out stream zoom to `100%` and pan to `(0, 0)`.
     /// Exposed directly for mouse controls, HUD `[RESET]`, and M3 keybindings.
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) -> bool {
-        self.video_viewport.update(cx, |vp, cx| vp.reset_zoom(cx))
+        let changed = self.video_viewport.update(cx, |vp, cx| vp.reset_zoom(cx));
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     fn finish_zoom_drag(&mut self, cx: &mut Context<Self>) {
         if self.video_viewport.read(cx).is_zoom_dragging() {
-            self.video_viewport.update(cx, |vp, cx| {
-                vp.finish_zoom_drag(cx);
-            });
+            let changed = self
+                .video_viewport
+                .update(cx, |vp, cx| vp.finish_zoom_drag(cx));
+            if changed {
+                cx.notify();
+            }
         }
     }
 
@@ -784,14 +791,24 @@ impl Render for StreamPopoutView {
             .when(is_zoomed && !is_zoom_dragging, |root| {
                 root.cursor(CursorStyle::OpenHand)
             })
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 if this.context_menu_pos.is_some() {
                     return;
                 }
                 cx.stop_propagation();
-                this.video_viewport.update(cx, |vp, cx| {
-                    vp.handle_scroll_wheel(ev, cx);
+                let vp_size = window.viewport_size();
+                let fallback = crate::views::video_viewport::RectF {
+                    x: 0.0,
+                    y: 0.0,
+                    w: f32::from(vp_size.width),
+                    h: f32::from(vp_size.height),
+                };
+                let changed = this.video_viewport.update(cx, |vp, cx| {
+                    vp.handle_scroll_wheel_with_fallback(ev, Some(fallback), cx)
                 });
+                if changed {
+                    cx.notify();
+                }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.video_viewport.read(cx).is_zoom_dragging() {
@@ -829,13 +846,16 @@ impl Render for StreamPopoutView {
                         }
                     } else if this.video_viewport.read(cx).is_zoomed() {
                         cx.stop_propagation();
-                        this.video_viewport.update(cx, |vp, cx| {
+                        let started = this.video_viewport.update(cx, |vp, cx| {
                             vp.start_zoom_drag(
                                 f32::from(ev.position.x),
                                 f32::from(ev.position.y),
                                 cx,
-                            );
+                            )
                         });
+                        if started {
+                            cx.notify();
+                        }
                     }
                 }),
             )
