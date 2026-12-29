@@ -17,10 +17,10 @@ use crate::{
         PendingInvite, RecoveryState, RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction,
         RoomDraft, RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind,
         RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicyUpdate,
-        RoomSearchResult, RoomServerAcl, RoomSettingsSnapshot, SecretString, SessionMeta,
-        SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind, SpaceChildPreview, SpaceItem,
-        SpaceModerationAction, SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser,
-        UserSearchResult, VerificationSession,
+        RoomSearchResult, RoomServerAcl, RoomSettingsSnapshot, SecretString, SelectableUserStatus,
+        SessionMeta, SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind, SpaceChildPreview,
+        SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem,
+        TypingUser, UserPresenceStatus, UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -41,6 +41,7 @@ pub enum CoreCommand {
     SetLayout(LayoutMode),
     SetMinimizeToTray(bool),
     SetDesktopNotifications(bool),
+    SetUserStatus(SelectableUserStatus),
     SetPrivateCacheMode(PrivateCacheMode),
     SetPublicCacheMaxMb(u32),
     ClearPublicCache,
@@ -809,6 +810,12 @@ pub enum BackendEvent {
     IgnoredUsersUpdated {
         user_ids: Vec<String>,
     },
+    UserStatusAccountDataLoaded {
+        status: SelectableUserStatus,
+    },
+    PeerPresenceUpdated {
+        updates: Vec<(String, UserPresenceStatus)>,
+    },
     RoomCallMembersUpdated {
         room_id: String,
         members: Vec<ActiveCallMember>,
@@ -1286,6 +1293,12 @@ pub enum BackendEffect {
         room_id: String,
         duration_secs: u64,
         caller_mxid: String,
+    },
+    SetUserStatus {
+        status: SelectableUserStatus,
+    },
+    ApplyUserPresence {
+        status: SelectableUserStatus,
     },
     ShutdownActor,
 }

@@ -30,7 +30,7 @@ pub use media_and_popups::{
     render_mxc_image_box, render_shortcode_autocomplete_popup, resolve_sender_avatar_url,
 };
 pub use popovers::{
-    render_room_header_actions_popover, render_sidebar_room_context_menu,
+    render_profile_popover, render_room_header_actions_popover, render_sidebar_room_context_menu,
     render_space_header_actions_popover, render_voice_details_popover,
 };
 pub use sidebar::{

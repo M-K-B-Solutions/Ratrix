@@ -19,7 +19,10 @@ use crate::{
         SendMessageRequest, SendStickerRequest, SendVoiceNoteRequest,
     },
     cache::SplitMediaCache,
-    domain::{LocalCallModerationUpdate, RoomDraft},
+    domain::{
+        should_publish_offline_on_shutdown, LocalCallModerationUpdate, RoomDraft,
+        SelectableUserStatus,
+    },
     image_pack::{ImagePack, ImagePackEntry},
     protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent, ReduceOutcome},
     soundboard_pack::{SoundboardClipEntry, SoundboardPack},
@@ -205,6 +208,31 @@ pub async fn run_core_actor_with_sinks<B: MatrixBackend>(
 /// Runs the background core actor loop with persistence sinks plus an optional bounded
 /// `call_mod_sink` delivering immediate local membership/power-level updates to `ratrix-rtc`.
 pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
+    state: AppState,
+    backend: Arc<B>,
+    media_cache: Arc<SplitMediaCache>,
+    endpoints: CoreWorkerEndpoints,
+    draft_sink: Option<watch::Sender<BTreeMap<String, RoomDraft>>>,
+    minimize_to_tray_sink: Option<watch::Sender<bool>>,
+    call_mod_sink: Option<flume::Sender<LocalCallModerationUpdate>>,
+) {
+    run_core_actor_with_sinks_call_mod_and_status(
+        state,
+        backend,
+        media_cache,
+        endpoints,
+        draft_sink,
+        minimize_to_tray_sink,
+        call_mod_sink,
+        None,
+    )
+    .await;
+}
+
+/// Runs the background core actor loop with persistence sinks (including local pre-sync
+/// [`SelectableUserStatus`] fallback) plus an optional bounded `call_mod_sink`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_core_actor_with_sinks_call_mod_and_status<B: MatrixBackend>(
     mut state: AppState,
     backend: Arc<B>,
     media_cache: Arc<SplitMediaCache>,
@@ -212,6 +240,7 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
     draft_sink: Option<watch::Sender<BTreeMap<String, RoomDraft>>>,
     minimize_to_tray_sink: Option<watch::Sender<bool>>,
     call_mod_sink: Option<flume::Sender<LocalCallModerationUpdate>>,
+    user_status_sink: Option<watch::Sender<SelectableUserStatus>>,
 ) {
     let CoreWorkerEndpoints {
         cmd_rx,
@@ -233,6 +262,7 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
     let mut pack_coord = PackCoordinator::default();
     let mut last_synced_drafts = state.room_drafts.clone();
     let mut last_synced_minimize_to_tray = state.system.minimize_to_tray_on_close;
+    let mut last_synced_user_status = state.user_status;
     let mut call_expiry_slot: CallExpiryTimerSlot = None;
     reconcile_call_expiry_timer(
         &mut call_expiry_slot,
@@ -266,6 +296,8 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
                             pack_writer_handle.take(),
                             &backend,
                             &media_cache,
+                            matches!(state.auth, crate::domain::AuthState::LoggedIn(_)),
+                            state.user_status,
                         )
                         .await;
                         break;
@@ -319,6 +351,8 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
                     pack_writer_handle.take(),
                     &backend,
                     &media_cache,
+                    matches!(state.auth, crate::domain::AuthState::LoggedIn(_)),
+                    state.user_status,
                 )
                 .await;
                 break;
@@ -355,6 +389,12 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
                 let _ = sink.send_replace(last_synced_minimize_to_tray);
             }
         }
+        if state.user_status != last_synced_user_status {
+            last_synced_user_status = state.user_status;
+            if let Some(ref sink) = user_status_sink {
+                let _ = sink.send_replace(last_synced_user_status);
+            }
+        }
 
         let Some(keep_running) = publish_outcome(
             &state,
@@ -378,6 +418,8 @@ pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
                 pack_writer_handle.take(),
                 &backend,
                 &media_cache,
+                matches!(state.auth, crate::domain::AuthState::LoggedIn(_)),
+                state.user_status,
             )
             .await;
             break;
@@ -839,6 +881,8 @@ async fn drain_shutdown<B: MatrixBackend>(
     pack_writer_handle: Option<JoinHandle<()>>,
     backend: &Arc<B>,
     media_cache: &Arc<SplitMediaCache>,
+    is_logged_in: bool,
+    current_status: SelectableUserStatus,
 ) {
     // Allow brief in-flight SQLite / Matrix effects to finish cleanly before aborting stragglers
     // so deadpool-sqlite / matrix-sdk-sqlite never panics with `Cancelled` during runtime teardown.
@@ -889,6 +933,9 @@ async fn drain_shutdown<B: MatrixBackend>(
         Err(_) => {
             tracing::warn!("Timed out waiting for private RAM cache wipe during shutdown");
         }
+    }
+    if should_publish_offline_on_shutdown(is_logged_in, current_status) {
+        backend.publish_shutdown_offline(current_status).await;
     }
     let _ = backend.shutdown().await;
 }
@@ -1022,6 +1069,8 @@ async fn publish_outcome<B: MatrixBackend>(
                     Arc::clone(media_cache),
                     backend_evt_tx.clone(),
                     pack_msg_tx.clone(),
+                    matches!(state.auth, crate::domain::AuthState::LoggedIn(_)),
+                    state.user_status,
                     other,
                 );
             }
@@ -1031,12 +1080,15 @@ async fn publish_outcome<B: MatrixBackend>(
     Some(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_backend_effect<B: MatrixBackend>(
     effect_tasks: &mut JoinSet<()>,
     backend: Arc<B>,
     media_cache: Arc<SplitMediaCache>,
     evt_tx: flume::Sender<BackendEvent>,
     pack_msg_tx: mpsc::Sender<PackActorMsg>,
+    is_logged_in: bool,
+    current_user_status: SelectableUserStatus,
     effect: BackendEffect,
 ) {
     effect_tasks.spawn(async move {
@@ -1211,6 +1263,9 @@ fn spawn_backend_effect<B: MatrixBackend>(
             }
             BackendEffect::Logout => {
                 tracing::info!("Logging out of Matrix session");
+                if should_publish_offline_on_shutdown(is_logged_in, current_user_status) {
+                    backend.publish_shutdown_offline(current_user_status).await;
+                }
                 let res = backend.logout().await;
                 let cache_clone = Arc::clone(&media_cache);
                 if let Ok(stats) =
@@ -3452,6 +3507,16 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         %err,
                         "Failed sending call summary notice"
                     );
+                }
+            }
+            BackendEffect::SetUserStatus { status } => {
+                if let Err(err) = backend.set_user_status(status).await {
+                    tracing::warn!(?status, %err, "Failed persisting dev.ratrix.presence account data");
+                }
+            }
+            BackendEffect::ApplyUserPresence { status } => {
+                if let Err(err) = backend.apply_user_presence(status).await {
+                    tracing::debug!(?status, %err, "Best-effort Matrix presence update failed");
                 }
             }
             BackendEffect::ShutdownActor => {}
@@ -8640,5 +8705,454 @@ mod tests {
             .await
             .expect("core actor exits cleanly")
             .expect("core actor join");
+    }
+
+    #[tokio::test]
+    async fn actor_shutdown_and_logout_offline_publish_respects_status_and_presence_disabled() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Mutex as StdMutex,
+        };
+
+        use crate::domain::SelectableUserStatus;
+
+        #[derive(Default)]
+        struct PresenceRecordingBackend {
+            saved_account_data: StdMutex<Option<SelectableUserStatus>>,
+            presence_puts: StdMutex<Vec<String>>,
+            shutdown_offline_calls: AtomicUsize,
+            simulate_presence_disabled_403: AtomicBool,
+            presence_api_disabled_latched: AtomicBool,
+        }
+
+        impl MatrixBackend for PresenceRecordingBackend {
+            async fn discover_homeserver_auth(
+                &self,
+                _input: &str,
+            ) -> Result<crate::domain::HomeserverAuthDiscovery, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn start_oauth_login(
+                &self,
+                _cfg: OAuthLoginConfig,
+                _evt_tx: flume::Sender<BackendEvent>,
+            ) -> Result<crate::domain::SessionMeta, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn cancel_oauth_login(&self) -> Result<(), BackendError> {
+                Ok(())
+            }
+            async fn login(
+                &self,
+                _cfg: LoginConfig,
+                _evt_tx: flume::Sender<BackendEvent>,
+            ) -> Result<crate::domain::SessionMeta, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn restore_session(
+                &self,
+                _cfg: RestoreConfig,
+                _evt_tx: flume::Sender<BackendEvent>,
+            ) -> Result<crate::domain::SessionMeta, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn logout(&self) -> Result<(), BackendError> {
+                Ok(())
+            }
+            async fn create_space(
+                &self,
+                _name: String,
+                _topic: Option<String>,
+                _invite_user_ids: Vec<String>,
+            ) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn update_space_profile(
+                &self,
+                _space_id: &str,
+                _name: Option<String>,
+                _topic: Option<String>,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn set_space_avatar(
+                &self,
+                _space_id: &str,
+                _path: PathBuf,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn add_room_to_space(
+                &self,
+                _space_id: &str,
+                _room_id: &str,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn remove_room_from_space(
+                &self,
+                _space_id: &str,
+                _room_id: &str,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn leave_space(&self, _space_id: &str) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn fetch_space_hierarchy(
+                &self,
+                _space_id: &str,
+            ) -> Result<Vec<crate::domain::SpaceChildPreview>, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn create_room(&self, _req: CreateRoomRequest) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn join_room(&self, _room_id_or_alias: &str) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn join_space_room(
+                &self,
+                _room_id: &str,
+                _via: &[String],
+            ) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn leave_room(&self, _room_id: &str) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn search_users(
+                &self,
+                _query: &str,
+                _limit: u32,
+            ) -> Result<Vec<crate::domain::UserSearchResult>, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn start_direct_message(&self, _user_id: &str) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn accept_invite(&self, _room_id: &str) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn decline_invite(&self, _room_id: &str) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn fetch_room_members(
+                &self,
+                _room_id: &str,
+            ) -> Result<crate::domain::RoomMembersSnapshot, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn invite_user_to_room(
+                &self,
+                _room_id: &str,
+                _user_id: &str,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn kick_user(
+                &self,
+                _room_id: &str,
+                _user_id: &str,
+                _reason: Option<String>,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn ban_user(
+                &self,
+                _room_id: &str,
+                _user_id: &str,
+                _reason: Option<String>,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn fetch_room_settings(
+                &self,
+                _room_id: &str,
+            ) -> Result<crate::domain::RoomSettingsSnapshot, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn update_room_profile(
+                &self,
+                _room_id: &str,
+                _name: String,
+                _topic: Option<String>,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn set_room_avatar(
+                &self,
+                _room_id: &str,
+                _file_path: PathBuf,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn update_room_join_rule(
+                &self,
+                _room_id: &str,
+                _join_rule: crate::domain::RoomJoinRuleMode,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn manage_room_alias(
+                &self,
+                _room_id: &str,
+                _action: crate::domain::RoomAliasAction,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn enable_room_encryption(&self, _room_id: &str) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn paginate_back(
+                &self,
+                _room_id: &str,
+                _limit: u16,
+            ) -> Result<crate::backend::PaginatedBatch, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn send_message(&self, _req: SendMessageRequest) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn edit_message(&self, _req: EditMessageRequest) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn redact_message(
+                &self,
+                _room_id: &str,
+                _target_event_id: &str,
+                _reason: Option<String>,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn toggle_reaction(
+                &self,
+                _room_id: &str,
+                _target_event_id: &str,
+                _key: &str,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn send_attachment(
+                &self,
+                _req: SendAttachmentRequest,
+            ) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn download_attachment(
+                &self,
+                _room_id: &str,
+                _event_id: &str,
+            ) -> Result<crate::backend::DownloadedAttachment, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn recover_encryption(
+                &self,
+                _recovery_key: crate::domain::SecretString,
+                _fix_backup: bool,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn enable_recovery(
+                &self,
+                _passphrase: Option<crate::domain::SecretString>,
+            ) -> Result<crate::domain::SecretString, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn bootstrap_cross_signing(
+                &self,
+                _password: Option<crate::domain::SecretString>,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn request_user_verification(
+                &self,
+                _user_id: &str,
+            ) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn request_device_verification(
+                &self,
+                _user_id: &str,
+                _device_id: &str,
+            ) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn accept_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn confirm_sas(&self, _flow_id: &str) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn mismatch_sas(&self, _flow_id: &str) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn cancel_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn download_public_media(
+                &self,
+                _mxc_uri: &str,
+            ) -> Result<(String, Vec<u8>), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn put_room_image_pack(
+                &self,
+                _target_id: &str,
+                _state_key: &str,
+                _pack: Option<ImagePack>,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn upload_public_media(
+                &self,
+                _mime_type: &str,
+                _bytes: Vec<u8>,
+            ) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn put_room_soundboard(
+                &self,
+                _target_id: &str,
+                _state_key: &str,
+                _pack: Option<SoundboardPack>,
+            ) -> Result<(), BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn send_sticker(&self, _req: SendStickerRequest) -> Result<String, BackendError> {
+                Err(BackendError::NotAuthenticated)
+            }
+            async fn set_user_status(
+                &self,
+                status: SelectableUserStatus,
+            ) -> Result<(), BackendError> {
+                // Account data persistence always succeeds even if presence API is disabled.
+                *self.saved_account_data.lock().unwrap() = Some(status);
+                if !self.presence_api_disabled_latched.load(Ordering::Relaxed) {
+                    if self.simulate_presence_disabled_403.load(Ordering::Relaxed) {
+                        if crate::domain::is_presence_api_disabled_error(
+                            Some(403),
+                            Some("M_UNRECOGNIZED"),
+                            "presence disabled",
+                        ) {
+                            self.presence_api_disabled_latched
+                                .store(true, Ordering::Relaxed);
+                        }
+                    } else {
+                        let target = crate::domain::resolve_matrix_presence_target(status, false);
+                        self.presence_puts.lock().unwrap().push(target.presence);
+                    }
+                }
+                Ok(())
+            }
+            async fn publish_shutdown_offline(&self, _current_status: SelectableUserStatus) {
+                self.shutdown_offline_calls.fetch_add(1, Ordering::SeqCst);
+                // NEVER overwrites `saved_account_data`.
+            }
+        }
+
+        let logged_in_state = |status: SelectableUserStatus| {
+            let mut st = AppState::empty_logged_out();
+            st.auth = crate::domain::AuthState::LoggedIn(crate::domain::SessionMeta {
+                homeserver_url: "https://matrix.org".to_owned(),
+                user_id: "@alice:matrix.org".to_owned(),
+                device_id: "DEV1".to_owned(),
+                cross_signing_ready: true,
+            });
+            st.user_status = status;
+            st
+        };
+
+        // 1. Online -> DND -> Shutdown: publishes shutdown Offline WITHOUT overwriting saved DND.
+        let backend_dnd = Arc::new(PresenceRecordingBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let handle = tokio::spawn(run_core_actor(
+            logged_in_state(SelectableUserStatus::Online),
+            Arc::clone(&backend_dnd),
+            endpoints,
+        ));
+        bridge.send(CoreCommand::SetUserStatus(
+            SelectableUserStatus::DoNotDisturb,
+        ));
+        let updated = tokio::time::timeout(Duration::from_secs(2), bridge.evt_rx.recv_async())
+            .await
+            .expect("state event")
+            .expect("ok");
+        assert!(matches!(
+            updated,
+            CoreEvent::StateChanged(ref st) if st.user_status == SelectableUserStatus::DoNotDisturb
+        ));
+        bridge.send(CoreCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("actor exit")
+            .expect("join");
+        assert_eq!(
+            *backend_dnd.saved_account_data.lock().unwrap(),
+            Some(SelectableUserStatus::DoNotDisturb)
+        );
+        assert_eq!(backend_dnd.shutdown_offline_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Invisible -> Shutdown: skipped (0 calls).
+        let backend_inv = Arc::new(PresenceRecordingBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let handle = tokio::spawn(run_core_actor(
+            logged_in_state(SelectableUserStatus::Invisible),
+            Arc::clone(&backend_inv),
+            endpoints,
+        ));
+        bridge.send(CoreCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("actor exit")
+            .expect("join");
+        assert_eq!(backend_inv.shutdown_offline_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Logged out -> Shutdown: skipped (0 calls).
+        let backend_out = Arc::new(PresenceRecordingBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend_out),
+            endpoints,
+        ));
+        bridge.send(CoreCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("actor exit")
+            .expect("join");
+        assert_eq!(backend_out.shutdown_offline_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Homeserver presence-disabled (403/M_UNRECOGNIZED): latches disabled flag silently
+        //    while `dev.ratrix.presence` account data persistence continues working.
+        let backend_403 = Arc::new(PresenceRecordingBackend::default());
+        backend_403
+            .simulate_presence_disabled_403
+            .store(true, Ordering::Relaxed);
+        let (bridge, endpoints) = create_bridge();
+        let handle = tokio::spawn(run_core_actor(
+            logged_in_state(SelectableUserStatus::Online),
+            Arc::clone(&backend_403),
+            endpoints,
+        ));
+        bridge.send(CoreCommand::SetUserStatus(
+            SelectableUserStatus::DoNotDisturb,
+        ));
+        let _ = bridge.evt_rx.recv_async().await;
+        bridge.send(CoreCommand::SetUserStatus(SelectableUserStatus::Invisible));
+        let _ = bridge.evt_rx.recv_async().await;
+        bridge.send(CoreCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("actor exit")
+            .expect("join");
+        assert!(backend_403
+            .presence_api_disabled_latched
+            .load(Ordering::Relaxed));
+        assert!(backend_403.presence_puts.lock().unwrap().is_empty());
+        assert_eq!(
+            *backend_403.saved_account_data.lock().unwrap(),
+            Some(SelectableUserStatus::Invisible)
+        );
     }
 }

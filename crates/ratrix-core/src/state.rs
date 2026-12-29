@@ -5,7 +5,7 @@
 //! directly with mock commands and `BackendEvent`s.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -31,12 +31,12 @@ use crate::{
         RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership, RoomMembersSnapshot,
         RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicy, RoomReadState,
         RoomSearchState, RoomServerAcl, RoomSettingsSnapshot, RoomTimelineState, SecretString,
-        SpaceCascadeReport, SpaceChildPreview, SpaceItem, SpaceModerationAction,
-        SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
-        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
-        VerificationSession, VerificationStage, DEFAULT_BULK_REDACT_LIMIT,
-        DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT, MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT,
-        SYNTHETIC_DM_SPACE_ID,
+        SelectableUserStatus, SpaceCascadeReport, SpaceChildPreview, SpaceItem,
+        SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings,
+        ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser, UserPresenceStatus,
+        UserSearchResult, VerificationPhase, VerificationSession, VerificationStage,
+        DEFAULT_BULK_REDACT_LIMIT, DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT,
+        MAX_ROOM_DRAFTS, MAX_TRACKED_PEER_PRESENCE, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -509,6 +509,10 @@ pub struct AppState {
     #[serde(default)]
     pub ignored_users: Vec<String>,
     #[serde(default)]
+    pub user_status: SelectableUserStatus,
+    #[serde(default)]
+    pub user_presence: HashMap<String, UserPresenceStatus>,
+    #[serde(default)]
     pub active_call_members: BTreeMap<String, Vec<ActiveCallMember>>,
     #[serde(default)]
     pub incoming_call: Option<IncomingCallState>,
@@ -618,6 +622,8 @@ impl AppState {
             account_devices: Vec::new(),
             loading_account_devices: false,
             ignored_users: Vec::new(),
+            user_status: SelectableUserStatus::Online,
+            user_presence: HashMap::new(),
             active_call_members: BTreeMap::new(),
             incoming_call: None,
             active_space_id: String::new(),
@@ -872,6 +878,8 @@ impl AppState {
             account_devices: Vec::new(),
             loading_account_devices: false,
             ignored_users: Vec::new(),
+            user_status: SelectableUserStatus::Online,
+            user_presence: HashMap::new(),
             active_call_members: BTreeMap::new(),
             incoming_call: None,
             active_space_id: "space-ratrix".to_owned(),
@@ -1210,6 +1218,59 @@ impl AppState {
 
     pub fn is_user_ignored(&self, user_id: &str) -> bool {
         self.ignored_users.iter().any(|u| u == user_id)
+    }
+
+    /// Returns the local user's effective presence status (`Offline` when logged out).
+    #[inline]
+    pub fn effective_user_presence(&self) -> UserPresenceStatus {
+        if matches!(self.auth, AuthState::LoggedIn(_)) {
+            self.user_status.as_presence_status()
+        } else {
+            UserPresenceStatus::Offline
+        }
+    }
+
+    /// Returns `true` when logged in and the local user status is `DoNotDisturb`.
+    #[inline]
+    pub fn is_do_not_disturb(&self) -> bool {
+        matches!(self.auth, AuthState::LoggedIn(_)) && self.user_status.is_dnd()
+    }
+
+    /// Returns known presence for `user_id` (`None` when the server has not provided peer
+    /// presence so callers never render fake "offline" badges on presence-disabled servers).
+    #[inline]
+    pub fn peer_presence(&self, user_id: &str) -> Option<UserPresenceStatus> {
+        if self.auth.user_id() == Some(user_id) {
+            return Some(self.effective_user_presence());
+        }
+        self.user_presence.get(user_id).copied()
+    }
+
+    /// Inserts or updates a peer's presence while strictly enforcing [`MAX_TRACKED_PEER_PRESENCE`].
+    pub(crate) fn upsert_peer_presence(
+        &mut self,
+        user_id: String,
+        status: UserPresenceStatus,
+    ) -> bool {
+        if let Some(existing) = self.user_presence.get_mut(&user_id) {
+            if *existing == status {
+                return false;
+            }
+            *existing = status;
+            return true;
+        }
+        if self.user_presence.len() >= MAX_TRACKED_PEER_PRESENCE {
+            let evict_key = self
+                .user_presence
+                .iter()
+                .find_map(|(k, v)| (*v == UserPresenceStatus::Offline).then(|| k.clone()))
+                .or_else(|| self.user_presence.keys().next().cloned());
+            if let Some(key) = evict_key {
+                self.user_presence.remove(&key);
+            }
+        }
+        self.user_presence.insert(user_id, status);
+        true
     }
 
     /// Searches local known users (DMs, shared rooms/Spaces, timelines) combined with live
@@ -1922,6 +1983,17 @@ impl AppState {
                 }
                 self.system.desktop_notifications = enabled;
                 ReduceOutcome::changed()
+            }
+            CoreCommand::SetUserStatus(status) => {
+                let changed = self.user_status != status;
+                self.user_status = status;
+                if matches!(self.auth, AuthState::LoggedIn(_)) {
+                    ReduceOutcome::with_effect(changed, BackendEffect::SetUserStatus { status })
+                } else if changed {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
             }
             CoreCommand::SetPrivateCacheMode(mode) => {
                 if self.cache.private_mode == mode {
@@ -5614,6 +5686,7 @@ impl AppState {
                 self.account_devices.clear();
                 self.loading_account_devices = false;
                 self.ignored_users.clear();
+                self.user_presence.clear();
                 self.active_call_members.clear();
                 self.incoming_call = None;
                 self.local_typing_room_id = None;
@@ -5728,6 +5801,7 @@ impl AppState {
                 self.account_devices.clear();
                 self.loading_account_devices = false;
                 self.ignored_users.clear();
+                self.user_presence.clear();
                 self.active_call_members.clear();
                 self.incoming_call = None;
                 self.local_typing_room_id = None;
@@ -6878,6 +6952,7 @@ impl AppState {
                         };
                         if is_remote
                             && is_newly_visible
+                            && !self.is_do_not_disturb()
                             && !self.is_user_ignored(&item.sender)
                             && should_emit_desktop_notification(
                                 room_mode,
@@ -8059,7 +8134,7 @@ impl AppState {
                     "incoming_call_ring"
                 );
                 let mut edge_events = Vec::new();
-                if self.system.desktop_notifications {
+                if self.system.desktop_notifications && !self.is_do_not_disturb() {
                     edge_events.push(CoreEvent::DesktopNotification {
                         room_id,
                         room_name,
@@ -8140,6 +8215,34 @@ impl AppState {
                         decliner_user_id: sender,
                         decliner_display_name: sender_display_name,
                     }],
+                }
+            }
+            BackendEvent::UserStatusAccountDataLoaded { status } => {
+                if !matches!(self.auth, AuthState::LoggedIn(_)) {
+                    return ReduceOutcome::noop();
+                }
+                let changed = self.user_status != status;
+                self.user_status = status;
+                ReduceOutcome::with_effect(changed, BackendEffect::ApplyUserPresence { status })
+            }
+            BackendEvent::PeerPresenceUpdated { updates } => {
+                if !matches!(self.auth, AuthState::LoggedIn(_)) {
+                    return ReduceOutcome::noop();
+                }
+                let mut changed = false;
+                for (user_id, status) in updates {
+                    let trimmed = user_id.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if self.upsert_peer_presence(trimmed.to_owned(), status) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
                 }
             }
             BackendEvent::Error { scope, message } => {
@@ -18212,5 +18315,155 @@ mod tests {
             select_stale_self_call_member_rooms(&many, "@alice:hs", "DEV_LOCAL", None).len(),
             MAX_STARTUP_SELF_ZOMBIE_RETRACTIONS
         );
+    }
+
+    #[test]
+    fn user_status_reducer_dnd_suppresses_notifications_and_bounds_peer_presence() {
+        use crate::{
+            domain::{SelectableUserStatus, UserPresenceStatus, MAX_TRACKED_PEER_PRESENCE},
+            state::CallNotificationType,
+        };
+
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        }));
+        state.reduce_backend_event(BackendEvent::SyncLifecycleChanged(SyncLifecycle::Syncing));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![RoomItem {
+                id: "!dm:matrix.org".to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: "Bob".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: true,
+                dm_peer_mxid: Some("@bob:matrix.org".to_owned()),
+                is_encrypted: true,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+                last_activity_ts: None,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        // 1. Server `dev.ratrix.presence` account data overwrites local pre-sync status and
+        //    emits ApplyUserPresence without rewriting account data.
+        let loaded = state.reduce_backend_event(BackendEvent::UserStatusAccountDataLoaded {
+            status: SelectableUserStatus::DoNotDisturb,
+        });
+        assert!(loaded.state_changed);
+        assert_eq!(state.user_status, SelectableUserStatus::DoNotDisturb);
+        assert!(state.is_do_not_disturb());
+        assert_eq!(
+            loaded.effects,
+            vec![BackendEffect::ApplyUserPresence {
+                status: SelectableUserStatus::DoNotDisturb
+            }]
+        );
+
+        // 2. While DND, remote timeline messages and incoming call notifications produce ZERO
+        //    DesktopNotification events, while incoming_call banner still appears silently in-app.
+        let msg_dnd = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:matrix.org".to_owned(),
+            items: vec![TimelineEventItem {
+                event_id: "$e1".to_owned(),
+                room_id: "!dm:matrix.org".to_owned(),
+                sender: "@bob:matrix.org".to_owned(),
+                sender_display_name: Some("Bob".to_owned()),
+                timestamp_ms: 10_000,
+                formatted_time: "00:00:10".to_owned(),
+                payload: TimelinePayload::Text {
+                    body: "hello during dnd".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: true,
+                delivery: DeliveryState::Sent,
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            }],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(msg_dnd.edge_events.is_empty());
+
+        let call_dnd = state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ring1".to_owned(),
+            room_id: "!dm:matrix.org".to_owned(),
+            sender: "@bob:matrix.org".to_owned(),
+            sender_device_id: Some("BOBDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: 20_000,
+            sender_ts_ms: Some(20_000),
+            lifetime_ms: 60_000,
+            now_ms: 20_500,
+        });
+        assert!(state.incoming_call.is_some());
+        assert!(call_dnd.edge_events.is_empty());
+
+        // 3. Switching to Invisible (and Online) preserves normal DesktopNotification rules.
+        let set_inv =
+            state.reduce_command(CoreCommand::SetUserStatus(SelectableUserStatus::Invisible));
+        assert!(set_inv.state_changed);
+        assert_eq!(
+            set_inv.effects,
+            vec![BackendEffect::SetUserStatus {
+                status: SelectableUserStatus::Invisible
+            }]
+        );
+        let msg_inv = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:matrix.org".to_owned(),
+            items: vec![TimelineEventItem {
+                event_id: "$e2".to_owned(),
+                room_id: "!dm:matrix.org".to_owned(),
+                sender: "@bob:matrix.org".to_owned(),
+                sender_display_name: Some("Bob".to_owned()),
+                timestamp_ms: 30_000,
+                formatted_time: "00:00:30".to_owned(),
+                payload: TimelinePayload::Text {
+                    body: "hello while invisible".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: true,
+                delivery: DeliveryState::Sent,
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            }],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(msg_inv
+            .edge_events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::DesktopNotification { .. })));
+
+        // 4. Peer presence returns None when unknown (never fake offline) and enforces cap.
+        assert_eq!(state.peer_presence("@unknown:matrix.org"), None);
+        let updates: Vec<(String, UserPresenceStatus)> = (0..(MAX_TRACKED_PEER_PRESENCE + 32))
+            .map(|i| (format!("@u{i}:matrix.org"), UserPresenceStatus::Online))
+            .collect();
+        let peer_out = state.reduce_backend_event(BackendEvent::PeerPresenceUpdated { updates });
+        assert!(peer_out.state_changed);
+        assert_eq!(state.user_presence.len(), MAX_TRACKED_PEER_PRESENCE);
+
+        // 5. Logout clears peer presence and resets local status.
+        state.reduce_backend_event(BackendEvent::LoggedOut);
+        assert!(state.user_presence.is_empty());
+        assert_eq!(state.effective_user_presence(), UserPresenceStatus::Offline);
     }
 }

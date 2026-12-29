@@ -3,7 +3,7 @@
 use gpui::{
     div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, SharedString, Window,
 };
-use ratrix_core::{CoreCommand, RoomNotificationMode};
+use ratrix_core::{CoreCommand, RoomNotificationMode, SelectableUserStatus};
 use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
@@ -12,8 +12,9 @@ use crate::{
     shell::RatrixShell,
     style::{
         call_connection_semantic_hue, classify_call_quality, mono_cta_button, mono_ghost_button,
-        mono_rgb, semantic_rgb,
+        mono_hairline_h, mono_rgb, render_status_square, semantic_rgb, tactile_hard_shadow,
     },
+    timeline_state::derive_monogram_initials,
     views::{
         account_settings::format_room_notification_mode_short,
         call_stage::clamp_context_menu_position,
@@ -1033,6 +1034,343 @@ pub fn render_sidebar_room_context_menu(
                                 ),
                         )
                     }),
+            )
+            .into_any_element(),
+    )
+}
+
+const PROFILE_POPOVER_WIDTH: f32 = 256.0;
+const PROFILE_POPOVER_CLOSED_MENU_HEIGHT: f32 = 152.0;
+const PROFILE_POPOVER_OPEN_MENU_HEIGHT: f32 = 296.0;
+
+/// Renders the sharp-edged (`0px` corners) bottom-left Profile Popover and its expandable
+/// Status selector menu (`Online`, `Do Not Disturb`, `Invisible`).
+pub fn render_profile_popover(
+    shell: &mut RatrixShell,
+    window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    let popover = shell.profile_popover?;
+    let own_mxid = shell.state().auth.user_id()?.to_owned();
+    let current_status = shell.state().user_status;
+    let display_name = shell
+        .state()
+        .known_display_name_for_sender(&shell.state().active_room_id, &own_mxid)
+        .unwrap_or_else(|| ratrix_core::mxid_localpart(&own_mxid).to_owned());
+    let own_avatar_url =
+        resolve_sender_avatar_url(shell.state(), &shell.state().active_room_id, &own_mxid)
+            .map(str::to_owned);
+    let own_initials = derive_monogram_initials(&display_name);
+    let avatar_el = render_avatar_or_monogram(
+        shell,
+        SharedString::from("profile-popover-avatar"),
+        own_avatar_url.as_deref(),
+        &own_initials,
+        36.0,
+    );
+
+    let popover_height = if popover.status_menu_open {
+        PROFILE_POPOVER_OPEN_MENU_HEIGHT
+    } else {
+        PROFILE_POPOVER_CLOSED_MENU_HEIGHT
+    };
+    let (raw_x, _raw_y) = popover.anchor_pos;
+    let viewport = window.viewport_size();
+    let anchor_y = f32::from(viewport.height) - spacing::USER_BAR_HEIGHT - popover_height - 8.0;
+    let (x, y) = clamp_context_menu_position(
+        (raw_x - 36.0).max(8.0),
+        anchor_y,
+        PROFILE_POPOVER_WIDTH,
+        popover_height,
+        f32::from(viewport.width),
+        f32::from(viewport.height),
+    );
+
+    let profile_mxid_for_modal = own_mxid.clone();
+    let profile_name_for_modal = display_name.clone();
+
+    let status_submenu = popover.status_menu_open.then(|| {
+        let mut options = Vec::with_capacity(SelectableUserStatus::ALL.len());
+        for choice in SelectableUserStatus::ALL {
+            let is_selected = choice == current_status;
+            let subtitle = choice.subtitle();
+            options.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "profile-status-option-{}",
+                        choice.as_wire_str()
+                    )))
+                    .cursor_pointer()
+                    .w_full()
+                    .px(px(spacing::SPACE_2))
+                    .py(px(6.0))
+                    .bg(mono_rgb(if is_selected {
+                        palette::BG_HOVER
+                    } else {
+                        palette::BG_BASE
+                    }))
+                    .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(spacing::SPACE_2))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_user_status(choice, cx);
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_start()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .pt(px(3.0))
+                                    .child(render_status_square(choice.as_presence_status(), 8.0)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                            .font_weight(if is_selected {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(mono_rgb(if is_selected {
+                                                palette::PURE_WHITE
+                                            } else {
+                                                palette::TEXT_PRIMARY
+                                            }))
+                                            .child(choice.label()),
+                                    )
+                                    .when_some(subtitle, |col, sub| {
+                                        col.child(
+                                            div()
+                                                .font_family(typography::FONT_UI_SANS)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .line_height(px(13.0))
+                                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                                .child(sub),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(is_selected, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child("✓"),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .id("profile-status-submenu")
+            .w_full()
+            .bg(mono_rgb(palette::BG_BASE))
+            .border_1()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .children(options)
+    });
+
+    Some(
+        div()
+            .id("profile-popover-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_profile_popover(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_profile_popover(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("profile-popover")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(PROFILE_POPOVER_WIDTH))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                    .shadow(tactile_hard_shadow(palette::BG_VOID))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(spacing::SPACE_3))
+                            .bg(mono_rgb(palette::BG_VOID))
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_2))
+                            .child(avatar_el)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_SM))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                            .child(SharedString::from(display_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                                            .child(SharedString::from(own_mxid)),
+                                    ),
+                            ),
+                    )
+                    .child(mono_hairline_h())
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(spacing::SPACE_2))
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_1))
+                            .child(
+                                div()
+                                    .id("profile-popover-status-row")
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(6.0))
+                                    .bg(mono_rgb(if popover.status_menu_open {
+                                        palette::BG_HOVER
+                                    } else {
+                                        palette::BG_BASE
+                                    }))
+                                    .border_1()
+                                    .border_color(mono_rgb(if popover.status_menu_open {
+                                        palette::BORDER_STRONG
+                                    } else {
+                                        palette::BORDER_SUBTLE
+                                    }))
+                                    .hover(|s| {
+                                        s.bg(mono_rgb(palette::BG_HOVER))
+                                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(spacing::SPACE_2))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_profile_status_submenu(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_2))
+                                            .child(render_status_square(
+                                                current_status.as_presence_status(),
+                                                8.0,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                    .child(current_status.label()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                                            .child(if popover.status_menu_open {
+                                                "▾"
+                                            } else {
+                                                "▸"
+                                            }),
+                                    ),
+                            )
+                            .children(status_submenu),
+                    )
+                    .child(mono_hairline_h())
+                    .child(
+                        div().w_full().p(px(spacing::SPACE_2)).child(
+                            div()
+                                .id("profile-popover-view-profile-btn")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(5.0))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .hover(|s| {
+                                    s.bg(mono_rgb(palette::BG_HOVER))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                })
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_profile_popover(cx);
+                                    this.open_user_profile(
+                                        profile_mxid_for_modal.clone(),
+                                        Some(profile_name_for_modal.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("View Profile"),
+                        ),
+                    ),
             )
             .into_any_element(),
     )

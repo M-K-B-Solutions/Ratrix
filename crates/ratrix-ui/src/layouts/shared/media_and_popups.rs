@@ -13,8 +13,8 @@ use crate::{
     shell::RatrixShell,
     style::{
         call_connection_semantic_hue, classify_call_quality, mono_avatar_tile, mono_rgb,
-        mono_toggle_button, semantic_danger_button, semantic_danger_toggle_button, semantic_rgb,
-        tactile_hard_shadow,
+        mono_toggle_button, render_status_square, semantic_danger_button,
+        semantic_danger_toggle_button, semantic_rgb, tactile_hard_shadow,
     },
     timeline_state::derive_monogram_initials,
     views::{
@@ -194,6 +194,8 @@ pub fn render_bottom_user_bar(
         classify_call_quality(rtc.telemetry.rtt_ms, rtc.telemetry.packet_loss_pct).semantic_hue();
     let local_screenshare_audio_active = rtc.local_screenshare_audio_active;
     let voice_details_open = shell.voice_details_popover.is_some();
+    let profile_popover_open = shell.profile_popover.is_some();
+    let own_status = shell.state().effective_user_presence();
     let own_mxid = shell.state().auth.user_id().map(str::to_owned);
     let handle_str = own_mxid
         .as_deref()
@@ -219,7 +221,6 @@ pub fn render_bottom_user_bar(
         28.0,
     );
     let profile_mxid = own_mxid.clone();
-    let profile_name = handle_str.clone();
 
     let mic_label = if mic_force_muted {
         "SERVER MUTED"
@@ -451,17 +452,32 @@ pub fn render_bottom_user_bar(
                         .id(SharedString::from(format!("{id_prefix}-user-profile-btn")))
                         .min_w_0()
                         .flex_1()
+                        .px(px(spacing::SPACE_1))
+                        .py(px(spacing::SPACE_MICRO))
+                        .border_1()
+                        .border_color(mono_rgb(if profile_popover_open {
+                            palette::BORDER_STRONG
+                        } else {
+                            palette::BG_VOID
+                        }))
+                        .when(profile_popover_open, |el| {
+                            el.bg(mono_rgb(palette::BG_HOVER))
+                        })
                         .flex()
                         .items_center()
                         .gap(px(spacing::SPACE_2))
-                        .when_some(profile_mxid, |el, uid| {
+                        .when(profile_mxid.is_some(), |el| {
                             el.cursor_pointer()
-                                .hover(|s| s.opacity(0.85))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_user_profile(
-                                        uid.clone(),
-                                        Some(profile_name.clone()),
-                                        window,
+                                .hover(|s| {
+                                    s.bg(mono_rgb(palette::BG_HOVER))
+                                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                })
+                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let pos = ev.position();
+                                    this.toggle_profile_popover(
+                                        f32::from(pos.x),
+                                        f32::from(pos.y),
                                         cx,
                                     );
                                 }))
@@ -471,13 +487,43 @@ pub fn render_bottom_user_bar(
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                .child(SharedString::from(handle_str)),
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                        .child(SharedString::from(handle_str)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(render_status_square(own_status, 7.0))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .line_height(px(12.0))
+                                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                                .child(own_status.label()),
+                                        ),
+                                ),
                         ),
                 )
                 .when(vis.show_sidebar_mic_deafen, |row| {

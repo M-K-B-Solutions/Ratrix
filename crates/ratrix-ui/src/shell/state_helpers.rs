@@ -278,6 +278,58 @@ pub struct VoiceDetailsPopoverState {
     pub anchor_pos: (f32, f32),
 }
 
+/// Transient state for the bottom-left Profile Popover and its expandable Status selector submenu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProfilePopoverState {
+    pub anchor_pos: (f32, f32),
+    pub status_menu_open: bool,
+}
+
+/// Toggles the bottom-left Profile Popover at `anchor_pos`; returns `true` if now open.
+pub fn toggle_profile_popover_state(
+    slot: &mut Option<ProfilePopoverState>,
+    anchor_pos: (f32, f32),
+) -> bool {
+    if slot.take().is_some() {
+        false
+    } else {
+        *slot = Some(ProfilePopoverState {
+            anchor_pos,
+            status_menu_open: false,
+        });
+        true
+    }
+}
+
+/// Closes the bottom-left Profile Popover if open; returns `true` if it was open.
+pub fn close_profile_popover_state(slot: &mut Option<ProfilePopoverState>) -> bool {
+    slot.take().is_some()
+}
+
+/// Toggles the Status selector submenu inside an open Profile Popover; returns the new open state.
+pub fn toggle_profile_status_submenu_state(slot: &mut Option<ProfilePopoverState>) -> bool {
+    if let Some(pop) = slot.as_mut() {
+        pop.status_menu_open = !pop.status_menu_open;
+        pop.status_menu_open
+    } else {
+        false
+    }
+}
+
+/// Applies optimistic local status selection, collapses the status submenu cleanly, and builds
+/// the [`CoreCommand::SetUserStatus`] command to dispatch to `ratrix-core`.
+pub fn select_profile_status_transition(
+    slot: &mut Option<ProfilePopoverState>,
+    state: &mut AppState,
+    status: ratrix_core::SelectableUserStatus,
+) -> CoreCommand {
+    state.user_status = status;
+    if let Some(pop) = slot.as_mut() {
+        pop.status_menu_open = false;
+    }
+    CoreCommand::SetUserStatus(status)
+}
+
 /// Pure state transition when toggling the Members panel against an optional open Thread root
 /// and Search drawer. Returns the `CoreCommand`s to dispatch (`SelectThread(None)` and/or `FetchRoomMembers`).
 pub fn transition_toggle_members_panel(
@@ -436,6 +488,7 @@ pub struct EscapeContext {
     pub room_header_actions_menu_open: bool,
     pub space_header_actions_menu_open: bool,
     pub voice_details_popover_open: bool,
+    pub profile_popover_open: bool,
     pub participant_mixer_popover_open: bool,
     pub preview_context_menu_open: bool,
     pub remote_stream_context_menu_open: bool,
@@ -468,6 +521,7 @@ pub enum EscapeAction {
     CloseRoomHeaderActionsMenu,
     CloseSpaceHeaderActionsMenu,
     CloseVoiceDetailsPopover,
+    CloseProfilePopover,
     CloseParticipantMixerPopover,
     ClosePreviewContextMenu,
     CloseRemoteStreamContextMenu,
@@ -505,6 +559,8 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CloseSpaceHeaderActionsMenu)
     } else if ctx.voice_details_popover_open {
         Some(EscapeAction::CloseVoiceDetailsPopover)
+    } else if ctx.profile_popover_open {
+        Some(EscapeAction::CloseProfilePopover)
     } else if ctx.participant_mixer_popover_open {
         Some(EscapeAction::CloseParticipantMixerPopover)
     } else if ctx.preview_context_menu_open {
@@ -1034,13 +1090,20 @@ pub const fn should_exit_stage_fullscreen(
 }
 
 /// Pure ringtone arbiter resolving which synthesized desktop ringtone (if any) should play.
+///
+/// When `dnd_active` is `true` (`SelectableUserStatus::DoNotDisturb`), incoming call ringtone
+/// audio is suppressed while the in-app incoming call banner remains visible silently.
 pub fn resolve_desired_ringtone(
     incoming: Option<&IncomingCallState>,
     call_active: bool,
     outgoing_ringing: bool,
     remote_peer_count: usize,
+    dnd_active: bool,
 ) -> Option<RingtoneKind> {
     if !call_active {
+        if dnd_active {
+            return None;
+        }
         if let Some(inc) = incoming {
             if !inc.silenced && inc.notification_type == CallNotificationType::Ring {
                 return Some(RingtoneKind::Incoming);

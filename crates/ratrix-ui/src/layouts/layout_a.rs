@@ -34,7 +34,10 @@ use crate::{
     },
     rtc_bridge::UiRtcState,
     shell::RatrixShell,
-    style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
+    style::{
+        mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button,
+        render_status_square,
+    },
     timeline_state::derive_monogram_initials,
     views::call_stage::{
         cached_room_call_participants, clear_room_call_participants_cache, CallParticipantBadge,
@@ -518,6 +521,12 @@ pub(crate) fn compute_sidebar_cache_fingerprint_with_expiry(
         std::mem::discriminant(&room.kind).hash(&mut h);
         room.is_direct.hash(&mut h);
         room.dm_peer_mxid.hash(&mut h);
+        if room.is_direct {
+            room.dm_peer_mxid
+                .as_deref()
+                .and_then(|uid| state.user_presence.get(uid).copied())
+                .hash(&mut h);
+        }
         room.is_invited.hash(&mut h);
         room.unread_count.hash(&mut h);
         room.last_activity_ts.hash(&mut h);
@@ -1846,6 +1855,14 @@ fn render_text_room_row(
     } else {
         None
     };
+    let dm_peer_presence = room
+        .is_direct
+        .then(|| {
+            room.dm_peer_mxid
+                .as_deref()
+                .and_then(|uid| shell.state().user_presence.get(uid).copied())
+        })
+        .flatten();
 
     let channel_row = div()
         .id(SharedString::from(format!("layout-a-room-{}", room.id)))
@@ -1900,6 +1917,9 @@ fn render_text_room_row(
                 .items_center()
                 .gap(px(spacing::SPACE_2))
                 .children(dm_avatar)
+                .when_some(dm_peer_presence, |row, status| {
+                    row.child(render_status_square(status, 6.0))
+                })
                 .child(
                     div()
                         .min_w_0()

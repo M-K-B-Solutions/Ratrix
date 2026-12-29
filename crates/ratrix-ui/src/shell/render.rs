@@ -15,8 +15,9 @@ use crate::{
         layout_b::render_layout_b,
         layout_c::render_layout_c,
         shared::{
-            render_room_header_actions_popover, render_sidebar_room_context_menu,
-            render_space_header_actions_popover, render_voice_details_popover,
+            render_profile_popover, render_room_header_actions_popover,
+            render_sidebar_room_context_menu, render_space_header_actions_popover,
+            render_voice_details_popover,
         },
     },
     lightbox::render_lightbox_overlay,
@@ -203,6 +204,7 @@ impl Render for RatrixShell {
         let room_header_actions_overlay = render_room_header_actions_popover(self, window, cx);
         let space_header_actions_overlay = render_space_header_actions_popover(self, window, cx);
         let voice_details_overlay = render_voice_details_popover(self, window, cx);
+        let profile_popover_overlay = render_profile_popover(self, window, cx);
         let participant_mixer_overlay = render_participant_volume_mixer_popover(self, window, cx);
         let member_action_overlay = render_member_action_popover(self, window, cx);
         let pinned_popover_overlay = render_pinned_messages_popover(self, window, cx);
@@ -1432,6 +1434,8 @@ impl Render for RatrixShell {
             .children(space_header_actions_overlay)
             // Optional monochrome Voice Connection Details popover
             .children(voice_details_overlay)
+            // Optional monochrome Bottom-Left Profile & Status Selector popover
+            .children(profile_popover_overlay)
             // Optional monochrome Per-User Volume Mixer popover
             .children(participant_mixer_overlay)
             // Optional monochrome Room Member Action popover

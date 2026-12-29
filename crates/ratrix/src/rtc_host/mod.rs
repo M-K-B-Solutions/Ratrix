@@ -135,11 +135,12 @@ fn cleanup_capture_selection_on_state_transition(
     }
 }
 
-/// Drains any pending room-draft or tray-close watch updates into `prefs`, returning whether
-/// `prefs` changed and needs persistence.
+/// Drains any pending room-draft, tray-close, or user-status fallback watch updates into `prefs`,
+/// returning whether `prefs` changed and needs persistence.
 fn drain_watched_prefs(
     draft_watch_rx: &mut tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
     tray_watch_rx: &mut tokio::sync::watch::Receiver<bool>,
+    status_watch_rx: &mut tokio::sync::watch::Receiver<ratrix_core::SelectableUserStatus>,
     prefs: &mut PersistedRtcPrefs,
 ) -> bool {
     let mut changed = false;
@@ -154,6 +155,13 @@ fn drain_watched_prefs(
         if prefs.minimize_to_tray_on_close != latest {
             prefs.minimize_to_tray_on_close = latest;
             prefs.minimize_to_tray_default_on_migrated = true;
+            changed = true;
+        }
+    }
+    if let Ok(true) = status_watch_rx.has_changed() {
+        let latest = *status_watch_rx.borrow_and_update();
+        if prefs.last_user_status != latest {
+            prefs.last_user_status = latest;
             changed = true;
         }
     }
@@ -172,6 +180,7 @@ pub fn start_rtc_host(
     media_cache: Arc<SplitMediaCache>,
     draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
     tray_watch_rx: tokio::sync::watch::Receiver<bool>,
+    status_watch_rx: tokio::sync::watch::Receiver<ratrix_core::SelectableUserStatus>,
     call_mod_rx: flume::Receiver<LocalCallModerationUpdate>,
     ringtone_settings_tx: tokio::sync::watch::Sender<(f32, bool)>,
 ) -> (RtcViewBridge, UiRtcState, JoinHandle<()>) {
@@ -247,6 +256,7 @@ pub fn start_rtc_host(
         media_cache,
         draft_watch_rx,
         tray_watch_rx,
+        status_watch_rx,
         call_mod_rx,
         ringtone_settings_tx,
     ));
@@ -267,6 +277,7 @@ async fn run_rtc_host_loop(
     media_cache: Arc<SplitMediaCache>,
     mut draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
     mut tray_watch_rx: tokio::sync::watch::Receiver<bool>,
+    mut status_watch_rx: tokio::sync::watch::Receiver<ratrix_core::SelectableUserStatus>,
     call_mod_rx: flume::Receiver<LocalCallModerationUpdate>,
     ringtone_settings_tx: tokio::sync::watch::Sender<(f32, bool)>,
 ) {
@@ -370,6 +381,7 @@ async fn run_rtc_host_loop(
     let mut volume_prefs_flush_deadline: Option<tokio::time::Instant> = None;
     let mut draft_watch_closed = false;
     let mut tray_watch_closed = false;
+    let mut status_watch_closed = false;
     let mut call_mod_rx_closed = false;
     let mut cached_room_power_levels: HashMap<String, (i64, i64, i64)> = HashMap::new();
     let mut cue_tracker = CallCueTracker::new();
@@ -416,7 +428,12 @@ async fn run_rtc_host_loop(
             biased;
             cmd_res = endpoints.cmd_rx.recv_async() => {
                 let Ok(cmd) = cmd_res else {
-                    if drain_watched_prefs(&mut draft_watch_rx, &mut tray_watch_rx, &mut prefs) {
+                    if drain_watched_prefs(
+                        &mut draft_watch_rx,
+                        &mut tray_watch_rx,
+                        &mut status_watch_rx,
+                        &mut prefs,
+                    ) {
                         volume_prefs_dirty = true;
                     }
                     if volume_prefs_dirty {
@@ -1222,7 +1239,12 @@ async fn run_rtc_host_loop(
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::Shutdown => {
-                        if drain_watched_prefs(&mut draft_watch_rx, &mut tray_watch_rx, &mut prefs) {
+                        if drain_watched_prefs(
+                            &mut draft_watch_rx,
+                            &mut tray_watch_rx,
+                            &mut status_watch_rx,
+                            &mut prefs,
+                        ) {
                             volume_prefs_dirty = true;
                         }
                         if volume_prefs_dirty {
@@ -1787,7 +1809,12 @@ async fn run_rtc_host_loop(
             changed_res = draft_watch_rx.changed(), if !draft_watch_closed => {
                 match changed_res {
                     Ok(()) => {
-                        if drain_watched_prefs(&mut draft_watch_rx, &mut tray_watch_rx, &mut prefs) {
+                        if drain_watched_prefs(
+                            &mut draft_watch_rx,
+                            &mut tray_watch_rx,
+                            &mut status_watch_rx,
+                            &mut prefs,
+                        ) {
                             volume_prefs_dirty = true;
                             volume_prefs_flush_deadline = Some(
                                 tokio::time::Instant::now()
@@ -1803,7 +1830,12 @@ async fn run_rtc_host_loop(
             changed_res = tray_watch_rx.changed(), if !tray_watch_closed => {
                 match changed_res {
                     Ok(()) => {
-                        if drain_watched_prefs(&mut draft_watch_rx, &mut tray_watch_rx, &mut prefs) {
+                        if drain_watched_prefs(
+                            &mut draft_watch_rx,
+                            &mut tray_watch_rx,
+                            &mut status_watch_rx,
+                            &mut prefs,
+                        ) {
                             volume_prefs_dirty = true;
                             volume_prefs_flush_deadline = Some(
                                 tokio::time::Instant::now()
@@ -1813,6 +1845,27 @@ async fn run_rtc_host_loop(
                     }
                     Err(_) => {
                         tray_watch_closed = true;
+                    }
+                }
+            }
+            changed_res = status_watch_rx.changed(), if !status_watch_closed => {
+                match changed_res {
+                    Ok(()) => {
+                        if drain_watched_prefs(
+                            &mut draft_watch_rx,
+                            &mut tray_watch_rx,
+                            &mut status_watch_rx,
+                            &mut prefs,
+                        ) {
+                            volume_prefs_dirty = true;
+                            volume_prefs_flush_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(VOLUME_PREFS_DEBOUNCE_MS),
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        status_watch_closed = true;
                     }
                 }
             }

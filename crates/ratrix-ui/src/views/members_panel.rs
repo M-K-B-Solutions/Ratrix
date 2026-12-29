@@ -14,7 +14,7 @@ use crate::{
     shell::RatrixShell,
     style::{
         mono_avatar_tile, mono_cta_button, mono_framed_action_button, mono_ghost_button, mono_rgb,
-        mono_section_overline, mono_toggle_button, semantic_badge,
+        mono_section_overline, mono_toggle_button, render_status_square, semantic_badge,
     },
     timeline_state::derive_monogram_initials,
     views::call_stage::clamp_context_menu_position,
@@ -543,6 +543,7 @@ pub fn render_members_panel(
                             format!("ADMINS — {}", grouped.admins.len()),
                             &grouped.admins,
                             snap_ref,
+                            state,
                             &active_room_id,
                             own_user_id.as_deref(),
                             cx,
@@ -553,6 +554,7 @@ pub fn render_members_panel(
                             format!("MODERATORS — {}", grouped.moderators.len()),
                             &grouped.moderators,
                             snap_ref,
+                            state,
                             &active_room_id,
                             own_user_id.as_deref(),
                             cx,
@@ -563,6 +565,7 @@ pub fn render_members_panel(
                             format!("MEMBERS — {}", grouped.members.len()),
                             &grouped.members,
                             snap_ref,
+                            state,
                             &active_room_id,
                             own_user_id.as_deref(),
                             cx,
@@ -573,6 +576,7 @@ pub fn render_members_panel(
                             format!("INVITED — {}", grouped.invited.len()),
                             &grouped.invited,
                             snap_ref,
+                            state,
                             &active_room_id,
                             own_user_id.as_deref(),
                             cx,
@@ -597,6 +601,7 @@ fn render_member_section(
     header: String,
     members: &[&RoomMemberItem],
     snap: &RoomMembersSnapshot,
+    state: &ratrix_core::AppState,
     room_id: &str,
     own_user_id: Option<&str>,
     cx: &mut Context<RatrixShell>,
@@ -684,6 +689,9 @@ fn render_member_section(
                     derive_monogram_initials(&member.display_name),
                     24.0,
                 ))
+                .when_some(state.peer_presence(&member.user_id), |row, status| {
+                    row.child(render_status_square(status, 6.0))
+                })
                 .child(
                     div()
                         .min_w_0()

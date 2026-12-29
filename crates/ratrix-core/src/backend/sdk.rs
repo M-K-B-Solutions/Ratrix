@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex as StdMutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -73,6 +73,7 @@ use matrix_sdk::{
                 start::{OriginalSyncKeyVerificationStartEvent, ToDeviceKeyVerificationStartEvent},
                 VerificationMethod,
             },
+            presence::PresenceEvent,
             reaction::{OriginalSyncReactionEvent, ReactionEventContent, SyncReactionEvent},
             receipt::{ReceiptEventContent, ReceiptThread, ReceiptType},
             relation::{Annotation, Thread},
@@ -103,11 +104,12 @@ use matrix_sdk::{
                 OriginalSyncStickerEvent, StickerEventContent, StickerMediaSource, SyncStickerEvent,
             },
             typing::TypingEventContent,
-            AnyGlobalAccountDataEvent, AnyInitialStateEvent, AnyMessageLikeEvent,
-            AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent, AnyTimelineEvent,
-            GlobalAccountDataEventType, InitialStateEvent, Mentions, StateEventType,
-            SyncEphemeralRoomEvent, TimelineEventType,
+            AnyGlobalAccountDataEvent, AnyGlobalAccountDataEventContent, AnyInitialStateEvent,
+            AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent,
+            AnyTimelineEvent, GlobalAccountDataEventType, InitialStateEvent, Mentions,
+            StateEventType, SyncEphemeralRoomEvent, TimelineEventType,
         },
+        presence::PresenceState,
         room::{JoinRuleSummary, RoomType},
         serde::Raw,
         DirectUserIdentifier, EventId, Int, MxcUri, OwnedDeviceId, OwnedEventId, OwnedRoomAliasId,
@@ -143,24 +145,28 @@ use crate::{
         classify_member_role, compute_call_moderation_power_levels,
         compute_room_settings_permissions, compute_space_settings_permissions, diff_pinned_events,
         extract_mentioned_user_ids, format_call_duration_mm_ss, format_display_label,
-        is_privileged_creator_power_level, normalize_user_search_query, parse_matrix_join_target,
-        sort_account_devices, sort_banned_members, sort_knocked_members, sort_room_members,
-        validate_assignable_power_level, validate_join_rule_for_room_version,
-        validate_matrix_user_id, validate_room_alias, validate_room_server_acl,
-        validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
-        AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta, BannedMemberItem,
-        BulkRedactReport, CallNoticeKind, CallPowerLevelModerationAction, DeliveryState,
-        DmPeerStatus, HomeserverAuthDiscovery, KnockedMemberItem, PendingInvite, PinnedMessageItem,
-        RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret, ReplyPreview,
-        RoomAliasAction, RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind,
-        RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode,
-        RoomPinnedSnapshot, RoomPowerLevelsPolicy, RoomPowerLevelsPolicyUpdate, RoomSearchResult,
-        RoomSearchSource, RoomServerAcl, RoomSettingsSnapshot, SasEmoji, SecretString, SessionMeta,
+        is_presence_api_disabled_error, is_privileged_creator_power_level,
+        map_matrix_peer_presence, normalize_user_search_query, parse_matrix_join_target,
+        parse_ratrix_presence_json, resolve_matrix_presence_target, serialize_ratrix_presence_json,
+        should_publish_offline_on_shutdown, sort_account_devices, sort_banned_members,
+        sort_knocked_members, sort_room_members, validate_assignable_power_level,
+        validate_join_rule_for_room_version, validate_matrix_user_id, validate_room_alias,
+        validate_room_server_acl, validate_space_avatar_bytes, validate_space_invite_list,
+        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta,
+        BannedMemberItem, BulkRedactReport, CallNoticeKind, CallPowerLevelModerationAction,
+        DeliveryState, DmPeerStatus, HomeserverAuthDiscovery, KnockedMemberItem, PendingInvite,
+        PinnedMessageItem, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot,
+        RedactedSecret, ReplyPreview, RoomAliasAction, RoomHistoryVisibility, RoomItem,
+        RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicy,
+        RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomSearchSource, RoomServerAcl,
+        RoomSettingsSnapshot, SasEmoji, SecretString, SelectableUserStatus, SessionMeta,
         SpaceCascadeFailure, SpaceCascadeReport, SpaceChannelAccess, SpaceChildInfo,
         SpaceChildPreview, SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta,
         SyncLifecycle, TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult,
         VerificationPhase, DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT,
-        MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT, MSC3026_BUSY_PRESENCE_FEATURE,
+        RATRIX_PRESENCE_EVENT_TYPE, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
@@ -1338,6 +1344,15 @@ struct ActiveSdkSession {
     maps: Arc<StdMutex<SdkRuntimeMaps>>,
     /// Cached once per session from `/_matrix/client/versions` (`unstable_features["org.matrix.msc4140"]`).
     msc4140_supported: Arc<StdMutex<Option<bool>>>,
+    /// Cached once per session from the same `/_matrix/client/versions` probe
+    /// (`unstable_features["org.matrix.msc3026.busy_presence"] == true`).
+    msc3026_busy_supported: Arc<StdMutex<Option<bool>>>,
+    /// Latched to `true` for the session if the homeserver rejects presence PUTs (`403`/`404`/`M_UNRECOGNIZED`).
+    presence_api_disabled: Arc<AtomicBool>,
+    /// Current desired user status tracked for presence application and shutdown `Offline`.
+    current_status: Arc<StdMutex<SelectableUserStatus>>,
+    /// Ensures best-effort shutdown/logout `Offline` PUT runs at most once per session.
+    shutdown_offline_sent: Arc<AtomicBool>,
 }
 
 impl ActiveSdkSession {
@@ -1393,6 +1408,9 @@ pub struct MatrixSdkBackend {
     /// Currently active local RTC call room (updated by `rtc_host` / `MatrixSdkSignalling`) so
     /// startup/reconnect self-zombie sweeps never touch a call we just joined.
     active_local_call_room: Arc<StdMutex<Option<String>>>,
+    /// Local pre-sync fallback status hydrated from prefs so initial `/sync` respects `Invisible`
+    /// even before `dev.ratrix.presence` account data arrives from the homeserver.
+    initial_user_status: Arc<StdMutex<SelectableUserStatus>>,
 }
 
 impl MatrixSdkBackend {
@@ -2227,6 +2245,38 @@ impl MatrixSdkBackend {
         }
 
         let msc4140_supported = Arc::new(StdMutex::new(None));
+        let msc3026_busy_supported = Arc::new(StdMutex::new(None));
+        let presence_api_disabled = Arc::new(AtomicBool::new(false));
+        let shutdown_offline_sent = Arc::new(AtomicBool::new(false));
+
+        // Seed initial sync presence BEFORE starting background sync so an `Invisible` or `DND`
+        // account never flashes `online` on its very first `/sync` request.
+        let mut seeded_status = *self
+            .initial_user_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let ev_type = GlobalAccountDataEventType::from(RATRIX_PRESENCE_EVENT_TYPE);
+        if let Ok(Some(raw_content)) = client.account().account_data_raw(ev_type).await {
+            if let Ok(content) = serde_json::from_str::<serde_json::Value>(raw_content.json().get())
+            {
+                if let Some(parsed) = parse_ratrix_presence_json(&content) {
+                    seeded_status = parsed;
+                    let _ = evt_tx
+                        .send_async(BackendEvent::UserStatusAccountDataLoaded { status: parsed })
+                        .await;
+                }
+            }
+        }
+        let initial_target = resolve_matrix_presence_target(seeded_status, false);
+        let _ = client
+            .set_presence(
+                PresenceState::from(initial_target.sync_presence.as_str()),
+                None,
+                false,
+            )
+            .await;
+        let current_status = Arc::new(StdMutex::new(seeded_status));
+
         let sync_join = spawn_background_sync(
             client.clone(),
             Arc::clone(&maps),
@@ -2234,6 +2284,9 @@ impl MatrixSdkBackend {
             e2ee_init_rx.clone(),
             sync_shutdown_rx,
             Arc::clone(&msc4140_supported),
+            Arc::clone(&msc3026_busy_supported),
+            Arc::clone(&presence_api_disabled),
+            Arc::clone(&current_status),
             Arc::clone(&self.active_local_call_room),
         );
 
@@ -2256,6 +2309,10 @@ impl MatrixSdkBackend {
             evt_tx,
             maps,
             msc4140_supported,
+            msc3026_busy_supported,
+            presence_api_disabled,
+            current_status,
+            shutdown_offline_sent,
         });
 
         Ok(meta)
@@ -2304,13 +2361,22 @@ impl MatrixSdkBackend {
             .clone()
     }
 
+    /// Sets the local pre-sync fallback user status loaded from `rtc_prefs.json` before
+    /// session restore begins. Always overwritten once `dev.ratrix.presence` syncs from server.
+    pub fn set_initial_user_status(&self, status: SelectableUserStatus) {
+        *self
+            .initial_user_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = status;
+    }
+
     /// Returns whether the active session's homeserver advertises
     /// `unstable_features["org.matrix.msc4140"] == true` in `/_matrix/client/versions`.
     ///
     /// Queries `/_matrix/client/versions` at most once per session (cached on `ActiveSdkSession`,
     /// reusing the initial sync version discovery with zero repeated polling).
     pub async fn supports_msc4140_delayed_events(&self) -> bool {
-        let (client, cache) = {
+        let (client, cache, msc3026_cache) = {
             let guard = self.active.read().await;
             let Some(active) = guard.as_ref() else {
                 return false;
@@ -2322,16 +2388,23 @@ impl MatrixSdkBackend {
             {
                 return cached;
             }
-            (active.client.clone(), Arc::clone(&active.msc4140_supported))
+            (
+                active.client.clone(),
+                Arc::clone(&active.msc4140_supported),
+                Arc::clone(&active.msc3026_busy_supported),
+            )
         };
 
         match client.supported_versions().await {
             Ok(supported) => {
                 let enabled = supports_msc4140_from_versions(&supported);
+                let msc3026_busy = supports_msc3026_busy_from_versions(&supported);
                 *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(enabled);
+                *msc3026_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(msc3026_busy);
                 tracing::debug!(
                     msc4140_supported = enabled,
-                    "Cached homeserver MSC4140 support from /_matrix/client/versions"
+                    msc3026_busy_supported = msc3026_busy,
+                    "Cached homeserver capabilities from /_matrix/client/versions"
                 );
                 enabled
             }
@@ -7825,6 +7898,116 @@ impl MatrixBackend for MatrixSdkBackend {
         })
         .await
     }
+
+    async fn set_user_status(&self, status: SelectableUserStatus) -> Result<(), BackendError> {
+        *self
+            .initial_user_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = status;
+        let (client, msc3026_cache, presence_disabled, current_status) = {
+            let guard = self.active.read().await;
+            let Some(active) = guard.as_ref() else {
+                return Err(BackendError::NotAuthenticated);
+            };
+            *active
+                .current_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = status;
+            (
+                active.client.clone(),
+                Arc::clone(&active.msc3026_busy_supported),
+                Arc::clone(&active.presence_api_disabled),
+                Arc::clone(&active.current_status),
+            )
+        };
+
+        // 1. Persist `dev.ratrix.presence` in Matrix global account data (works even when
+        //    homeserver Presence API is disabled, e.g. matrix.org).
+        let payload = serialize_ratrix_presence_json(status);
+        let raw = Raw::new(&payload)
+            .map_err(|e| BackendError::Protocol(format!("serialize dev.ratrix.presence: {e}")))?
+            .cast_unchecked::<AnyGlobalAccountDataEventContent>();
+        let ev_type = GlobalAccountDataEventType::from(RATRIX_PRESENCE_EVENT_TYPE);
+        let save_res = client
+            .account()
+            .set_account_data_raw(ev_type, raw)
+            .await
+            .map(|_| ())
+            .map_err(|e| BackendError::Protocol(format!("save dev.ratrix.presence: {e}")));
+
+        // 2. Apply best-effort Matrix presence + sync default presence regardless of whether
+        //    presence API is enabled.
+        let msc3026_busy = msc3026_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or(false);
+        let _ = current_status;
+        apply_matrix_presence_best_effort(&client, status, msc3026_busy, &presence_disabled).await;
+        save_res
+    }
+
+    async fn apply_user_presence(&self, status: SelectableUserStatus) -> Result<(), BackendError> {
+        *self
+            .initial_user_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = status;
+        let (client, msc3026_busy, presence_disabled) = {
+            let guard = self.active.read().await;
+            let Some(active) = guard.as_ref() else {
+                return Ok(());
+            };
+            *active
+                .current_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = status;
+            let busy = active
+                .msc3026_busy_supported
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or(false);
+            (
+                active.client.clone(),
+                busy,
+                Arc::clone(&active.presence_api_disabled),
+            )
+        };
+        apply_matrix_presence_best_effort(&client, status, msc3026_busy, &presence_disabled).await;
+        Ok(())
+    }
+
+    async fn publish_shutdown_offline(&self, current_status: SelectableUserStatus) {
+        if !should_publish_offline_on_shutdown(true, current_status) {
+            return;
+        }
+        let (client, presence_disabled, shutdown_sent) = {
+            let guard = self.active.read().await;
+            let Some(active) = guard.as_ref() else {
+                return;
+            };
+            (
+                active.client.clone(),
+                Arc::clone(&active.presence_api_disabled),
+                Arc::clone(&active.shutdown_offline_sent),
+            )
+        };
+        if presence_disabled.load(Ordering::Relaxed) || shutdown_sent.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        // Best-effort bounded offline update (<= 800 ms); NEVER touches `dev.ratrix.presence`.
+        let put_fut = client.set_presence(PresenceState::Offline, None, true);
+        match tokio::time::timeout(Duration::from_millis(800), put_fut).await {
+            Ok(Ok(())) => {
+                tracing::debug!("Published best-effort Matrix Offline presence on shutdown");
+            }
+            Ok(Err(err)) => {
+                handle_presence_put_error(&err, &presence_disabled);
+            }
+            Err(_) => {
+                tracing::debug!("Timed out publishing Matrix Offline presence on shutdown");
+            }
+        }
+    }
 }
 
 async fn fetch_newest_room_event_id(room: &Room) -> Option<OwnedEventId> {
@@ -8809,7 +8992,7 @@ fn register_client_handlers(
         });
     }
 
-    // 6. Live user global image pack account data (`m.image_pack`, `im.ponies.user_emotes`, `m.image_pack.rooms`)
+    // 6. Live user global account data (`m.image_pack`, `im.ponies.user_emotes`, `m.image_pack.rooms`, `dev.ratrix.presence`)
     {
         let evt_tx = evt_tx.clone();
         client.add_event_handler(move |ev: Raw<AnyGlobalAccountDataEvent>| {
@@ -8818,6 +9001,24 @@ fn register_client_handlers(
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(ev.json().get()) {
                     emit_account_pack_from_json(&val, &evt_tx).await;
                 }
+            }
+        });
+    }
+
+    // 6b. Peer presence (`m.presence`) when delivered by the homeserver (never synthesizes offline)
+    {
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(move |ev: PresenceEvent| {
+            let evt_tx = evt_tx.clone();
+            async move {
+                let uid = ev.sender.to_string();
+                let status = map_matrix_peer_presence(
+                    ev.content.presence.as_str(),
+                    ev.content.status_msg.as_deref(),
+                );
+                let _ = evt_tx.try_send(BackendEvent::PeerPresenceUpdated {
+                    updates: vec![(uid, status)],
+                });
             }
         });
     }
@@ -9258,6 +9459,64 @@ pub(crate) fn supports_msc4140_from_versions(supported: &SupportedVersions) -> b
         .any(|f| f.as_str() == "org.matrix.msc4140")
 }
 
+/// Returns `true` when `/_matrix/client/versions` advertises
+/// `unstable_features["org.matrix.msc3026.busy_presence"] == true`.
+pub(crate) fn supports_msc3026_busy_from_versions(supported: &SupportedVersions) -> bool {
+    supported
+        .features
+        .iter()
+        .any(|f| f.as_str() == MSC3026_BUSY_PRESENCE_FEATURE)
+}
+
+fn handle_presence_put_error(err: &matrix_sdk::Error, presence_api_disabled: &AtomicBool) {
+    let status_code = err
+        .as_client_api_error()
+        .map(|api_err| api_err.status_code.as_u16());
+    let errcode = err.client_api_error_kind().map(|k| match k {
+        ErrorKind::Unrecognized => "M_UNRECOGNIZED",
+        ErrorKind::Forbidden => "M_FORBIDDEN",
+        ErrorKind::NotFound => "M_NOT_FOUND",
+        _ => "",
+    });
+    let err_str = err.to_string();
+    if is_presence_api_disabled_error(status_code, errcode.filter(|s| !s.is_empty()), &err_str) {
+        if !presence_api_disabled.swap(true, Ordering::Relaxed) {
+            tracing::debug!(
+                ?status_code,
+                ?err,
+                "Homeserver Matrix presence API is disabled; suppressing further presence PUTs for this session"
+            );
+        }
+    } else {
+        tracing::debug!(?err, "Best-effort Matrix presence PUT failed");
+    }
+}
+
+async fn apply_matrix_presence_best_effort(
+    client: &Client,
+    status: SelectableUserStatus,
+    msc3026_busy_supported: bool,
+    presence_api_disabled: &AtomicBool,
+) {
+    let target = resolve_matrix_presence_target(status, msc3026_busy_supported);
+    let sync_presence = PresenceState::from(target.sync_presence.as_str());
+    // Always keep SDK sync default presence aligned so periodic `/sync` never flips Invisible
+    // or DoNotDisturb back to `online`.
+    let _ = client.set_presence(sync_presence, None, false).await;
+
+    if presence_api_disabled.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let put_presence = PresenceState::from(target.presence.as_str());
+    if let Err(err) = client
+        .set_presence(put_presence, target.status_msg, true)
+        .await
+    {
+        handle_presence_put_error(&err, presence_api_disabled);
+    }
+}
+
 fn select_sync_transport_mode(supported: &SupportedVersions) -> SyncTransportMode {
     match SlidingSyncVersionBuilder::Discover.build(Some(supported)) {
         Ok(SlidingSyncVersion::Stable | SlidingSyncVersion::Unstable) => {
@@ -9386,6 +9645,7 @@ async fn wait_for_e2ee_init_or_shutdown(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_background_sync(
     client: Client,
     maps: Arc<StdMutex<SdkRuntimeMaps>>,
@@ -9393,6 +9653,9 @@ fn spawn_background_sync(
     mut e2ee_init_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
     msc4140_supported: Arc<StdMutex<Option<bool>>>,
+    msc3026_busy_supported: Arc<StdMutex<Option<bool>>>,
+    presence_api_disabled: Arc<AtomicBool>,
+    current_status: Arc<StdMutex<SelectableUserStatus>>,
     active_local_call_room: Arc<StdMutex<Option<String>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -9415,12 +9678,33 @@ fn spawn_background_sync(
 
         emit_encryption_status(&client, &evt_tx).await;
 
-        let Some(mode) =
-            discover_sync_transport_mode(&client, &evt_tx, &mut shutdown_rx, &msc4140_supported)
-                .await
+        let Some(mode) = discover_sync_transport_mode(
+            &client,
+            &evt_tx,
+            &mut shutdown_rx,
+            &msc4140_supported,
+            &msc3026_busy_supported,
+        )
+        .await
         else {
             return;
         };
+
+        // Apply best-effort presence once `/_matrix/client/versions` has cached MSC3026 support.
+        {
+            let status_now = *current_status.lock().unwrap_or_else(|p| p.into_inner());
+            let busy_supported = msc3026_busy_supported
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or(false);
+            apply_matrix_presence_best_effort(
+                &client,
+                status_now,
+                busy_supported,
+                &presence_api_disabled,
+            )
+            .await;
+        }
 
         // Never mix MSC4186 Sliding Sync and `/sync` v2 on the same session/store:
         // `/sync` v2 persists `s...` next_batch tokens into the crypto store that break
@@ -9459,6 +9743,7 @@ async fn discover_sync_transport_mode(
     evt_tx: &flume::Sender<BackendEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
     msc4140_supported: &Arc<StdMutex<Option<bool>>>,
+    msc3026_busy_supported: &Arc<StdMutex<Option<bool>>>,
 ) -> Option<SyncTransportMode> {
     let mut consecutive_errors: u32 = 0;
     loop {
@@ -9478,9 +9763,14 @@ async fn discover_sync_transport_mode(
         match versions_res {
             Ok(supported) => {
                 let msc4140 = supports_msc4140_from_versions(&supported);
+                let msc3026_busy = supports_msc3026_busy_from_versions(&supported);
                 *msc4140_supported.lock().unwrap_or_else(|p| p.into_inner()) = Some(msc4140);
+                *msc3026_busy_supported
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(msc3026_busy);
                 tracing::debug!(
                     msc4140_supported = msc4140,
+                    msc3026_busy_supported = msc3026_busy,
                     "Discovered homeserver capabilities from /_matrix/client/versions"
                 );
                 return Some(select_sync_transport_mode(&supported));
@@ -13358,6 +13648,7 @@ async fn emit_initial_image_packs(
             "im.ponies.user_emotes",
             "m.image_pack.rooms",
             ACCOUNT_SOUNDBOARD_ROOMS_EVENT_TYPE,
+            RATRIX_PRESENCE_EVENT_TYPE,
         ] {
             let ev_type = GlobalAccountDataEventType::from(raw_type);
             if let Ok(Some(raw_content)) = client.account().account_data_raw(ev_type).await {
@@ -13410,6 +13701,13 @@ async fn emit_account_pack_content(
             let _ = evt_tx
                 .send_async(BackendEvent::AccountSoundboardRoomsUpdated(parsed))
                 .await;
+        }
+        RATRIX_PRESENCE_EVENT_TYPE => {
+            if let Some(status) = parse_ratrix_presence_json(content) {
+                let _ = evt_tx
+                    .send_async(BackendEvent::UserStatusAccountDataLoaded { status })
+                    .await;
+            }
         }
         _ => {}
     }
@@ -17580,5 +17878,33 @@ mod tests {
             PreFanoutRefreshGateOutcome::SkippedNoRefreshToken
         );
         assert_eq!(skip_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn versions_msc3026_busy_feature_detection_handles_enabled_disabled_and_absent() {
+        let mut resp_enabled = get_supported_versions::Response::new(vec![]);
+        resp_enabled
+            .unstable_features
+            .insert(MSC3026_BUSY_PRESENCE_FEATURE.to_owned(), true);
+        assert!(supports_msc3026_busy_from_versions(
+            &resp_enabled.as_supported_versions()
+        ));
+
+        let mut resp_disabled = get_supported_versions::Response::new(vec![]);
+        resp_disabled
+            .unstable_features
+            .insert(MSC3026_BUSY_PRESENCE_FEATURE.to_owned(), false);
+        assert!(!supports_msc3026_busy_from_versions(
+            &resp_disabled.as_supported_versions()
+        ));
+
+        let resp_absent = get_supported_versions::Response::new(vec![]);
+        assert!(!supports_msc3026_busy_from_versions(
+            &resp_absent.as_supported_versions()
+        ));
+
+        // Verify PresenceState custom MSC3026 busy wire representation round-trips.
+        let busy_state = PresenceState::from(crate::domain::MSC3026_BUSY_PRESENCE_STATE);
+        assert_eq!(busy_state.as_str(), "org.matrix.msc3026.busy");
     }
 }

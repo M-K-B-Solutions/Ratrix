@@ -16,7 +16,7 @@ use ratrix_core::{AppState, AuthState, CoreCommand, CoreEvent, SecretString, UiB
 use crate::{
     components::text_input::bind_text_input_keys,
     desktop_bridge::{
-        resolve_window_close_action, should_emit_desktop_notification,
+        resolve_window_close_action, should_emit_desktop_notification_for_status,
         should_keep_alive_on_window_close, ActivationTokenSinkFn, DesktopBridge, DesktopCommand,
         DesktopEvent, ForegroundTrayInit, RingtoneKind, WindowCloseAction,
     },
@@ -487,6 +487,7 @@ pub(super) fn sync_coordinator_ringtone(coord: &mut ForegroundCoordinator) {
             call_active,
             outgoing,
             coord.latest_rtc_state.participants.len(),
+            coord.latest_state.is_do_not_disturb(),
         )
     } else {
         None
@@ -2042,8 +2043,9 @@ pub fn run_app_with_updater(
                                     })
                                     .unwrap_or(false);
                             let coord = cx.global::<ForegroundCoordinator>();
-                            if should_emit_desktop_notification(
+                            if should_emit_desktop_notification_for_status(
                                 coord.latest_state.system.desktop_notifications,
+                                coord.latest_state.user_status,
                                 window_open_and_active,
                                 &coord.latest_state.active_room_id,
                                 &room_id,

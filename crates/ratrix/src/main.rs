@@ -37,7 +37,7 @@ use std::{
 };
 
 use ratrix_core::{
-    create_bridge, run_core_actor_with_sinks_and_call_mod, AppState, CoreCommand,
+    create_bridge, run_core_actor_with_sinks_call_mod_and_status, AppState, CoreCommand,
     LocalCallModerationUpdate, MatrixSdkBackend, SplitMediaCache,
 };
 use ratrix_media::{HardwareProbe, PlatformHardwareProbe};
@@ -335,19 +335,23 @@ fn main() {
 
     let initial_drafts = rtc_prefs.room_drafts.clone();
     let initial_minimize_to_tray = rtc_prefs.minimize_to_tray_on_close;
+    let initial_user_status = rtc_prefs.last_user_status;
     let mut initial_state = AppState::empty_logged_out();
     initial_state.cache = media_cache.settings();
     initial_state.cache_stats = media_cache.stats();
     initial_state.room_drafts = initial_drafts.clone();
     initial_state.system.minimize_to_tray_on_close = initial_minimize_to_tray;
+    initial_state.user_status = initial_user_status;
 
     let (ui_bridge, worker_endpoints) = create_bridge();
     let matrix_backend = Arc::new(MatrixSdkBackend::new());
+    matrix_backend.set_initial_user_status(initial_user_status);
     let (draft_watch_tx, draft_watch_rx) = tokio::sync::watch::channel(initial_drafts.clone());
     let (tray_watch_tx, tray_watch_rx) = tokio::sync::watch::channel(initial_minimize_to_tray);
+    let (status_watch_tx, status_watch_rx) = tokio::sync::watch::channel(initial_user_status);
     let (call_mod_tx, call_mod_rx) = flume::bounded::<LocalCallModerationUpdate>(128);
 
-    let actor_handle = bg_runtime.spawn(run_core_actor_with_sinks_and_call_mod(
+    let actor_handle = bg_runtime.spawn(run_core_actor_with_sinks_call_mod_and_status(
         initial_state.clone(),
         Arc::clone(&matrix_backend),
         Arc::clone(&media_cache),
@@ -355,6 +359,7 @@ fn main() {
         Some(draft_watch_tx),
         Some(tray_watch_tx),
         Some(call_mod_tx),
+        Some(status_watch_tx),
     ));
     if !initial_drafts.is_empty() {
         ui_bridge.send(CoreCommand::HydrateRoomDrafts {
@@ -375,6 +380,7 @@ fn main() {
         media_cache,
         draft_watch_rx,
         tray_watch_rx,
+        status_watch_rx,
         call_mod_rx,
         ringtone_settings_tx,
     );

@@ -440,6 +440,27 @@ pub fn should_emit_desktop_notification(
     true
 }
 
+/// Pure policy gating native OS desktop notifications against Do Not Disturb status, global
+/// notification preference, window focus, and active room.
+#[inline]
+pub fn should_emit_desktop_notification_for_status(
+    notifications_enabled: bool,
+    user_status: ratrix_core::SelectableUserStatus,
+    window_open_and_active: bool,
+    active_room_id: &str,
+    incoming_room_id: &str,
+) -> bool {
+    if user_status.is_dnd() {
+        return false;
+    }
+    should_emit_desktop_notification(
+        notifications_enabled,
+        window_open_and_active,
+        active_room_id,
+        incoming_room_id,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

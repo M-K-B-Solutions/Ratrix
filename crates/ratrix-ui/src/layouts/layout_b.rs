@@ -36,7 +36,7 @@ use crate::{
     },
     rtc_bridge::UiCallConnectionState,
     shell::RatrixShell,
-    style::{mono_avatar_tile, mono_rgb, mono_toggle_button},
+    style::{mono_avatar_tile, mono_rgb, mono_toggle_button, render_status_square},
     timeline_state::derive_monogram_initials,
     views::call_stage::{
         cached_room_call_participants, clear_room_call_participants_cache, render_call_stage,
@@ -466,6 +466,16 @@ fn render_layout_b_sidebar_contents(
                         .when(room.is_direct && !room.is_invited, |row| {
                             row.child(mono_avatar_tile(derive_monogram_initials(&room.name), 20.0))
                         })
+                        .when_some(
+                            (room.is_direct && !room.is_invited)
+                                .then(|| {
+                                    room.dm_peer_mxid
+                                        .as_deref()
+                                        .and_then(|uid| state.user_presence.get(uid).copied())
+                                })
+                                .flatten(),
+                            |row, status| row.child(render_status_square(status, 6.0)),
+                        )
                         .child(
                             div()
                                 .min_w_0()

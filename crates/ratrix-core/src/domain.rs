@@ -3599,6 +3599,235 @@ pub fn should_emit_desktop_notification(
     }
 }
 
+/// Custom Matrix global account data event type storing the user's persisted profile status.
+pub const RATRIX_PRESENCE_EVENT_TYPE: &str = "dev.ratrix.presence";
+
+/// Matrix `/_matrix/client/versions` unstable feature advertising MSC3026 `busy` presence.
+pub const MSC3026_BUSY_PRESENCE_FEATURE: &str = "org.matrix.msc3026.busy_presence";
+
+/// Wire presence state value defined by MSC3026 for Do Not Disturb / Busy.
+pub const MSC3026_BUSY_PRESENCE_STATE: &str = "org.matrix.msc3026.busy";
+
+/// Fallback presence `status_msg` sent with `unavailable` when MSC3026 is not supported.
+pub const DND_FALLBACK_STATUS_MSG: &str = "Do Not Disturb";
+
+/// Hard upper bound on tracked peer presence entries in [`crate::AppState::user_presence`].
+pub const MAX_TRACKED_PEER_PRESENCE: usize = 2048;
+
+/// Displayable presence status for both the local account and remote peers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UserPresenceStatus {
+    #[default]
+    Online,
+    DoNotDisturb,
+    Invisible,
+    Offline,
+}
+
+impl UserPresenceStatus {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::DoNotDisturb => "Do Not Disturb",
+            Self::Invisible => "Invisible",
+            Self::Offline => "Offline",
+        }
+    }
+
+    #[inline]
+    pub const fn is_dnd(self) -> bool {
+        matches!(self, Self::DoNotDisturb)
+    }
+}
+
+/// User-selectable profile status persisted in Matrix global account data (`dev.ratrix.presence`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SelectableUserStatus {
+    #[default]
+    Online,
+    DoNotDisturb,
+    Invisible,
+}
+
+impl SelectableUserStatus {
+    pub const ALL: [Self; 3] = [Self::Online, Self::DoNotDisturb, Self::Invisible];
+
+    #[inline]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::DoNotDisturb => "dnd",
+            Self::Invisible => "invisible",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "online" => Some(Self::Online),
+            "dnd" | "do_not_disturb" | "busy" => Some(Self::DoNotDisturb),
+            "invisible" => Some(Self::Invisible),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::DoNotDisturb => "Do Not Disturb",
+            Self::Invisible => "Invisible",
+        }
+    }
+
+    #[inline]
+    pub const fn subtitle(self) -> Option<&'static str> {
+        match self {
+            Self::Online => None,
+            Self::DoNotDisturb => Some("Mutes notifications & call rings"),
+            Self::Invisible => Some("Appear offline to others"),
+        }
+    }
+
+    #[inline]
+    pub const fn as_presence_status(self) -> UserPresenceStatus {
+        match self {
+            Self::Online => UserPresenceStatus::Online,
+            Self::DoNotDisturb => UserPresenceStatus::DoNotDisturb,
+            Self::Invisible => UserPresenceStatus::Invisible,
+        }
+    }
+
+    #[inline]
+    pub const fn is_dnd(self) -> bool {
+        matches!(self, Self::DoNotDisturb)
+    }
+}
+
+impl From<SelectableUserStatus> for UserPresenceStatus {
+    #[inline]
+    fn from(value: SelectableUserStatus) -> Self {
+        value.as_presence_status()
+    }
+}
+
+/// Serializes a [`SelectableUserStatus`] into the `dev.ratrix.presence` account data JSON body.
+pub fn serialize_ratrix_presence_json(status: SelectableUserStatus) -> serde_json::Value {
+    serde_json::json!({ "status": status.as_wire_str() })
+}
+
+/// Parses a `dev.ratrix.presence` global account data JSON body, returning `None` for
+/// malformed or unknown payloads.
+pub fn parse_ratrix_presence_json(value: &serde_json::Value) -> Option<SelectableUserStatus> {
+    value
+        .get("status")
+        .and_then(|v| v.as_str())
+        .and_then(SelectableUserStatus::from_wire_str)
+}
+
+/// Resolved Matrix Presence API target for a [`SelectableUserStatus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixPresenceTarget {
+    /// Presence value sent to `PUT /_matrix/client/v3/presence/{userId}/status`.
+    pub presence: String,
+    /// Optional status message accompanying the PUT presence payload.
+    pub status_msg: Option<String>,
+    /// Default presence configured on `/sync` (`set_presence`) so periodic syncs stay aligned.
+    pub sync_presence: String,
+}
+
+/// Maps a local [`SelectableUserStatus`] and homeserver MSC3026 capability flag to the wire
+/// Matrix presence state, optional fallback `status_msg`, and `/sync` default presence.
+pub fn resolve_matrix_presence_target(
+    status: SelectableUserStatus,
+    msc3026_busy_supported: bool,
+) -> MatrixPresenceTarget {
+    match status {
+        SelectableUserStatus::Online => MatrixPresenceTarget {
+            presence: "online".to_owned(),
+            status_msg: None,
+            sync_presence: "online".to_owned(),
+        },
+        SelectableUserStatus::DoNotDisturb => {
+            if msc3026_busy_supported {
+                MatrixPresenceTarget {
+                    presence: MSC3026_BUSY_PRESENCE_STATE.to_owned(),
+                    status_msg: None,
+                    sync_presence: MSC3026_BUSY_PRESENCE_STATE.to_owned(),
+                }
+            } else {
+                MatrixPresenceTarget {
+                    presence: "unavailable".to_owned(),
+                    status_msg: Some(DND_FALLBACK_STATUS_MSG.to_owned()),
+                    sync_presence: "unavailable".to_owned(),
+                }
+            }
+        }
+        SelectableUserStatus::Invisible => MatrixPresenceTarget {
+            presence: "offline".to_owned(),
+            status_msg: None,
+            sync_presence: "offline".to_owned(),
+        },
+    }
+}
+
+/// Returns `true` when clean shutdown or logout should publish a best-effort `offline` presence
+/// update (skipped when logged out or already `Invisible`, incurring `0 ms` overhead).
+#[inline]
+pub const fn should_publish_offline_on_shutdown(
+    is_logged_in: bool,
+    status: SelectableUserStatus,
+) -> bool {
+    is_logged_in && !matches!(status, SelectableUserStatus::Invisible)
+}
+
+/// Maps a remote peer's `m.presence` wire state and optional `status_msg` to [`UserPresenceStatus`].
+pub fn map_matrix_peer_presence(presence: &str, status_msg: Option<&str>) -> UserPresenceStatus {
+    match presence.trim().to_ascii_lowercase().as_str() {
+        "online" | "org.continuwuity.presence_v2.msc4532.active" => UserPresenceStatus::Online,
+        "org.matrix.msc3026.busy" | "org.continuwuity.presence_v2.msc4532.busy" | "busy" => {
+            UserPresenceStatus::DoNotDisturb
+        }
+        "unavailable" => {
+            let is_dnd_msg = status_msg.is_some_and(|m| {
+                let lower = m.trim().to_ascii_lowercase();
+                lower == "do not disturb" || lower == "dnd" || lower == "busy"
+            });
+            if is_dnd_msg {
+                UserPresenceStatus::DoNotDisturb
+            } else {
+                UserPresenceStatus::Offline
+            }
+        }
+        _ => UserPresenceStatus::Offline,
+    }
+}
+
+/// Classifies whether a Matrix presence PUT failure indicates the homeserver has presence
+/// disabled (`403`/`404`/`405`/`501` or `M_UNRECOGNIZED`/`M_FORBIDDEN`/`M_NOT_FOUND`).
+pub fn is_presence_api_disabled_error(
+    status_code: Option<u16>,
+    errcode: Option<&str>,
+    raw_message: &str,
+) -> bool {
+    if matches!(status_code, Some(403 | 404 | 405 | 501)) {
+        return true;
+    }
+    if let Some(code) = errcode {
+        if matches!(
+            code.trim().to_ascii_uppercase().as_str(),
+            "M_UNRECOGNIZED" | "M_FORBIDDEN" | "M_NOT_FOUND"
+        ) {
+            return true;
+        }
+    }
+    let upper = raw_message.to_ascii_uppercase();
+    upper.contains("M_UNRECOGNIZED")
+        || upper.contains("M_FORBIDDEN")
+        || (upper.contains("PRESENCE")
+            && (upper.contains("DISABLED") || upper.contains("NOT ENABLED")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5612,5 +5841,133 @@ mod tests {
             CallPowerLevelModerationAction::MuteInCall,
         )
         .is_err());
+    }
+
+    #[test]
+    fn ratrix_presence_account_data_round_trip_and_malformed_fallback() {
+        for (status, expected_wire) in [
+            (SelectableUserStatus::Online, "online"),
+            (SelectableUserStatus::DoNotDisturb, "dnd"),
+            (SelectableUserStatus::Invisible, "invisible"),
+        ] {
+            let json = serialize_ratrix_presence_json(status);
+            assert_eq!(json, serde_json::json!({ "status": expected_wire }));
+            assert_eq!(parse_ratrix_presence_json(&json), Some(status));
+        }
+
+        // Case/whitespace tolerance for known values
+        assert_eq!(
+            parse_ratrix_presence_json(&serde_json::json!({ "status": "  DND  " })),
+            Some(SelectableUserStatus::DoNotDisturb)
+        );
+        assert_eq!(
+            parse_ratrix_presence_json(&serde_json::json!({ "status": "INVISIBLE" })),
+            Some(SelectableUserStatus::Invisible)
+        );
+
+        // Graceful None fallback on malformed, missing, or unknown payloads
+        assert_eq!(parse_ratrix_presence_json(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_ratrix_presence_json(&serde_json::json!({ "status": 123 })),
+            None
+        );
+        assert_eq!(
+            parse_ratrix_presence_json(&serde_json::json!({ "status": "unknown_state" })),
+            None
+        );
+        assert_eq!(
+            parse_ratrix_presence_json(&serde_json::json!("not-an-object")),
+            None
+        );
+    }
+
+    #[test]
+    fn matrix_presence_mapping_handles_msc3026_fallback_and_sync_alignment() {
+        let online = resolve_matrix_presence_target(SelectableUserStatus::Online, true);
+        assert_eq!(online.presence, "online");
+        assert_eq!(online.status_msg, None);
+        assert_eq!(online.sync_presence, "online");
+
+        // DND with MSC3026 supported -> org.matrix.msc3026.busy
+        let dnd_busy = resolve_matrix_presence_target(SelectableUserStatus::DoNotDisturb, true);
+        assert_eq!(dnd_busy.presence, MSC3026_BUSY_PRESENCE_STATE);
+        assert_eq!(dnd_busy.status_msg, None);
+        assert_eq!(dnd_busy.sync_presence, MSC3026_BUSY_PRESENCE_STATE);
+
+        // DND without MSC3026 -> unavailable + "Do Not Disturb" status_msg + sync unavailable
+        let dnd_fallback =
+            resolve_matrix_presence_target(SelectableUserStatus::DoNotDisturb, false);
+        assert_eq!(dnd_fallback.presence, "unavailable");
+        assert_eq!(
+            dnd_fallback.status_msg.as_deref(),
+            Some(DND_FALLBACK_STATUS_MSG)
+        );
+        assert_eq!(dnd_fallback.sync_presence, "unavailable");
+
+        // Invisible -> offline with sync set_presence = offline
+        let invisible = resolve_matrix_presence_target(SelectableUserStatus::Invisible, true);
+        assert_eq!(invisible.presence, "offline");
+        assert_eq!(invisible.status_msg, None);
+        assert_eq!(invisible.sync_presence, "offline");
+    }
+
+    #[test]
+    fn shutdown_offline_predicate_and_presence_disabled_error_classifier() {
+        assert!(should_publish_offline_on_shutdown(
+            true,
+            SelectableUserStatus::Online
+        ));
+        assert!(should_publish_offline_on_shutdown(
+            true,
+            SelectableUserStatus::DoNotDisturb
+        ));
+        assert!(!should_publish_offline_on_shutdown(
+            true,
+            SelectableUserStatus::Invisible
+        ));
+        assert!(!should_publish_offline_on_shutdown(
+            false,
+            SelectableUserStatus::Online
+        ));
+
+        // 403 / 404 / M_UNRECOGNIZED classify as presence-API-disabled
+        assert!(is_presence_api_disabled_error(
+            Some(403),
+            Some("M_FORBIDDEN"),
+            "Forbidden"
+        ));
+        assert!(is_presence_api_disabled_error(
+            Some(404),
+            Some("M_UNRECOGNIZED"),
+            "Unrecognized request"
+        ));
+        assert!(is_presence_api_disabled_error(
+            None,
+            None,
+            "homeserver returned M_UNRECOGNIZED"
+        ));
+        assert!(!is_presence_api_disabled_error(
+            Some(500),
+            None,
+            "temporary gateway timeout"
+        ));
+
+        // Peer presence mapping
+        assert_eq!(
+            map_matrix_peer_presence("online", None),
+            UserPresenceStatus::Online
+        );
+        assert_eq!(
+            map_matrix_peer_presence("org.matrix.msc3026.busy", None),
+            UserPresenceStatus::DoNotDisturb
+        );
+        assert_eq!(
+            map_matrix_peer_presence("unavailable", Some("Do Not Disturb")),
+            UserPresenceStatus::DoNotDisturb
+        );
+        assert_eq!(
+            map_matrix_peer_presence("offline", None),
+            UserPresenceStatus::Offline
+        );
     }
 }

@@ -67,6 +67,7 @@ fn escape_priority_unwinds_topmost_layer_in_order() {
         room_header_actions_menu_open: true,
         space_header_actions_menu_open: true,
         voice_details_popover_open: true,
+        profile_popover_open: true,
         participant_mixer_popover_open: true,
         preview_context_menu_open: true,
         remote_stream_context_menu_open: true,
@@ -125,6 +126,12 @@ fn escape_priority_unwinds_topmost_layer_in_order() {
         Some(EscapeAction::CloseVoiceDetailsPopover)
     );
     ctx.voice_details_popover_open = false;
+
+    assert_eq!(
+        resolve_escape_action(&ctx),
+        Some(EscapeAction::CloseProfilePopover)
+    );
+    ctx.profile_popover_open = false;
 
     assert_eq!(
         resolve_escape_action(&ctx),
@@ -1092,20 +1099,23 @@ fn stage_fullscreen_and_ringtone_predicates_enforce_call_lifecycle() {
         silenced: false,
     };
     assert_eq!(
-        resolve_desired_ringtone(Some(&inc_dm), false, false, 0),
+        resolve_desired_ringtone(Some(&inc_dm), false, false, 0, false),
         Some(RingtoneKind::Incoming)
     );
     let mut inc_silenced = inc_dm.clone();
     inc_silenced.silenced = true;
     assert_eq!(
-        resolve_desired_ringtone(Some(&inc_silenced), false, false, 0),
+        resolve_desired_ringtone(Some(&inc_silenced), false, false, 0, false),
         None
     );
     assert_eq!(
-        resolve_desired_ringtone(Some(&inc_dm), true, true, 0),
+        resolve_desired_ringtone(Some(&inc_dm), true, true, 0, false),
         Some(RingtoneKind::OutgoingRingback)
     );
-    assert_eq!(resolve_desired_ringtone(Some(&inc_dm), true, true, 1), None);
+    assert_eq!(
+        resolve_desired_ringtone(Some(&inc_dm), true, true, 1, false),
+        None
+    );
 }
 
 #[test]
@@ -1902,7 +1912,120 @@ fn hide_to_tray_ringtone_handoff_preserves_outgoing_ringback_for_coordinator_sto
     // When MSC4310 decline arrives in tray, coordinator clears outgoing_ringing_room_id and
     // sees desired (None) != coord_active (Some(OutgoingRingback)), dispatching StopRingtone.
     coord_outgoing = None;
-    let desired = resolve_desired_ringtone(None, true, coord_outgoing.is_some(), 0);
+    let desired = resolve_desired_ringtone(None, true, coord_outgoing.is_some(), 0, false);
     assert_eq!(desired, None);
     assert_ne!(desired, coord_active);
+}
+
+#[test]
+fn profile_popover_toggle_submenu_selection_and_escape_unwind() {
+    use ratrix_core::{AppState, CoreCommand, SelectableUserStatus};
+
+    use super::{
+        close_profile_popover_state, resolve_escape_action, select_profile_status_transition,
+        toggle_profile_popover_state, toggle_profile_status_submenu_state, EscapeAction,
+        EscapeContext, ProfilePopoverState,
+    };
+
+    let mut popover: Option<ProfilePopoverState> = None;
+    let mut state = AppState::empty_logged_out();
+    assert_eq!(state.user_status, SelectableUserStatus::Online);
+
+    // 1. Open bottom-left profile popover.
+    assert!(toggle_profile_popover_state(&mut popover, (42.0, 680.0)));
+    assert_eq!(
+        popover,
+        Some(ProfilePopoverState {
+            anchor_pos: (42.0, 680.0),
+            status_menu_open: false,
+        })
+    );
+
+    // 2. Toggle status submenu open, select each of the 3 statuses, verify optimistic update +
+    //    CoreCommand::SetUserStatus + submenu closes cleanly.
+    for status in [
+        SelectableUserStatus::DoNotDisturb,
+        SelectableUserStatus::Invisible,
+        SelectableUserStatus::Online,
+    ] {
+        assert!(toggle_profile_status_submenu_state(&mut popover));
+        assert!(popover.unwrap().status_menu_open);
+        let cmd = select_profile_status_transition(&mut popover, &mut state, status);
+        assert_eq!(cmd, CoreCommand::SetUserStatus(status));
+        assert_eq!(state.user_status, status);
+        assert!(!popover.unwrap().status_menu_open);
+    }
+
+    // 3. Escape resolves CloseProfilePopover before underlying modals, and close clears slot.
+    let esc = EscapeContext {
+        profile_popover_open: popover.is_some(),
+        has_modal: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_escape_action(&esc),
+        Some(EscapeAction::CloseProfilePopover)
+    );
+    assert!(close_profile_popover_state(&mut popover));
+    assert!(popover.is_none());
+
+    // 4. Re-opening and clicking again toggles closed.
+    assert!(toggle_profile_popover_state(&mut popover, (42.0, 680.0)));
+    assert!(!toggle_profile_popover_state(&mut popover, (42.0, 680.0)));
+    assert!(popover.is_none());
+}
+
+#[test]
+fn dnd_suppresses_desktop_notifications_and_incoming_ringtone_while_online_and_invisible_preserve()
+{
+    use ratrix_core::{
+        state::{CallNotificationType, IncomingCallState},
+        SelectableUserStatus,
+    };
+
+    use super::resolve_desired_ringtone;
+    use crate::desktop_bridge::{should_emit_desktop_notification_for_status, RingtoneKind};
+
+    let incoming = IncomingCallState {
+        event_id: "$ring-dnd".to_owned(),
+        room_id: "!dm:hs".to_owned(),
+        room_name: "Bob".to_owned(),
+        is_direct: true,
+        caller_user_id: "@bob:hs".to_owned(),
+        caller_display_name: "Bob".to_owned(),
+        notification_type: CallNotificationType::Ring,
+        received_ts_ms: 1_000,
+        expires_at_ms: 61_000,
+        silenced: false,
+    };
+
+    // Do Not Disturb suppresses desktop notifications and incoming ringtone audio.
+    assert!(!should_emit_desktop_notification_for_status(
+        true,
+        SelectableUserStatus::DoNotDisturb,
+        false,
+        "!a",
+        "!b",
+    ));
+    assert_eq!(
+        resolve_desired_ringtone(Some(&incoming), false, false, 0, true),
+        None
+    );
+
+    // Online and Invisible preserve normal desktop notifications and incoming ringtone rules.
+    for status in [
+        SelectableUserStatus::Online,
+        SelectableUserStatus::Invisible,
+    ] {
+        assert!(should_emit_desktop_notification_for_status(
+            true, status, false, "!a", "!b",
+        ));
+        assert!(!should_emit_desktop_notification_for_status(
+            true, status, true, "!a", "!a",
+        ));
+        assert_eq!(
+            resolve_desired_ringtone(Some(&incoming), false, false, 0, status.is_dnd()),
+            Some(RingtoneKind::Incoming)
+        );
+    }
 }

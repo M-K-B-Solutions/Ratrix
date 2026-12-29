@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ratrix_core::{sanitize_room_drafts, RoomDraft};
+use ratrix_core::{sanitize_room_drafts, RoomDraft, SelectableUserStatus};
 use ratrix_media::{
     sanitize_cue_sounds_volume, EncoderBackend, GpuClass, HardwareCapabilities, VideoCodec,
     DEFAULT_CUE_SOUNDS_VOLUME, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
@@ -193,6 +193,10 @@ pub struct PersistedRtcPrefs {
     pub cue_mute_deafen_enabled: bool,
     #[serde(default = "default_true")]
     pub cue_ringtone_enabled: bool,
+    /// Lightweight local pre-sync fallback for profile status; always overwritten by server
+    /// `dev.ratrix.presence` account data once synced.
+    #[serde(default)]
+    pub last_user_status: SelectableUserStatus,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -227,6 +231,7 @@ impl Default for PersistedRtcPrefs {
             cue_join_leave_enabled: true,
             cue_mute_deafen_enabled: true,
             cue_ringtone_enabled: true,
+            last_user_status: SelectableUserStatus::Online,
         }
     }
 }
@@ -783,6 +788,7 @@ mod tests {
             cue_join_leave_enabled: false,
             cue_mute_deafen_enabled: false,
             cue_ringtone_enabled: false,
+            last_user_status: SelectableUserStatus::DoNotDisturb,
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -1158,6 +1164,7 @@ mod tests {
             cue_join_leave_enabled: false,
             cue_mute_deafen_enabled: false,
             cue_ringtone_enabled: false,
+            last_user_status: SelectableUserStatus::Invisible,
         };
 
         prefs.reset_audio_defaults();
@@ -1409,5 +1416,22 @@ mod tests {
         reset_target.reset_audio_defaults();
         assert!(reset_target.voice_auto_sensitivity);
         assert_eq!(reset_target.voice_input_mode, VoiceInputMode::default());
+    }
+
+    #[test]
+    fn last_user_status_fallback_defaults_to_online_and_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Missing field in legacy prefs defaults cleanly to Online.
+        fs::write(rtc_prefs_path(dir.path()), "{}").expect("write legacy");
+        let loaded = load_rtc_prefs(dir.path());
+        assert_eq!(loaded.last_user_status, SelectableUserStatus::Online);
+
+        for status in SelectableUserStatus::ALL {
+            let mut prefs = loaded.clone();
+            prefs.last_user_status = status;
+            save_rtc_prefs(dir.path(), &prefs).expect("save status");
+            let reloaded = load_rtc_prefs(dir.path());
+            assert_eq!(reloaded.last_user_status, status);
+        }
     }
 }

@@ -13,9 +13,9 @@ use crate::{
         RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction, RoomHistoryVisibility,
         RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
         RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomServerAcl, RoomSettingsSnapshot,
-        SecretString, SessionMeta, SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind,
-        SpaceChildPreview, SpaceModerationAction, SpaceSettingsSnapshot, TimelineEventItem,
-        UserSearchResult,
+        SecretString, SelectableUserStatus, SessionMeta, SpaceCascadeReport, SpaceChannelAccess,
+        SpaceChannelKind, SpaceChildPreview, SpaceModerationAction, SpaceSettingsSnapshot,
+        TimelineEventItem, UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -983,6 +983,33 @@ pub trait MatrixBackend: Send + Sync + 'static {
         _caller_mxid: &str,
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
         async { Ok(()) }
+    }
+
+    /// Persists `dev.ratrix.presence` in Matrix global account data and applies best-effort
+    /// Matrix presence + sync default presence.
+    fn set_user_status(
+        &self,
+        _status: SelectableUserStatus,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Applies best-effort Matrix presence + sync default presence without rewriting
+    /// `dev.ratrix.presence` global account data.
+    fn apply_user_presence(
+        &self,
+        _status: SelectableUserStatus,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Publishes a bounded best-effort `PresenceState::Offline` update on clean shutdown or
+    /// logout without mutating saved `dev.ratrix.presence` account data.
+    fn publish_shutdown_offline(
+        &self,
+        _current_status: SelectableUserStatus,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
     }
 }
 

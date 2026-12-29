@@ -387,6 +387,7 @@ impl RatrixShell {
         if !is_logged_in {
             self.recent_nav_history.clear();
             self.outgoing_ringing_room_id = None;
+            self.profile_popover = None;
             self.call_stage_override = CallStageOverride::Auto;
             if self.stage_fullscreen {
                 self.set_stage_fullscreen(false, window, cx);

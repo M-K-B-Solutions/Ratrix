@@ -1247,12 +1247,12 @@ async fn v031_stage_collapse_fullscreen_resize_call_members_msc4075_and_ringtone
         .expect("incoming call active");
     assert_eq!(inc.event_id, "$ring1");
     assert_eq!(
-        resolve_desired_ringtone(Some(inc), false, false, 0),
+        resolve_desired_ringtone(Some(inc), false, false, 0, false),
         Some(RingtoneKind::Incoming)
     );
     let _ = call_state.reduce_command(CoreCommand::SilenceIncomingCall);
     assert_eq!(
-        resolve_desired_ringtone(call_state.incoming_call.as_ref(), false, false, 0),
+        resolve_desired_ringtone(call_state.incoming_call.as_ref(), false, false, 0, false),
         None
     );
 

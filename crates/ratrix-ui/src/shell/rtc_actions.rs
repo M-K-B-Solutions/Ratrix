@@ -279,6 +279,7 @@ impl RatrixShell {
             call_active,
             outgoing,
             self.rtc_state.participants.len(),
+            self.state.is_do_not_disturb(),
         );
         if desired != self.active_ringtone {
             self.active_ringtone = desired;
@@ -1040,6 +1041,7 @@ impl RatrixShell {
         }
         self.sidebar_room_context_menu = None;
         self.room_header_actions_menu = None;
+        self.profile_popover = None;
         self.participant_mixer_popover = None;
         self.local_preview.close_context_menu();
         self.voice_details_popover = Some(VoiceDetailsPopoverState { anchor_pos: (x, y) });
@@ -1050,6 +1052,50 @@ impl RatrixShell {
         if self.voice_details_popover.take().is_some() {
             cx.notify();
         }
+    }
+
+    pub fn toggle_profile_popover(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        let opened = toggle_profile_popover_state(&mut self.profile_popover, (x, y));
+        if opened {
+            self.sidebar_room_context_menu = None;
+            self.room_header_actions_menu = None;
+            self.space_header_actions_menu = None;
+            self.voice_details_popover = None;
+            self.participant_mixer_popover = None;
+            self.local_preview.close_context_menu();
+        }
+        cx.notify();
+    }
+
+    pub fn close_profile_popover(&mut self, cx: &mut Context<Self>) {
+        if close_profile_popover_state(&mut self.profile_popover) {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_profile_status_submenu(&mut self, cx: &mut Context<Self>) {
+        if self.profile_popover.is_some() {
+            toggle_profile_status_submenu_state(&mut self.profile_popover);
+            cx.notify();
+        }
+    }
+
+    pub fn select_user_status(
+        &mut self,
+        status: ratrix_core::SelectableUserStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let cmd = select_profile_status_transition(
+            &mut self.profile_popover,
+            Arc::make_mut(&mut self.state),
+            status,
+        );
+        self.sync_ringtone_state(cx);
+        self.dispatch(cmd);
+        cx.notify();
     }
 
     pub fn open_participant_volume_mixer(

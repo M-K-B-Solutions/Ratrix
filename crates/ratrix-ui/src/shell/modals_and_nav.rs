@@ -3065,6 +3065,7 @@ impl RatrixShell {
             room_header_actions_menu_open: self.room_header_actions_menu.is_some(),
             space_header_actions_menu_open: self.space_header_actions_menu.is_some(),
             voice_details_popover_open: self.voice_details_popover.is_some(),
+            profile_popover_open: self.profile_popover.is_some(),
             participant_mixer_popover_open: self.participant_mixer_popover.is_some(),
             preview_context_menu_open: self.local_preview.context_menu_pos.is_some(),
             remote_stream_context_menu_open: self.remote_stream_context_menu.is_some(),
@@ -3111,6 +3112,7 @@ impl RatrixShell {
             EscapeAction::CloseRoomHeaderActionsMenu => self.close_room_header_actions_menu(cx),
             EscapeAction::CloseSpaceHeaderActionsMenu => self.close_space_header_actions_menu(cx),
             EscapeAction::CloseVoiceDetailsPopover => self.close_voice_details_popover(cx),
+            EscapeAction::CloseProfilePopover => self.close_profile_popover(cx),
             EscapeAction::CloseParticipantMixerPopover => self.close_participant_volume_mixer(cx),
             EscapeAction::ClosePreviewContextMenu => self.close_local_preview_context_menu(cx),
             EscapeAction::CloseRemoteStreamContextMenu => {

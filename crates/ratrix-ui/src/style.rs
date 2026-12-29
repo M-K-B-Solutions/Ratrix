@@ -4,7 +4,7 @@ use gpui::{
     div, point, prelude::*, px, rgb, rgba, BoxShadow, ClickEvent, Div, FontWeight, Hsla, Rgba,
     SharedString, Stateful, Window,
 };
-use ratrix_core::E2eeBannerState;
+use ratrix_core::{E2eeBannerState, UserPresenceStatus};
 use ratrix_theme::{
     borders, palette, semantic, spacing, typography, MonoColor, SemanticColor, SemanticHue,
 };
@@ -1033,6 +1033,28 @@ pub fn mono_inline_audio_badge(
     };
 
     interactive.child(label.into())
+}
+
+/// Renders a crisp sharp-edged (`0px` radius) status indicator square routed strictly through
+/// `ratrix-theme` monochrome and semantic tokens:
+/// - `Online`: solid `semantic::OK_FG` (green)
+/// - `DoNotDisturb`: solid `semantic::DANGER_FG` (red)
+/// - `Invisible`: hollow square (`1px` `palette::TEXT_MUTED` border on `BG_BASE`)
+/// - `Offline`: muted dim square (`palette::BORDER_STRONG` with `BORDER_SUBTLE` edge)
+pub fn render_status_square(status: UserPresenceStatus, size_px: f32) -> Div {
+    let base = div().w(px(size_px)).h(px(size_px)).flex_shrink_0();
+    match status {
+        UserPresenceStatus::Online => base.bg(semantic_rgb(semantic::OK_FG)),
+        UserPresenceStatus::DoNotDisturb => base.bg(semantic_rgb(semantic::DANGER_FG)),
+        UserPresenceStatus::Invisible => base
+            .bg(mono_rgb(palette::BG_BASE))
+            .border_1()
+            .border_color(mono_rgb(palette::TEXT_MUTED)),
+        UserPresenceStatus::Offline => base
+            .bg(mono_rgb(palette::BORDER_STRONG))
+            .border_1()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE)),
+    }
 }
 
 #[cfg(test)]
