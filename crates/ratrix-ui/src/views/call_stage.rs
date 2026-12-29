@@ -255,7 +255,8 @@ pub fn should_show_dual_share_live_strip(rtc: &UiRtcState) -> bool {
         .is_some_and(|s| s.config.dual_share.enabled)
 }
 
-/// Returns a subtle warning chip label if either Dual-App slot is currently paused/minimized.
+/// Returns a warning chip label only when a Dual-App slot's capture stream disconnected/closed
+/// (never for static/unchanged windows that remain `Active` or `Waiting`).
 #[inline]
 pub const fn dual_share_paused_slot_warning_label(
     dual: &UiDualShareConfig,
@@ -5327,7 +5328,17 @@ mod tests {
             })
         );
 
-        // Paused slot warning chip labels.
+        // Waiting and Active slots (including static unchanged windows) never show a paused chip.
+        {
+            let dual = &mut rtc.active_screenshare.as_mut().unwrap().config.dual_share;
+            dual.slot_a_status = UiDualShareSlotStatus::Active;
+            dual.slot_b_status = UiDualShareSlotStatus::Waiting;
+            assert_eq!(dual_share_paused_slot_warning_label(dual), None);
+            dual.slot_b_status = UiDualShareSlotStatus::Active;
+            assert_eq!(dual_share_paused_slot_warning_label(dual), None);
+        }
+
+        // Disconnected/closed slot warning chip labels.
         rtc.active_screenshare
             .as_mut()
             .unwrap()

@@ -59,7 +59,7 @@ pub use dual_compositor::{
     DualFrameCompositor, DualLayoutGeometry, DualShareAudioPairing, DualShareConfig,
     DualShareFocusMode, DualShareLayout, DualShareSlot, DualShareSlotStatus, PipCorner, PipScale,
     SlotRenderPlan, StartedDualCompositor, DUAL_PIP_BORDER_PX, DUAL_PIP_MARGIN_PX,
-    DUAL_SLOT_STALL_THRESHOLD, DUAL_SPLIT_DIVIDER_PX,
+    DUAL_SPLIT_DIVIDER_PX,
 };
 pub use error::{MediaError, MediaValidationError};
 pub use frame::{

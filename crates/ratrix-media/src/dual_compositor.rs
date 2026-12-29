@@ -10,9 +10,10 @@
 //!   controls via atomic/lock-free state updates.
 //! - Pre-allocated reusable output buffer pool (`FrameBufferRecycler`) and scanline LUTs so
 //!   steady-state 60 Hz compositing performs zero per-frame heap allocations.
-//! - Per-slot `last_frame_at` stall/minimized detection (`> 1.5 s` without new frames marks the
-//!   slot `PausedMinimized` and renders a dimmed monochrome paused indicator without stalling the
-//!   healthy slot's 60 fps output cadence).
+//! - Damage-driven static windows stay `Active` at 100% full brightness regardless of how long
+//!   they stop emitting frames. Only a genuinely disconnected/closed capture slot transitions to
+//!   `PausedMinimized` and renders a dimmed monochrome paused indicator without stalling the
+//!   healthy slot's 60 fps output cadence.
 
 use std::{
     sync::{
@@ -33,10 +34,6 @@ use crate::{
         ScreenshareAudioFilter, ScreenshareAudioFilterMode,
     },
 };
-
-/// Duration without incoming frames after which an active dual-share slot is treated as
-/// minimized/stalled and drawn with the paused-slot monochrome indicator.
-pub const DUAL_SLOT_STALL_THRESHOLD: Duration = Duration::from_millis(1_500);
 
 /// Crisp 2 px monochrome divider width/height for split layouts (`SideBySide`, `TopBottom`, `FocusSide`).
 pub const DUAL_SPLIT_DIVIDER_PX: u32 = 2;
@@ -277,10 +274,11 @@ pub enum DualShareSlotStatus {
     /// Waiting for the first frame after capture started or slot was replaced.
     #[default]
     Waiting,
-    /// Actively delivering frames within [`DUAL_SLOT_STALL_THRESHOLD`].
+    /// Capture channel is open and has delivered at least one frame. Static (unchanged) windows
+    /// remain `Active` indefinitely at full brightness.
     Active,
-    /// No new frames received for `> 1.5 s` (typical when minimized on Windows DWM or Linux)
-    /// or slot stream ended externally.
+    /// Capture channel disconnected/closed (or backend explicitly ended the stream).
+    /// Never triggered by frame inactivity.
     PausedMinimized,
 }
 
@@ -823,53 +821,34 @@ impl CompositorOutputPool {
 
 struct SlotFrameState {
     latest: Option<RawVideoFrame>,
-    last_frame_at: Option<Instant>,
-    started_at: Instant,
     disconnected: bool,
 }
 
 impl SlotFrameState {
-    fn new(now: Instant) -> Self {
+    fn new(_now: Instant) -> Self {
         Self {
             latest: None,
-            last_frame_at: None,
-            started_at: now,
             disconnected: false,
         }
     }
 
-    fn update_frame(&mut self, frame: RawVideoFrame, now: Instant) {
+    fn update_frame(&mut self, frame: RawVideoFrame, _now: Instant) {
         self.latest = Some(frame);
-        self.last_frame_at = Some(now);
         self.disconnected = false;
     }
 
-    fn reset_for_replacement(&mut self, now: Instant) {
+    fn reset_for_replacement(&mut self, _now: Instant) {
         self.latest = None;
-        self.last_frame_at = None;
-        self.started_at = now;
         self.disconnected = false;
     }
 
-    fn status(&self, now: Instant) -> DualShareSlotStatus {
+    fn status(&self, _now: Instant) -> DualShareSlotStatus {
         if self.disconnected {
-            return DualShareSlotStatus::PausedMinimized;
-        }
-        match self.last_frame_at {
-            Some(last) => {
-                if now.saturating_duration_since(last) > DUAL_SLOT_STALL_THRESHOLD {
-                    DualShareSlotStatus::PausedMinimized
-                } else {
-                    DualShareSlotStatus::Active
-                }
-            }
-            None => {
-                if now.saturating_duration_since(self.started_at) > DUAL_SLOT_STALL_THRESHOLD {
-                    DualShareSlotStatus::PausedMinimized
-                } else {
-                    DualShareSlotStatus::Waiting
-                }
-            }
+            DualShareSlotStatus::PausedMinimized
+        } else if self.latest.is_some() {
+            DualShareSlotStatus::Active
+        } else {
+            DualShareSlotStatus::Waiting
         }
     }
 
@@ -1150,9 +1129,9 @@ impl DualFrameCompositor {
             DualShareSlotStatus::PausedMinimized => {
                 draw_diagonal_hatch(canvas, cw, ch, plan.pane, HATCH_BGRA);
                 let label = if plan.slot == DualShareSlot::SlotA {
-                    "APP A - WINDOW MINIMIZED - PAUSED"
+                    "APP A - STREAM ENDED - PAUSED"
                 } else {
-                    "APP B - WINDOW MINIMIZED - PAUSED"
+                    "APP B - STREAM ENDED - PAUSED"
                 };
                 draw_centered_banner(canvas, cw, ch, plan.pane, label);
             }
@@ -2193,7 +2172,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_minimized_slot_detected_after_1500ms_without_stalling_healthy_slot() {
+    fn static_slot_stays_active_at_full_brightness_past_5s_while_other_slot_updates_at_60hz() {
         let t0 = Instant::now();
         let mut comp = DualFrameCompositor::new_at(640, 360, PixelFormat::Bgra, t0);
 
@@ -2202,71 +2181,188 @@ mod tests {
         comp.update_slot_frame(DualShareSlot::SlotA, blue, t0);
         comp.update_slot_frame(DualShareSlot::SlotB, green, t0);
 
-        // At +1400ms both slots are still Active.
-        let t_ok = t0 + Duration::from_millis(1_400);
-        let (frame_ok, statuses_ok) = comp.compose_frame(
-            DualShareLayout::SideBySide,
-            DualShareFocusMode::Composite,
-            false,
-            t_ok,
-            1_400_000,
-        );
-        assert_eq!(
-            statuses_ok,
-            (DualShareSlotStatus::Active, DualShareSlotStatus::Active)
-        );
-        // Sample center-left pixel (Slot A) -> still saturated blue (B=0xF0, G=0x20, R=0x10).
         let stride = 640 * 4;
         let sample_a_off = 180 * stride + 80 * 4;
-        assert_eq!(frame_ok.as_bytes()[sample_a_off], 0xF0);
-        drop(frame_ok);
+        let sample_b_off = 20 * stride + 480 * 4;
 
-        // Advance to +1600ms: refresh Slot A (healthy), leave Slot B stalled (> 1.5 s).
-        let t_stall = t0 + Duration::from_millis(1_600);
+        // Simulate Slot A updating at ~60 Hz for 6 seconds while Slot B is completely static.
+        let total_ticks = 375u64; // 375 * 16 ms = 6_000 ms (> 5 s)
+        for tick in 1..=total_ticks {
+            let now = t0 + Duration::from_millis(tick * 16);
+            let r_val = (tick % 250) as u8;
+            let fresh_a = make_solid_bgra(320, 360, [0x10, 0x20, r_val, 0xFF], tick + 10);
+            comp.update_slot_frame(DualShareSlot::SlotA, fresh_a, now);
+
+            let (frame, statuses) = comp.compose_frame(
+                DualShareLayout::SideBySide,
+                DualShareFocusMode::Composite,
+                false,
+                now,
+                tick * 16_000,
+            );
+            assert_eq!(
+                statuses,
+                (DualShareSlotStatus::Active, DualShareSlotStatus::Active),
+                "static Slot B must stay Active at tick {tick} ({} ms)",
+                tick * 16
+            );
+
+            if tick == total_ticks {
+                // Slot A reflects its latest 60 Hz frame at full brightness.
+                assert_eq!(frame.as_bytes()[sample_a_off], 0x10);
+                assert_eq!(frame.as_bytes()[sample_a_off + 1], 0x20);
+                assert_eq!(frame.as_bytes()[sample_a_off + 2], r_val);
+
+                // Slot B remains at exact 100% full brightness green (no dimming, no grayscale, no hatch).
+                assert_eq!(
+                    &frame.as_bytes()[sample_b_off..sample_b_off + 4],
+                    &[0x10, 0xF0, 0x20, 0xFF]
+                );
+                // Check every pixel in a top-right region (outside divider, no hatch lines).
+                for y in 4..32usize {
+                    for x in 330..630usize {
+                        let off = y * stride + x * 4;
+                        assert_eq!(
+                            &frame.as_bytes()[off..off + 4],
+                            &[0x10, 0xF0, 0x20, 0xFF],
+                            "unexpected dimming/hatch pixel in static Slot B at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+            drop(frame);
+        }
+    }
+
+    #[test]
+    fn disconnected_slot_transitions_to_paused_without_stopping_healthy_slot() {
+        let t0 = Instant::now();
+        let mut comp = DualFrameCompositor::new_at(640, 360, PixelFormat::Bgra, t0);
+
+        let blue = make_solid_bgra(320, 360, [0xF0, 0x20, 0x10, 0xFF], 1);
+        let green = make_solid_bgra(320, 360, [0x10, 0xF0, 0x20, 0xFF], 2);
+        comp.update_slot_frame(DualShareSlot::SlotA, blue, t0);
+        comp.update_slot_frame(DualShareSlot::SlotB, green, t0);
+
+        let stride = 640 * 4;
+        let sample_a_off = 180 * stride + 80 * 4;
+        let sample_b_off = 20 * stride + 480 * 4;
+
+        // Disconnect Slot B (e.g., user closed window B) while Slot A keeps updating.
+        let t_disc = t0 + Duration::from_millis(500);
+        comp.mark_slot_disconnected(DualShareSlot::SlotB);
         let red_fresh = make_solid_bgra(320, 360, [0x10, 0x20, 0xF0, 0xFF], 3);
-        comp.update_slot_frame(DualShareSlot::SlotA, red_fresh, t_stall);
+        comp.update_slot_frame(DualShareSlot::SlotA, red_fresh, t_disc);
 
-        let (frame_stall, statuses_stall) = comp.compose_frame(
+        let (frame_disc, statuses_disc) = comp.compose_frame(
             DualShareLayout::SideBySide,
             DualShareFocusMode::Composite,
             false,
-            t_stall,
-            1_600_000,
+            t_disc,
+            500_000,
         );
         assert_eq!(
-            statuses_stall,
+            statuses_disc,
             (
                 DualShareSlotStatus::Active,
                 DualShareSlotStatus::PausedMinimized
             )
         );
-        // Slot A keeps advancing with fresh red pixel (B=0x10, G=0x20, R=0xF0).
-        assert_eq!(frame_stall.as_bytes()[sample_a_off], 0x10);
-        assert_eq!(frame_stall.as_bytes()[sample_a_off + 2], 0xF0);
+        // Slot A keeps advancing with fresh red pixel at full brightness.
+        assert_eq!(
+            &frame_disc.as_bytes()[sample_a_off..sample_a_off + 4],
+            &[0x10, 0x20, 0xF0, 0xFF]
+        );
         // Slot B (right pane) is dimmed monochrome (B == G == R).
-        let sample_b_off = 20 * stride + 480 * 4;
-        let b = frame_stall.as_bytes()[sample_b_off];
-        let g = frame_stall.as_bytes()[sample_b_off + 1];
-        let r = frame_stall.as_bytes()[sample_b_off + 2];
+        let b = frame_disc.as_bytes()[sample_b_off];
+        let g = frame_disc.as_bytes()[sample_b_off + 1];
+        let r = frame_disc.as_bytes()[sample_b_off + 2];
         assert_eq!(b, g);
         assert_eq!(g, r);
-        drop(frame_stall);
+        drop(frame_disc);
 
-        // When Slot B resumes delivering frames, status immediately recovers to Active.
-        let t_resume = t0 + Duration::from_millis(1_700);
+        // Replacing Slot B resets it cleanly back to Waiting, then Active on first new frame.
+        let t_reset = t0 + Duration::from_millis(600);
+        comp.reset_slot(DualShareSlot::SlotB, t_reset);
+        assert_eq!(
+            comp.slot_statuses(t_reset),
+            (DualShareSlotStatus::Active, DualShareSlotStatus::Waiting)
+        );
         let fresh_b = make_solid_bgra(320, 360, [0x10, 0xF0, 0x20, 0xFF], 4);
-        comp.update_slot_frame(DualShareSlot::SlotB, fresh_b, t_resume);
+        comp.update_slot_frame(DualShareSlot::SlotB, fresh_b, t_reset);
         let (_, statuses_resume) = comp.compose_frame(
             DualShareLayout::SideBySide,
             DualShareFocusMode::Composite,
             false,
-            t_resume,
-            1_700_000,
+            t_reset,
+            600_000,
         );
         assert_eq!(
             statuses_resume,
             (DualShareSlotStatus::Active, DualShareSlotStatus::Active)
         );
+    }
+
+    #[tokio::test]
+    async fn compositor_session_marks_only_disconnected_sender_paused_while_other_keeps_streaming()
+    {
+        let (tx_a, rx_a) = frame_channel::<RawVideoFrame>(2);
+        let (tx_b, rx_b) = frame_channel::<RawVideoFrame>(2);
+        let _ = tx_a.send_drop_oldest(make_solid_bgra(160, 90, [0xE0, 0x20, 0x20, 0xFF], 1));
+        let _ = tx_b.send_drop_oldest(make_solid_bgra(160, 90, [0x20, 0xE0, 0x20, 0xFF], 2));
+
+        let mut started = DualCompositorSession::start(
+            rx_a,
+            rx_b,
+            DualShareLayout::SideBySide,
+            DualShareFocusMode::Composite,
+            false,
+            320,
+            180,
+            60,
+            2,
+        )
+        .expect("start dual compositor");
+
+        // Wait for both slots to become Active.
+        let mut saw_both_active = false;
+        for _ in 0..10 {
+            let st =
+                tokio::time::timeout(Duration::from_secs(2), started.slot_status_rx.recv_async())
+                    .await
+                    .expect("status update")
+                    .expect("status channel open");
+            if st == (DualShareSlotStatus::Active, DualShareSlotStatus::Active) {
+                saw_both_active = true;
+                break;
+            }
+        }
+        assert!(saw_both_active, "both slots should become Active");
+
+        // Drop Slot B sender to simulate closing window B; Slot A stays open.
+        drop(tx_b);
+        let st_after =
+            tokio::time::timeout(Duration::from_secs(2), started.slot_status_rx.recv_async())
+                .await
+                .expect("status update after Slot B disconnect")
+                .expect("status channel open");
+        assert_eq!(
+            st_after,
+            (
+                DualShareSlotStatus::Active,
+                DualShareSlotStatus::PausedMinimized
+            )
+        );
+
+        // Compositor keeps emitting frames for the healthy remaining Slot A.
+        let f_after = tokio::time::timeout(Duration::from_secs(2), started.output_frames.recv())
+            .await
+            .expect("frame after Slot B disconnect")
+            .expect("output channel still open");
+        assert_eq!((f_after.width(), f_after.height()), (320, 180));
+
+        started.session.stop_async().await;
+        drop(tx_a);
     }
 
     #[test]
