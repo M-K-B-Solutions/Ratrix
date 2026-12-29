@@ -871,6 +871,7 @@ impl RatrixShell {
         }
         self.telemetry_hud_expanded = false;
         self.encoder_rack_open = false;
+        self.screenshare_audio_popover_open = false;
         self.voice_details_popover = None;
         self.participant_mixer_popover = None;
         self.screenshare_audio_warning.dismiss();
@@ -889,6 +890,55 @@ impl RatrixShell {
         if let Some(cmd) = build_toggle_screenshare_audio_command(&self.rtc_state) {
             self.dispatch_rtc(cmd);
         }
+    }
+
+    pub fn toggle_screenshare_audio_popover(&mut self, cx: &mut Context<Self>) {
+        if self.screenshare_audio_popover_open {
+            self.screenshare_audio_popover_open = false;
+            cx.notify();
+            return;
+        }
+        if self.rtc_state.active_screenshare.is_none() {
+            return;
+        }
+        self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
+        self.encoder_rack_form
+            .audio_filter_picker
+            .sync_from_filter(&self.rtc_state.screenshare_audio_filter);
+        self.encoder_rack_form.draft.audio_filter =
+            self.encoder_rack_form.audio_filter_picker.filter.clone();
+        self.screenshare_audio_popover_open = true;
+        self.dispatch_rtc(RtcViewCommand::RefreshAudioApps);
+        cx.notify();
+    }
+
+    pub fn close_screenshare_audio_popover(&mut self, cx: &mut Context<Self>) {
+        if self.screenshare_audio_popover_open {
+            self.screenshare_audio_popover_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_screenshare_audio_filter_mode(
+        &mut self,
+        mode: crate::rtc_bridge::UiScreenshareAudioFilterMode,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self.encoder_rack_form.audio_filter_picker.set_mode(mode);
+        self.encoder_rack_form.draft.audio_filter = next.clone();
+        self.dispatch_rtc(crate::views::encoder_rack::build_update_audio_filter_command(&next));
+        cx.notify();
+    }
+
+    pub fn toggle_screenshare_audio_app(&mut self, app_id: String, cx: &mut Context<Self>) {
+        let next = self
+            .encoder_rack_form
+            .audio_filter_picker
+            .toggle_app(&app_id);
+        self.encoder_rack_form.draft.audio_filter = next.clone();
+        self.dispatch_rtc(crate::views::encoder_rack::build_update_audio_filter_command(&next));
+        cx.notify();
     }
 
     pub fn handle_rtc_error(&mut self, scope: &str, message: &str, cx: &mut Context<Self>) {
@@ -921,7 +971,13 @@ impl RatrixShell {
         let targets_empty =
             self.rtc_state.capture_targets.is_empty() && self.rtc_state.audio_targets.is_empty();
         self.encoder_rack_form.tab = tab;
+        self.encoder_rack_form
+            .audio_filter_picker
+            .sync_from_filter(&self.rtc_state.screenshare_audio_filter);
+        self.encoder_rack_form.draft.audio_filter =
+            self.encoder_rack_form.audio_filter_picker.filter.clone();
         self.encoder_rack_open = true;
+        self.screenshare_audio_popover_open = false;
         if should_refresh_targets_on_encoder_rack_action(
             opening_drawer,
             prev_tab,
@@ -1366,6 +1422,7 @@ impl RatrixShell {
 
     pub fn stop_screenshare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::info!("UI Stop Share triggered");
+        self.screenshare_audio_popover_open = false;
         self.screenshare_audio_warning.dismiss();
         if cx.has_global::<ForegroundCoordinator>() {
             cx.global_mut::<ForegroundCoordinator>()
@@ -1672,6 +1729,13 @@ impl RatrixShell {
 
         self.encoder_rack_form
             .coerce_for_hardware(&next_rtc.hardware);
+        if self.rtc_state.screenshare_audio_filter != next_rtc.screenshare_audio_filter {
+            self.encoder_rack_form
+                .audio_filter_picker
+                .sync_from_filter(&next_rtc.screenshare_audio_filter);
+            self.encoder_rack_form.draft.audio_filter =
+                self.encoder_rack_form.audio_filter_picker.filter.clone();
+        }
 
         if should_auto_close_encoder_rack_on_screenshare_start(
             was_sharing,
@@ -1682,6 +1746,7 @@ impl RatrixShell {
         }
 
         if !is_sharing {
+            self.screenshare_audio_popover_open = false;
             if was_sharing {
                 tracing::info!("UI screenshare state reset after Stop Share");
             }

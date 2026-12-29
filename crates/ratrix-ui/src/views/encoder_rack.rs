@@ -8,8 +8,9 @@ use ratrix_theme::{palette, spacing, typography};
 use crate::{
     components::text_input::MonoTextInput,
     rtc_bridge::{
-        parse_bitrate_input_bps, recommended_bitrate_bps, RtcViewCommand, UiAudioStreamKind,
-        UiEncoderBackend, UiFrameRatePreset, UiHardwareCapabilities, UiResolutionPreset,
+        parse_bitrate_input_bps, recommended_bitrate_bps, RtcViewCommand, UiAudioAppEntry,
+        UiAudioStreamKind, UiEncoderBackend, UiFrameRatePreset, UiHardwareCapabilities,
+        UiResolutionPreset, UiScreenshareAudioFilter, UiScreenshareAudioFilterMode,
         UiScreenshareConfig, UiVideoCodec,
     },
     shell::RatrixShell,
@@ -26,6 +27,363 @@ use crate::{
         soundboard_panel::render_soundboard_panel,
     },
 };
+
+/// Empty-state text shown when no active audio-producing apps are currently detected.
+pub const AUDIO_APPS_EMPTY_STATE_TEXT: &str =
+    "No active audio apps detected — apps will attach automatically when they play audio";
+
+/// Pure state manager for the per-app screenshare audio selector (Encoder Rack & CallStage popover).
+///
+/// Remembers separate exclude/include lists when flipping `ExcludeApps <-> IncludeApps` so
+/// switching modes never discards the user's other list.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AudioFilterPickerState {
+    pub filter: UiScreenshareAudioFilter,
+    pub remembered_exclude_ids: Vec<String>,
+    pub remembered_include_ids: Vec<String>,
+}
+
+impl AudioFilterPickerState {
+    pub fn from_filter(filter: &UiScreenshareAudioFilter) -> Self {
+        let mut s = Self::default();
+        s.sync_from_filter(filter);
+        s
+    }
+
+    pub fn sync_from_filter(&mut self, filter: &UiScreenshareAudioFilter) {
+        let clean = filter.sanitized();
+        match clean.mode {
+            UiScreenshareAudioFilterMode::ExcludeApps => {
+                self.remembered_exclude_ids = clean.app_ids.clone();
+            }
+            UiScreenshareAudioFilterMode::IncludeApps => {
+                self.remembered_include_ids = clean.app_ids.clone();
+            }
+        }
+        self.filter = clean;
+    }
+
+    /// Switches between `ExcludeApps` and `IncludeApps`, preserving the previous mode's app list
+    /// and restoring any remembered list for `next_mode`.
+    pub fn set_mode(
+        &mut self,
+        next_mode: UiScreenshareAudioFilterMode,
+    ) -> UiScreenshareAudioFilter {
+        let current = self.filter.sanitized();
+        match current.mode {
+            UiScreenshareAudioFilterMode::ExcludeApps => {
+                self.remembered_exclude_ids = current.app_ids;
+            }
+            UiScreenshareAudioFilterMode::IncludeApps => {
+                self.remembered_include_ids = current.app_ids;
+            }
+        }
+        let restored = match next_mode {
+            UiScreenshareAudioFilterMode::ExcludeApps => self.remembered_exclude_ids.clone(),
+            UiScreenshareAudioFilterMode::IncludeApps => self.remembered_include_ids.clone(),
+        };
+        self.filter = UiScreenshareAudioFilter {
+            mode: next_mode,
+            app_ids: restored,
+        }
+        .sanitized();
+        self.filter.clone()
+    }
+
+    /// Toggles `app_id` in the active mode and returns the sanitized resulting filter.
+    pub fn toggle_app(&mut self, app_id: &str) -> UiScreenshareAudioFilter {
+        self.filter.toggle_app(app_id);
+        let clean = self.filter.sanitized();
+        match clean.mode {
+            UiScreenshareAudioFilterMode::ExcludeApps => {
+                self.remembered_exclude_ids = clean.app_ids.clone();
+            }
+            UiScreenshareAudioFilterMode::IncludeApps => {
+                self.remembered_include_ids = clean.app_ids.clone();
+            }
+        }
+        self.filter = clean.clone();
+        clean
+    }
+}
+
+/// Builds the live non-restarting `UpdateScreenshareAudioFilter` command for an updated filter.
+#[inline]
+pub fn build_update_audio_filter_command(filter: &UiScreenshareAudioFilter) -> RtcViewCommand {
+    RtcViewCommand::UpdateScreenshareAudioFilter(filter.sanitized())
+}
+
+/// Renders the sharp `0px` monochrome per-app screenshare audio selector (mode toggle, `[REFRESH]`,
+/// and compact scrollable app checklist). Shared by the Encoder Rack and the CallStage live popover.
+pub fn render_audio_app_filter_selector(
+    id_prefix: &'static str,
+    filter: &UiScreenshareAudioFilter,
+    audio_apps: &[UiAudioAppEntry],
+    refresh_cmd: RtcViewCommand,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let is_exclude = filter.mode == UiScreenshareAudioFilterMode::ExcludeApps;
+    let is_include = filter.mode == UiScreenshareAudioFilterMode::IncludeApps;
+    let mode_hint = if is_exclude {
+        "All desktop audio except unchecked apps (Ratrix & EasyEffects always excluded)"
+    } else {
+        "Only checked apps — notifications & other apps silenced (Ratrix always excluded)"
+    };
+
+    // Build rows for all active apps, plus any saved offline app_ids so users can remove them.
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(audio_apps.len() + filter.app_ids.len());
+    for (idx, app) in audio_apps.iter().enumerate() {
+        let checked = filter.is_app_checked(&app.app_id);
+        let app_id = app.app_id.clone();
+        let stream_badge = (app.stream_count > 1).then(|| format!("{} STREAMS", app.stream_count));
+        rows.push(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-app-{idx}")))
+                .cursor_pointer()
+                .w_full()
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(if checked {
+                    palette::BG_HOVER
+                } else {
+                    palette::BG_BASE
+                }))
+                .border_b_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_screenshare_audio_app(app_id.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .bg(mono_rgb(if checked {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::BG_VOID
+                                }))
+                                .border_1()
+                                .border_color(mono_rgb(if checked {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::BORDER_STRONG
+                                }))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(if checked {
+                                    palette::INVERT_FG
+                                } else {
+                                    palette::TEXT_MUTED
+                                }))
+                                .child(if checked { "X" } else { " " }),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(if checked {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(mono_rgb(if checked {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }))
+                                .child(SharedString::from(app.display_name.clone())),
+                        ),
+                )
+                .when_some(stream_badge, |row, badge| {
+                    row.child(
+                        div()
+                            .px(px(4.0))
+                            .bg(mono_rgb(palette::BG_VOID))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(badge)),
+                    )
+                })
+                .into_any_element(),
+        );
+    }
+
+    // Show saved IDs that are not currently active so users can still inspect or clear them.
+    for (idx, saved_id) in filter.app_ids.iter().enumerate() {
+        let already_listed = audio_apps
+            .iter()
+            .any(|a| a.app_id.eq_ignore_ascii_case(saved_id));
+        if already_listed {
+            continue;
+        }
+        let checked = filter.is_app_checked(saved_id);
+        let app_id = saved_id.clone();
+        rows.push(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-saved-{idx}")))
+                .cursor_pointer()
+                .w_full()
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_b_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_screenshare_audio_app(app_id.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .bg(mono_rgb(if checked {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::BG_VOID
+                                }))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_STRONG))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(if checked {
+                                    palette::INVERT_FG
+                                } else {
+                                    palette::TEXT_MUTED
+                                }))
+                                .child(if checked { "X" } else { " " }),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(saved_id.clone())),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child("WAITING"),
+                )
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_1))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            mono_toggle_button(
+                                SharedString::from(format!("{id_prefix}-mode-exclude")),
+                                UiScreenshareAudioFilterMode::ExcludeApps.label(),
+                                is_exclude,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_screenshare_audio_filter_mode(
+                                    UiScreenshareAudioFilterMode::ExcludeApps,
+                                    cx,
+                                );
+                            })),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                SharedString::from(format!("{id_prefix}-mode-include")),
+                                UiScreenshareAudioFilterMode::IncludeApps.label(),
+                                is_include,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_screenshare_audio_filter_mode(
+                                    UiScreenshareAudioFilterMode::IncludeApps,
+                                    cx,
+                                );
+                            })),
+                        ),
+                )
+                .child(
+                    mono_ghost_button(
+                        SharedString::from(format!("{id_prefix}-refresh")),
+                        "[REFRESH]",
+                    )
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.dispatch_rtc(refresh_cmd.clone());
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_2XS))
+                .text_color(mono_rgb(palette::TEXT_MUTED))
+                .child(mode_hint),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-checklist")))
+                .max_h(px(140.0))
+                .overflow_y_scroll()
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .when(rows.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_2))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(AUDIO_APPS_EMPTY_STATE_TEXT),
+                    )
+                })
+                .children(rows),
+        )
+        .into_any_element()
+}
 
 const BITRATE_PRESETS_BPS: [(&str, u64); 6] = [
     ("2.5M", 2_500_000),
@@ -97,6 +455,7 @@ pub fn validate_screenshare_draft(
 pub struct EncoderRackFormState {
     pub tab: EncoderRackTab,
     pub draft: UiScreenshareConfig,
+    pub audio_filter_picker: AudioFilterPickerState,
     pub bitrate_input: Entity<MonoTextInput>,
     pub bitrate_custom: bool,
     pub validation_error: Option<String>,
@@ -123,9 +482,12 @@ impl EncoderRackFormState {
         default_encoder: Option<UiEncoderBackend>,
         default_codec: Option<UiVideoCodec>,
         hardware: &UiHardwareCapabilities,
+        initial_audio_filter: &UiScreenshareAudioFilter,
         cx: &mut Context<RatrixShell>,
     ) -> Self {
         let mut draft = default_screenshare_draft(default_encoder, default_codec);
+        let audio_filter_picker = AudioFilterPickerState::from_filter(initial_audio_filter);
+        draft.audio_filter = audio_filter_picker.filter.clone();
         coerce_draft_for_hardware(&mut draft, hardware);
 
         let initial_kbps = (draft.max_bitrate_bps / 1_000).to_string();
@@ -138,6 +500,7 @@ impl EncoderRackFormState {
         Self {
             tab: EncoderRackTab::Encoder,
             draft,
+            audio_filter_picker,
             bitrate_input,
             bitrate_custom: false,
             validation_error: None,
@@ -495,33 +858,15 @@ fn render_encoder_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
         .as_ref()
         .and_then(|s| s.fallback_reason.clone());
 
-    let audio_target_chips: Vec<AnyElement> = rtc
-        .audio_targets
-        .iter()
-        .enumerate()
-        .map(|(idx, tgt)| {
-            let is_sel = match draft.selected_audio_target_id.as_deref() {
-                Some(sel) => sel == tgt.id,
-                None => tgt.is_system_loopback,
-            };
-            let id_owned = tgt.id.clone();
-            let label = if tgt.is_system_loopback {
-                "System Loopback".to_owned()
-            } else {
-                tgt.display_name.clone()
-            };
-            mono_toggle_button(
-                SharedString::from(format!("rack-aud-src-{idx}")),
-                label,
-                is_sel,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.encoder_rack_form.draft.selected_audio_target_id = Some(id_owned.clone());
-                cx.notify();
-            }))
-            .into_any_element()
-        })
-        .collect();
+    let audio_filter_selector = app_audio_on.then(|| {
+        render_audio_app_filter_selector(
+            "rack-aud-filter",
+            &shell.encoder_rack_form.audio_filter_picker.filter,
+            &rtc.audio_apps,
+            RtcViewCommand::RefreshCaptureTargets,
+            cx,
+        )
+    });
 
     let capture_target_chips: Vec<AnyElement> = rtc
         .capture_targets
@@ -694,15 +1039,7 @@ fn render_encoder_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                             .children(capture_target_chips),
                     )
                 })
-                .when(app_audio_on && !audio_target_chips.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(spacing::SPACE_1))
-                            .children(audio_target_chips),
-                    )
-                }),
+                .children(audio_filter_selector),
         )
         .child(mono_hairline_h())
         // Row 4: Dynamically Filtered Encoder Backends with Trade-off Notices
@@ -776,7 +1113,7 @@ fn render_encoder_action_bar(
                 .child(if !is_connected {
                     "Join a voice call to start screenshare"
                 } else if is_sharing {
-                    "Screenshare live · Apply to restart with updated settings"
+                    "Screenshare live · Audio filter & res/FPS apply live; other changes restart"
                 } else {
                     "Ready to publish E2EE screenshare + isolated audio"
                 }),
@@ -1325,5 +1662,57 @@ mod tests {
             RtcViewCommand::StartScreenshare(started) => assert!(started.include_system_audio),
             _ => unreachable!("expected StartScreenshare"),
         }
+    }
+
+    #[test]
+    fn encoder_rack_audio_filter_picker_transitions_preserve_mode_lists_and_emit_live_command() {
+        let mut picker = AudioFilterPickerState::default();
+        assert_eq!(
+            picker.filter.mode,
+            UiScreenshareAudioFilterMode::ExcludeApps
+        );
+        assert!(picker.filter.is_app_checked("firefox"));
+        assert!(picker.filter.is_app_checked("discord"));
+
+        // Unchecking Discord in ExcludeApps adds it to exclude list & emits live filter command.
+        let after_exclude = picker.toggle_app("Discord");
+        assert_eq!(
+            after_exclude.mode,
+            UiScreenshareAudioFilterMode::ExcludeApps
+        );
+        assert_eq!(after_exclude.app_ids, vec!["discord"]);
+        assert!(!after_exclude.is_app_checked("discord"));
+        assert!(after_exclude.is_app_checked("firefox"));
+        assert_eq!(
+            build_update_audio_filter_command(&after_exclude),
+            RtcViewCommand::UpdateScreenshareAudioFilter(after_exclude.clone())
+        );
+
+        // Switching to IncludeApps starts with empty include list (without leaking excluded Discord).
+        let switched_include = picker.set_mode(UiScreenshareAudioFilterMode::IncludeApps);
+        assert_eq!(
+            switched_include.mode,
+            UiScreenshareAudioFilterMode::IncludeApps
+        );
+        assert!(switched_include.app_ids.is_empty());
+        assert!(!switched_include.is_app_checked("firefox"));
+
+        // Checking Firefox & Spotify in IncludeApps captures only those two (never Ratrix).
+        picker.toggle_app("firefox");
+        picker.toggle_app("ratrix");
+        let after_include = picker.toggle_app("spotify");
+        assert_eq!(after_include.app_ids, vec!["firefox", "spotify"]);
+        assert!(after_include.is_app_checked("firefox"));
+        assert!(after_include.is_app_checked("spotify"));
+        assert!(!after_include.is_app_checked("discord"));
+        assert!(!after_include.is_app_checked("ratrix"));
+
+        // Flipping back to ExcludeApps restores the remembered Discord exclusion.
+        let restored_exclude = picker.set_mode(UiScreenshareAudioFilterMode::ExcludeApps);
+        assert_eq!(
+            restored_exclude.mode,
+            UiScreenshareAudioFilterMode::ExcludeApps
+        );
+        assert_eq!(restored_exclude.app_ids, vec!["discord"]);
     }
 }

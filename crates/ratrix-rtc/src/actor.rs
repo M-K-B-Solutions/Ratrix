@@ -144,6 +144,10 @@ fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Stoppable capture handle yielded by [`ScreenshareCaptureProvider::start_capture`].
 pub trait ScreenshareCaptureStopper: Send + Sync {
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    /// Updates an active screenshare audio capture stream's per-app filter in place without
+    /// restarting video or audio capture (no-op for video stoppers).
+    fn update_audio_filter(&self, _filter: &ratrix_media::ScreenshareAudioFilter) {}
 }
 
 /// Scope emitted on `RtcEvent::ErrorOccurred` when screenshare audio fails to start or ends
@@ -1068,6 +1072,20 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                             }
                                         } else {
                                             stop_screenshare_audio_only(rt, "toggle_off").await;
+                                        }
+                                    }
+                                }
+                                RtcEffect::UpdateScreenshareAudioFilter(filter) => {
+                                    if let Some(rt) = active.as_ref() {
+                                        if let Some(stopper) = rt.screenshare_audio_stopper.as_ref()
+                                        {
+                                            stopper.update_audio_filter(&filter);
+                                            tracing::info!(
+                                                room_id = %rt.room_id,
+                                                mode = ?filter.mode,
+                                                app_count = filter.app_ids.len(),
+                                                "Updated live screenshare audio filter in place without restarting video"
+                                            );
                                         }
                                     }
                                 }
@@ -15188,5 +15206,169 @@ mod tests {
         );
         assert!(rt.e2ee_error_since.is_empty());
         assert!(rt.e2ee_track_errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_screenshare_audio_filter_updates_active_stopper_in_place_without_video_restart()
+    {
+        struct FilterTrackingAudioStopper {
+            updates: Arc<StdMutex<Vec<ratrix_media::ScreenshareAudioFilter>>>,
+            stops: Arc<AtomicUsize>,
+        }
+        impl ScreenshareCaptureStopper for FilterTrackingAudioStopper {
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let stops = Arc::clone(&self.stops);
+                Box::pin(async move {
+                    stops.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+
+            fn update_audio_filter(&self, filter: &ratrix_media::ScreenshareAudioFilter) {
+                self.updates.lock().unwrap().push(filter.clone());
+            }
+        }
+
+        struct LiveFilterProvider {
+            start_capture_calls: Arc<AtomicUsize>,
+            audio_updates: Arc<StdMutex<Vec<ratrix_media::ScreenshareAudioFilter>>>,
+            audio_stops: Arc<AtomicUsize>,
+            video_txs: Arc<StdMutex<Vec<FrameSender<RawVideoFrame>>>>,
+            audio_txs: Arc<StdMutex<Vec<FrameSender<RawAudioFrame>>>>,
+        }
+        impl ScreenshareCaptureProvider for LiveFilterProvider {
+            async fn start_capture(
+                &self,
+                _plan: &ResolvedScreensharePlan,
+            ) -> Result<CapturedScreenshareStreams, RtcError> {
+                self.start_capture_calls.fetch_add(1, Ordering::SeqCst);
+                let (vtx, vrx) = frame_channel(4);
+                let (atx, arx) = frame_channel(4);
+                self.video_txs.lock().unwrap().push(vtx);
+                self.audio_txs.lock().unwrap().push(atx);
+                Ok(
+                    CapturedScreenshareStreams::new(vrx, Some(arx), None).with_audio_stopper(Some(
+                        Box::new(FilterTrackingAudioStopper {
+                            updates: Arc::clone(&self.audio_updates),
+                            stops: Arc::clone(&self.audio_stops),
+                        }),
+                    )),
+                )
+            }
+        }
+
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let tr = Arc::new(MockTransport::default());
+        let start_capture_calls = Arc::new(AtomicUsize::new(0));
+        let audio_updates = Arc::new(StdMutex::new(Vec::new()));
+        let audio_stops = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(LiveFilterProvider {
+            start_capture_calls: Arc::clone(&start_capture_calls),
+            audio_updates: Arc::clone(&audio_updates),
+            audio_stops: Arc::clone(&audio_stops),
+            video_txs: Arc::new(StdMutex::new(Vec::new())),
+            audio_txs: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let caps = HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        };
+
+        let task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            Arc::clone(&sig),
+            Arc::new(MockJwt),
+            Arc::clone(&tr),
+            Arc::new(crate::traits::NullAudioDevice),
+            Arc::new(StaticHardwareProbe(caps)),
+            RtcActorOptions::with_screenshare(provider),
+        ));
+
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r:localhost:8008".to_owned(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtcEvent::StateChanged(st)) = bridge.evt_rx.recv_async().await {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("connected");
+
+        bridge.send(RtcCommand::StartScreenshare(ScreenshareConfig {
+            include_system_audio: true,
+            ..Default::default()
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtcEvent::StateChanged(st)) = bridge.evt_rx.recv_async().await {
+                    if st.active_screenshare.is_some() && st.local_screenshare_audio_active {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("screenshare + audio active");
+
+        assert_eq!(start_capture_calls.load(Ordering::SeqCst), 1);
+
+        // Live mid-stream filter update: switches to IncludeApps(["firefox", "spotify"])
+        // without restarting video capture or stopping the audio stream.
+        let next_filter = ratrix_media::ScreenshareAudioFilter::include(["firefox", "spotify"]);
+        bridge.send(RtcCommand::UpdateScreenshareAudioFilter(
+            next_filter.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtcEvent::StateChanged(st)) = bridge.evt_rx.recv_async().await {
+                    if st.screenshare_audio_filter == next_filter {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("filter state updated");
+
+        // Wait briefly for the effect to execute on the actor loop.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !audio_updates.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stopper received live audio filter update");
+
+        assert_eq!(
+            audio_updates.lock().unwrap().as_slice(),
+            &[next_filter],
+            "audio stopper must receive exact sanitized filter"
+        );
+        assert_eq!(
+            start_capture_calls.load(Ordering::SeqCst),
+            1,
+            "video capture must NOT be restarted on audio filter update"
+        );
+        assert_eq!(
+            audio_stops.load(Ordering::SeqCst),
+            0,
+            "audio capture must NOT be torn down on live filter update"
+        );
+
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }

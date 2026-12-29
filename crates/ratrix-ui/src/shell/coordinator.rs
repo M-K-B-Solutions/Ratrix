@@ -827,6 +827,7 @@ pub fn build_perf_screenshare_config(
         include_system_audio: false,
         selected_capture_target_id: None,
         selected_audio_target_id: None,
+        audio_filter: rtc.screenshare_audio_filter.clone(),
         preserve_resolution: synthetic,
     }
 }

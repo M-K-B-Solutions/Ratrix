@@ -783,6 +783,124 @@ pub struct UiAppAudioTarget {
     pub is_system_loopback: bool,
 }
 
+/// Grouped active audio-producing application entry for selective per-app screenshare audio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiAudioAppEntry {
+    pub app_id: String,
+    pub display_name: String,
+    pub stream_count: usize,
+    pub binary_name: Option<String>,
+}
+
+/// Mode controlling which desktop applications are captured in screenshare system audio.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiScreenshareAudioFilterMode {
+    /// All Desktop Audio minus unchecked apps (Ratrix & EasyEffects always excluded).
+    #[default]
+    ExcludeApps,
+    /// Selected Apps Only (silences everything else; Ratrix & EasyEffects always excluded).
+    IncludeApps,
+}
+
+impl UiScreenshareAudioFilterMode {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ExcludeApps => "[ALL APPS (EXCLUDE)]",
+            Self::IncludeApps => "[ONLY SELECTED (INCLUDE)]",
+        }
+    }
+}
+
+/// Pure UI mirror of per-app screenshare audio filter (`mode` + normalized `app_ids`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct UiScreenshareAudioFilter {
+    pub mode: UiScreenshareAudioFilterMode,
+    pub app_ids: Vec<String>,
+}
+
+impl UiScreenshareAudioFilter {
+    /// Normalizes, deduplicates, and sorts `app_ids` (also refusing Ratrix/EasyEffects IDs).
+    pub fn sanitized(&self) -> Self {
+        let mut set = BTreeSet::new();
+        for raw in &self.app_ids {
+            let low = raw.trim().to_ascii_lowercase();
+            let stripped = low.strip_suffix(".exe").unwrap_or(&low).trim();
+            if stripped.is_empty()
+                || stripped == "ratrix"
+                || stripped == "easyeffects"
+                || stripped.starts_with("ee_soe_")
+                || stripped.starts_with("ee_sie_")
+                || stripped.starts_with("easyeffects_")
+                || stripped.contains("ratrix-")
+            {
+                continue;
+            }
+            set.insert(stripped.to_owned());
+        }
+        Self {
+            mode: self.mode,
+            app_ids: set.into_iter().collect(),
+        }
+    }
+
+    /// Returns `true` when `app_id` is currently captured (checked) under this filter.
+    pub fn is_app_checked(&self, app_id: &str) -> bool {
+        let canon = app_id.trim().to_ascii_lowercase();
+        if canon.is_empty() {
+            return false;
+        }
+        let listed = self
+            .app_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&canon));
+        match self.mode {
+            UiScreenshareAudioFilterMode::ExcludeApps => !listed,
+            UiScreenshareAudioFilterMode::IncludeApps => listed,
+        }
+    }
+
+    /// Toggles whether `app_id` is captured under the current mode and returns the new checked state.
+    pub fn toggle_app(&mut self, app_id: &str) -> bool {
+        *self = self.sanitized();
+        let canon = app_id.trim().to_ascii_lowercase();
+        if canon.is_empty() {
+            return false;
+        }
+        let currently_checked = self.is_app_checked(&canon);
+        let next_checked = !currently_checked;
+        let should_list = match self.mode {
+            UiScreenshareAudioFilterMode::ExcludeApps => !next_checked,
+            UiScreenshareAudioFilterMode::IncludeApps => next_checked,
+        };
+        if should_list {
+            if let Err(idx) = self.app_ids.binary_search(&canon) {
+                self.app_ids.insert(idx, canon.clone());
+            }
+        } else if let Ok(idx) = self.app_ids.binary_search(&canon) {
+            self.app_ids.remove(idx);
+        }
+        *self = self.sanitized();
+        self.is_app_checked(&canon)
+    }
+
+    /// Compact summary badge text for active screenshare controls.
+    pub fn short_summary(&self) -> String {
+        match self.mode {
+            UiScreenshareAudioFilterMode::ExcludeApps => {
+                if self.app_ids.is_empty() {
+                    "ALL APPS".to_owned()
+                } else {
+                    format!("ALL -{}", self.app_ids.len())
+                }
+            }
+            UiScreenshareAudioFilterMode::IncludeApps => {
+                format!("ONLY {}", self.app_ids.len())
+            }
+        }
+    }
+}
+
 /// User-selected screenshare encoder & capture parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiScreenshareConfig {
@@ -795,6 +913,7 @@ pub struct UiScreenshareConfig {
     pub include_system_audio: bool,
     pub selected_capture_target_id: Option<String>,
     pub selected_audio_target_id: Option<String>,
+    pub audio_filter: UiScreenshareAudioFilter,
     pub preserve_resolution: bool,
 }
 
@@ -813,6 +932,7 @@ impl Default for UiScreenshareConfig {
             include_system_audio: true,
             selected_capture_target_id: None,
             selected_audio_target_id: None,
+            audio_filter: UiScreenshareAudioFilter::default(),
             preserve_resolution: false,
         }
     }
@@ -1183,6 +1303,8 @@ pub struct UiRtcState {
     pub mic_input_gain: f32,
     pub capture_targets: Vec<UiCaptureTarget>,
     pub audio_targets: Vec<UiAppAudioTarget>,
+    pub audio_apps: Vec<UiAudioAppEntry>,
+    pub screenshare_audio_filter: UiScreenshareAudioFilter,
     pub soundboard_master_volume: f32,
     pub soundboard_muted_users: BTreeSet<String>,
     pub cue_sounds_volume: f32,
@@ -1228,6 +1350,8 @@ impl Default for UiRtcState {
             mic_input_gain: 1.0,
             capture_targets: Vec::new(),
             audio_targets: Vec::new(),
+            audio_apps: Vec::new(),
+            screenshare_audio_filter: UiScreenshareAudioFilter::default(),
             soundboard_master_volume: DEFAULT_UI_SOUNDBOARD_VOLUME,
             soundboard_muted_users: BTreeSet::new(),
             cue_sounds_volume: DEFAULT_UI_CUE_SOUNDS_VOLUME,
@@ -1685,6 +1809,8 @@ pub enum RtcViewCommand {
     RefreshAudioDevices,
     ResetAudioDefaults,
     RefreshCaptureTargets,
+    /// Lazily enumerates active audio-producing desktop apps without probing screen targets.
+    RefreshAudioApps,
     /// Asks the host to run its deferred `libwebrtc` runtime encoder probe now (cached; no-op
     /// once resolved) because a view listing encoder capabilities was opened (P01 T1-1).
     ProbeRuntimeEncoders,
@@ -1702,6 +1828,9 @@ pub enum RtcViewCommand {
     SetScreenshareAudioEnabled {
         enabled: bool,
     },
+    /// Updates the per-app screenshare audio filter (`ExcludeApps` / `IncludeApps`) live mid-stream
+    /// (and persists it for future shares) without restarting video capture or encoding.
+    UpdateScreenshareAudioFilter(UiScreenshareAudioFilter),
     SetLocalScreensharePreviewEnabled(bool),
     /// Pauses or resumes ONLY remote screenshare video subscriptions while hidden in the tray.
     SetTrayVideoPaused(bool),

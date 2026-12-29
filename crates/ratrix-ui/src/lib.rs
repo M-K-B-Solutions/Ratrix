@@ -52,13 +52,14 @@ pub use perf_state::{PerfStateSinkFn, PerfStateSnapshot, PERF_STATE_SCHEMA_V};
 pub use rtc_bridge::{
     create_rtc_view_bridge, create_ui_video_slot, is_software_renderer_name,
     ActiveRendererProviderFn, RtcViewBridge, RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints,
-    UiActiveRendererInfo, UiAppAudioTarget, UiAudioDeviceInfo, UiCallConnectionState,
-    UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry, UiCaptureTarget, UiEncoderBackend,
-    UiEncoderCapability, UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs,
-    UiHardwareCapabilities, UiMicMeter, UiParticipantAudio, UiParticipantState, UiPixelFormat,
-    UiPttConfig, UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState, UiScreenshareConfig,
-    UiVideoCodec, UiVideoFrame, UiVideoFrameReceiver, UiVideoFrameSender, UiVideoSlotClosed,
-    UiVoiceInputMode, UiVoiceProfile,
+    UiActiveRendererInfo, UiAppAudioTarget, UiAudioAppEntry, UiAudioDeviceInfo,
+    UiCallConnectionState, UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry,
+    UiCaptureTarget, UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset, UiGpuClass,
+    UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities, UiMicMeter,
+    UiParticipantAudio, UiParticipantState, UiPixelFormat, UiPttConfig, UiResolutionPreset,
+    UiResolvedScreensharePlan, UiRtcState, UiScreenshareAudioFilter, UiScreenshareAudioFilterMode,
+    UiScreenshareConfig, UiVideoCodec, UiVideoFrame, UiVideoFrameReceiver, UiVideoFrameSender,
+    UiVideoSlotClosed, UiVoiceInputMode, UiVoiceProfile,
 };
 pub use shell::{
     run_app, run_app_with_options, RatrixShell, ShellLaunchOptions, MAIN_WINDOW_APP_ID,

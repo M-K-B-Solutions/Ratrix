@@ -10,20 +10,20 @@ use std::{
 };
 
 use ratrix_media::{
-    AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor, CaptureTargetDescriptor,
-    CaptureTargetKind, CursorMode, EncoderBackend, FrameReceiver, HardwareCapabilities, MediaError,
-    PixelFormat, PlatformAppAudioCapture, PlatformScreenCapture, RawAudioFrame,
-    ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource, ScreenCaptureTarget,
-    ScreenshareAudioCapturer, ScreenshareAudioConfig, ScreenshareAudioHandle,
-    SyntheticCaptureConfig, SyntheticScreenCapture, DEFAULT_AUDIO_QUEUE_CAPACITY,
-    DEFAULT_VIDEO_QUEUE_CAPACITY,
+    enumerate_audio_apps, AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor,
+    AudioAppEntry, CaptureTargetDescriptor, CaptureTargetKind, CursorMode, EncoderBackend,
+    FrameReceiver, HardwareCapabilities, MediaError, PixelFormat, PlatformAppAudioCapture,
+    PlatformScreenCapture, RawAudioFrame, ScreenCaptureRequest, ScreenCaptureSession,
+    ScreenCaptureSource, ScreenCaptureTarget, ScreenshareAudioCapturer, ScreenshareAudioConfig,
+    ScreenshareAudioFilter, ScreenshareAudioHandle, SyntheticCaptureConfig, SyntheticScreenCapture,
+    DEFAULT_AUDIO_QUEUE_CAPACITY, DEFAULT_VIDEO_QUEUE_CAPACITY,
 };
 use ratrix_rtc::{
     reconcile_hardware_with_runtime_encoders, CapturedScreenshareAudio, ResolvedScreensharePlan,
     RtcCommand, RtcError, RtcUiBridge, ScreenshareCaptureProvider, ScreenshareCaptureStopper,
 };
 use ratrix_ui::{
-    RtcViewCommand, RtcViewEvent, UiAppAudioTarget, UiCaptureTarget, UiRtcState,
+    RtcViewCommand, RtcViewEvent, UiAppAudioTarget, UiAudioAppEntry, UiCaptureTarget, UiRtcState,
     UiScreenshareConfig,
 };
 
@@ -39,11 +39,13 @@ pub(super) struct CaptureSelectionState {
     pub(super) targets_discovered: bool,
     pub(super) capture_target_id: Option<String>,
     pub(super) audio_target_id: Option<String>,
+    pub(super) audio_filter: ScreenshareAudioFilter,
     pub(super) restore_token: Option<String>,
     pub(super) reuse_restore_token_once: bool,
     pub(super) synthetic_capture: Option<SyntheticCaptureConfig>,
     pub(super) capture_targets: Vec<CaptureTargetDescriptor>,
     pub(super) audio_targets: Vec<AppAudioTargetDescriptor>,
+    pub(super) audio_apps: Vec<AudioAppEntry>,
 }
 
 pub(super) fn clear_synthetic_capture(selection: &StdMutex<CaptureSelectionState>) {
@@ -70,6 +72,8 @@ pub(super) fn clear_discovered_targets(selection: &StdMutex<CaptureSelectionStat
     guard.capture_targets.shrink_to_fit();
     guard.audio_targets.clear();
     guard.audio_targets.shrink_to_fit();
+    guard.audio_apps.clear();
+    guard.audio_apps.shrink_to_fit();
     guard.targets_discovered = false;
 }
 
@@ -124,6 +128,12 @@ impl ScreenshareCaptureStopper for PlatformScreenshareAudioStopper {
             );
         })
     }
+
+    fn update_audio_filter(&self, filter: &ScreenshareAudioFilter) {
+        if let Some(audio) = self.audio_handle.as_ref() {
+            audio.update_filter(filter);
+        }
+    }
 }
 
 impl PlatformScreenshareProvider {
@@ -136,11 +146,17 @@ impl PlatformScreenshareProvider {
 
     async fn start_audio_capture_inner(
         &self,
+        filter_override: Option<&ScreenshareAudioFilter>,
     ) -> Result<(FrameReceiver<RawAudioFrame>, ScreenshareAudioHandle), MediaError> {
         let target = self.resolve_audio_target();
+        let audio_filter = filter_override
+            .cloned()
+            .unwrap_or_else(|| lock_unpoisoned(&self.selection).audio_filter.clone())
+            .sanitized();
         let mut handle = ScreenshareAudioCapturer::start(ScreenshareAudioConfig {
             target,
             queue_capacity: DEFAULT_AUDIO_QUEUE_CAPACITY,
+            audio_filter,
             ..Default::default()
         })
         .await?;
@@ -267,7 +283,10 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
             .config
             .include_system_audio
         {
-            match self.start_audio_capture_inner().await {
+            match self
+                .start_audio_capture_inner(Some(&plan.config.audio_filter))
+                .await
+            {
                 Ok((arx, mut handle)) => {
                     let ended_rx = handle.take_ended_receiver();
                     let startup_warning = handle.startup_warning().map(str::to_owned);
@@ -314,7 +333,7 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
     }
 
     async fn start_audio_capture(&self) -> Result<CapturedScreenshareAudio, RtcError> {
-        match self.start_audio_capture_inner().await {
+        match self.start_audio_capture_inner(None).await {
             Ok((frames, mut handle)) => {
                 let ended = handle.take_ended_receiver();
                 let warning = handle.startup_warning().map(str::to_owned);
@@ -478,6 +497,7 @@ pub(super) async fn refresh_targets(
 ) {
     let cap_res = PlatformScreenCapture.list_targets().await;
     let aud_res = PlatformAppAudioCapture.list_targets().await;
+    let apps_res = enumerate_audio_apps().await;
 
     let mut guard = lock_unpoisoned(selection);
     guard.targets_discovered = true;
@@ -514,6 +534,39 @@ pub(super) async fn refresh_targets(
             .collect();
         guard.audio_targets = auds;
     }
+
+    if let Ok(apps) = apps_res {
+        ui_state.audio_apps = apps
+            .iter()
+            .map(|app| UiAudioAppEntry {
+                app_id: app.app_id.clone(),
+                display_name: app.display_name.clone(),
+                stream_count: app.stream_count,
+                binary_name: app.binary_name.clone(),
+            })
+            .collect();
+        guard.audio_apps = apps;
+    }
+}
+
+/// On-demand audio-only refresh (used by the mid-stream audio-source popover without probing screens).
+pub(super) async fn refresh_audio_apps(
+    selection: &Arc<StdMutex<CaptureSelectionState>>,
+    ui_state: &mut UiRtcState,
+) {
+    if let Ok(apps) = enumerate_audio_apps().await {
+        let mut guard = lock_unpoisoned(selection);
+        ui_state.audio_apps = apps
+            .iter()
+            .map(|app| UiAudioAppEntry {
+                app_id: app.app_id.clone(),
+                display_name: app.display_name.clone(),
+                stream_count: app.stream_count,
+                binary_name: app.binary_name.clone(),
+            })
+            .collect();
+        guard.audio_apps = apps;
+    }
 }
 
 pub(super) fn apply_selection_from_config(
@@ -523,6 +576,7 @@ pub(super) fn apply_selection_from_config(
     let mut guard = lock_unpoisoned(selection);
     guard.capture_target_id = cfg.selected_capture_target_id.clone();
     guard.audio_target_id = cfg.selected_audio_target_id.clone();
+    guard.audio_filter = super::bridge_convert::to_screenshare_audio_filter(&cfg.audio_filter);
 }
 
 pub(super) fn app_audio_target_id(target: &AppAudioTarget) -> String {

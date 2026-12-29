@@ -16,12 +16,16 @@ use crate::{
     error::MediaError,
     frame::{PixelFormat, RawVideoFrame},
     hardware::HardwareCapabilities,
+    screenshare_audio::{AudioAppEntry, ScreenshareAudioFilter},
 };
 
 /// Internal object-safe lifecycle controller held by concrete session handles.
 pub(crate) trait SessionController: Send + Sync {
     /// Must never block (safe inside `Drop`).
     fn signal_stop(&self);
+
+    /// Non-blocking live update for selective screenshare audio filtering (no-op for video/PTT).
+    fn update_audio_filter(&self, _filter: &ScreenshareAudioFilter) {}
 
     /// Synchronously signals stop and joins any worker thread (for non-async teardown / Drop outside Tokio).
     fn stop_blocking(&mut self) {
@@ -227,6 +231,8 @@ pub struct AppAudioCaptureRequest {
     pub target: AppAudioTarget,
     pub channels: AudioChannels,
     pub queue_capacity: usize,
+    #[serde(default)]
+    pub audio_filter: ScreenshareAudioFilter,
 }
 
 impl Default for AppAudioCaptureRequest {
@@ -235,6 +241,7 @@ impl Default for AppAudioCaptureRequest {
             target: AppAudioTarget::SystemLoopback,
             channels: AudioChannels::Stereo,
             queue_capacity: DEFAULT_AUDIO_QUEUE_CAPACITY,
+            audio_filter: ScreenshareAudioFilter::default(),
         }
     }
 }
@@ -303,6 +310,14 @@ impl AudioCaptureSession {
         &self.target
     }
 
+    /// Updates the active screenshare audio filter in place without stopping capture.
+    #[inline]
+    pub fn update_filter(&self, filter: &ScreenshareAudioFilter) {
+        if let Some(ctrl) = self.controller.as_ref() {
+            ctrl.update_audio_filter(filter);
+        }
+    }
+
     /// Gracefully stops the audio capture thread.
     pub async fn stop(&mut self) -> Result<(), MediaError> {
         self.receiver.take();
@@ -335,6 +350,12 @@ pub trait AppAudioCaptureSource: Send + Sync + 'static {
     fn list_targets(
         &self,
     ) -> impl Future<Output = Result<Vec<AppAudioTargetDescriptor>, MediaError>> + Send;
+
+    /// Lazily enumerates active audio-producing applications grouped by canonical app identity,
+    /// always excluding Ratrix itself and EasyEffects/virtual monitor plumbing.
+    fn enumerate_audio_apps(
+        &self,
+    ) -> impl Future<Output = Result<Vec<AudioAppEntry>, MediaError>> + Send;
 
     fn start_capture(
         &self,

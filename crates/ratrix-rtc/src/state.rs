@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ratrix_media::{HardwareCapabilities, DEFAULT_SOUNDBOARD_MASTER_VOLUME};
+use ratrix_media::{
+    HardwareCapabilities, ScreenshareAudioFilter, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -142,6 +144,7 @@ pub struct RtcState {
     pub ptt_pressed: bool,
     pub active_screenshare: Option<ResolvedScreensharePlan>,
     pub local_screenshare_audio_active: bool,
+    pub screenshare_audio_filter: ScreenshareAudioFilter,
     pub auto_watch_screenshares: bool,
     pub local_testing_mic: bool,
     pub participants: BTreeMap<String, ParticipantState>,
@@ -179,6 +182,7 @@ impl RtcState {
             ptt_pressed: false,
             active_screenshare: None,
             local_screenshare_audio_active: false,
+            screenshare_audio_filter: ScreenshareAudioFilter::default(),
             auto_watch_screenshares: true,
             local_testing_mic: false,
             participants: BTreeMap::new(),
@@ -397,8 +401,10 @@ impl RtcState {
                     );
                 }
                 match validate_screenshare_config(&cfg, &self.hardware) {
-                    Ok(plan) => {
+                    Ok(mut plan) => {
+                        plan.config.audio_filter.sanitize_in_place();
                         let restart = self.active_screenshare.is_some();
+                        self.screenshare_audio_filter = plan.config.audio_filter.clone();
                         self.active_screenshare = Some(plan.clone());
                         self.local_screenshare_audio_active = false;
                         RtcReduceOutcome::with_effect(
@@ -413,29 +419,54 @@ impl RtcState {
                 let Some(current_plan) = self.active_screenshare.as_ref() else {
                     return self.fail_validation("screenshare", "no active screenshare to update");
                 };
+                let prev_filter = current_plan.config.audio_filter.sanitized();
                 match validate_screenshare_config(&cfg, &self.hardware) {
-                    Ok(plan) => match classify_screenshare_update(current_plan, &plan) {
-                        ScreenshareUpdateKind::LiveResolutionOrFpsOnly => {
-                            let resolution = plan.config.resolution;
-                            let fps = plan.config.fps;
-                            self.active_screenshare = Some(plan);
-                            RtcReduceOutcome::with_effect(
-                                true,
-                                RtcEffect::UpdateScreenshareVideoParams { resolution, fps },
-                            )
+                    Ok(mut plan) => {
+                        plan.config.audio_filter.sanitize_in_place();
+                        match classify_screenshare_update(current_plan, &plan) {
+                            ScreenshareUpdateKind::LiveResolutionOrFpsOnly => {
+                                let resolution = plan.config.resolution;
+                                let fps = plan.config.fps;
+                                let next_filter = plan.config.audio_filter.clone();
+                                self.screenshare_audio_filter = next_filter.clone();
+                                self.active_screenshare = Some(plan);
+                                let mut effects = vec![RtcEffect::UpdateScreenshareVideoParams {
+                                    resolution,
+                                    fps,
+                                }];
+                                if next_filter != prev_filter {
+                                    effects
+                                        .push(RtcEffect::UpdateScreenshareAudioFilter(next_filter));
+                                }
+                                RtcReduceOutcome {
+                                    state_changed: true,
+                                    effects,
+                                    edge_events: Vec::new(),
+                                }
+                            }
+                            ScreenshareUpdateKind::LiveAudioFilterOnly => {
+                                let next_filter = plan.config.audio_filter.clone();
+                                self.screenshare_audio_filter = next_filter.clone();
+                                self.active_screenshare = Some(plan);
+                                RtcReduceOutcome::with_effect(
+                                    true,
+                                    RtcEffect::UpdateScreenshareAudioFilter(next_filter),
+                                )
+                            }
+                            ScreenshareUpdateKind::RequiresRestart => {
+                                self.screenshare_audio_filter = plan.config.audio_filter.clone();
+                                self.active_screenshare = Some(plan.clone());
+                                self.local_screenshare_audio_active = false;
+                                RtcReduceOutcome::with_effect(
+                                    true,
+                                    RtcEffect::StartOrUpdateScreenshare {
+                                        plan,
+                                        restart: true,
+                                    },
+                                )
+                            }
                         }
-                        ScreenshareUpdateKind::RequiresRestart => {
-                            self.active_screenshare = Some(plan.clone());
-                            self.local_screenshare_audio_active = false;
-                            RtcReduceOutcome::with_effect(
-                                true,
-                                RtcEffect::StartOrUpdateScreenshare {
-                                    plan,
-                                    restart: true,
-                                },
-                            )
-                        }
-                    },
+                    }
                     Err(err) => self.fail_validation("screenshare", err.to_string()),
                 }
             }
@@ -483,6 +514,27 @@ impl RtcState {
                         false,
                         RtcEffect::SetScreenshareAudioEnabled { enabled: true },
                     )
+                }
+            }
+            RtcCommand::UpdateScreenshareAudioFilter(filter) => {
+                let sanitized = filter.sanitized();
+                let plan_filter_differs = self
+                    .active_screenshare
+                    .as_ref()
+                    .is_some_and(|p| p.config.audio_filter != sanitized);
+                let state_differs = self.screenshare_audio_filter != sanitized;
+                if !state_differs && !plan_filter_differs {
+                    return RtcReduceOutcome::noop();
+                }
+                self.screenshare_audio_filter = sanitized.clone();
+                if let Some(plan) = self.active_screenshare.as_mut() {
+                    plan.config.audio_filter = sanitized.clone();
+                    RtcReduceOutcome::with_effect(
+                        true,
+                        RtcEffect::UpdateScreenshareAudioFilter(sanitized),
+                    )
+                } else {
+                    RtcReduceOutcome::changed()
                 }
             }
             RtcCommand::SetLocalScreensharePreviewEnabled(enabled) => {
@@ -2603,5 +2655,72 @@ mod tests {
         // Leaving the call clears all departure records.
         let _ = s.reduce_command(RtcCommand::LeaveCall);
         assert!(s.remote_departed_at_ms.is_empty());
+    }
+
+    #[test]
+    fn update_screenshare_audio_filter_stays_live_without_restarting_video() {
+        let mut state = connected_state(HardwareCapabilities {
+            encoders: vec![ratrix_media::software_fallback_encoder()],
+            ..Default::default()
+        });
+        let base_cfg = ScreenshareConfig {
+            include_system_audio: true,
+            audio_filter: ScreenshareAudioFilter::default(),
+            ..Default::default()
+        };
+        let started = state.reduce_command(RtcCommand::StartScreenshare(base_cfg.clone()));
+        assert!(matches!(
+            started.effects.as_slice(),
+            [RtcEffect::StartOrUpdateScreenshare { restart: false, .. }]
+        ));
+        state.reduce_internal_event(RtcInternalEvent::LocalScreenshareAudioState { active: true });
+
+        // 1. Direct `UpdateScreenshareAudioFilter` emits only `RtcEffect::UpdateScreenshareAudioFilter`
+        //    and sanitizes forbidden Ratrix/EasyEffects entries without touching video.
+        let incl = ScreenshareAudioFilter {
+            mode: ratrix_media::ScreenshareAudioFilterMode::IncludeApps,
+            app_ids: vec![
+                "Firefox".to_owned(),
+                "ratrix".to_owned(),
+                "easyeffects".to_owned(),
+            ],
+        };
+        let direct = state.reduce_command(RtcCommand::UpdateScreenshareAudioFilter(incl));
+        assert!(direct.state_changed);
+        assert_eq!(
+            direct.effects,
+            vec![RtcEffect::UpdateScreenshareAudioFilter(
+                ScreenshareAudioFilter::include(["firefox"])
+            )]
+        );
+        assert!(state.local_screenshare_audio_active);
+        assert_eq!(
+            state.screenshare_audio_filter,
+            ScreenshareAudioFilter::include(["firefox"])
+        );
+        assert_eq!(
+            state
+                .active_screenshare
+                .as_ref()
+                .unwrap()
+                .config
+                .audio_filter,
+            ScreenshareAudioFilter::include(["firefox"])
+        );
+
+        // 2. `UpdateScreenshare` with ONLY `audio_filter` changed emits ONLY
+        //    `RtcEffect::UpdateScreenshareAudioFilter` (never `StartOrUpdateScreenshare`).
+        let via_update = state.reduce_command(RtcCommand::UpdateScreenshare(ScreenshareConfig {
+            audio_filter: ScreenshareAudioFilter::exclude(["discord"]),
+            ..base_cfg
+        }));
+        assert!(via_update.state_changed);
+        assert_eq!(
+            via_update.effects,
+            vec![RtcEffect::UpdateScreenshareAudioFilter(
+                ScreenshareAudioFilter::exclude(["discord"])
+            )]
+        );
+        assert!(state.local_screenshare_audio_active);
     }
 }

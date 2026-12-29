@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use ratrix_media::{AudioLevel, FrameReceiver, RawVideoFrame};
+use ratrix_media::{AudioLevel, FrameReceiver, RawVideoFrame, ScreenshareAudioFilter};
 
 use crate::{
     encoder::{FrameRatePreset, ResolutionPreset, ResolvedScreensharePlan, ScreenshareConfig},
@@ -110,6 +110,9 @@ pub enum RtcCommand {
     SetScreenshareAudioEnabled {
         enabled: bool,
     },
+    /// Updates the active screenshare per-app audio filter (`ExcludeApps` / `IncludeApps`)
+    /// in place without tearing down or restarting video capture/encoding.
+    UpdateScreenshareAudioFilter(ScreenshareAudioFilter),
     /// Toggles zero-copy/zero-overhead cloning of local screenshare frames for UI preview.
     SetLocalScreensharePreviewEnabled(bool),
     /// Pauses or resumes ONLY remote screenshare video subscriptions while hidden in the tray.
@@ -364,6 +367,8 @@ pub enum RtcEffect {
     SetScreenshareAudioEnabled {
         enabled: bool,
     },
+    /// Updates the active screenshare audio capture filter in place without restarting video.
+    UpdateScreenshareAudioFilter(ScreenshareAudioFilter),
     SetLocalScreensharePreviewEnabled(bool),
     SetTrayVideoPaused(bool),
     TrimForTray,

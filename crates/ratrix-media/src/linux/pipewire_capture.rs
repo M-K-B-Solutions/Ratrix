@@ -57,6 +57,11 @@ use crate::{
     error::MediaError,
     frame::{FrameBufferRecycler, PixelFormat, RawVideoFrame},
     linux::portal::open_screencast_portal,
+    screenshare_audio::{
+        group_audio_app_entries, is_always_excluded_audio_source, is_generic_wrapper_binary,
+        is_ratrix_own_audio_label, soft_limit_sample, AudioAppEntry, RawAudioAppStream,
+        ScreenshareAudioFilter,
+    },
     traits::{
         AppAudioCaptureRequest, AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor,
         AudioCaptureSession, CaptureTargetDescriptor, CaptureTargetKind, ScreenCaptureRequest,
@@ -77,6 +82,7 @@ const PW_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum PwControl {
     Stop,
+    UpdateAudioFilter(ScreenshareAudioFilter),
 }
 
 fn send_pw_stop_once(
@@ -144,6 +150,14 @@ impl PipeWireSessionController {
 impl SessionController for PipeWireSessionController {
     fn signal_stop(&self) {
         send_pw_stop_once(&self.ctrl_tx, &self.stop_flag, &self.stop_sent);
+    }
+
+    fn update_audio_filter(&self, filter: &ScreenshareAudioFilter) {
+        if !self.stop_flag.load(Ordering::Acquire) {
+            let _ = self
+                .ctrl_tx
+                .send(PwControl::UpdateAudioFilter(filter.sanitized()));
+        }
     }
 
     fn stop_blocking(&mut self) {
@@ -475,6 +489,7 @@ fn run_video_loop(
         let mainloop = mainloop.clone();
         move |msg| match msg {
             PwControl::Stop => mainloop.quit(),
+            PwControl::UpdateAudioFilter(_) => {}
         }
     });
 
@@ -1446,6 +1461,14 @@ impl AppAudioCaptureSource for LinuxAppAudioCapture {
             .map_err(|err| MediaError::Backend(format!("PipeWire audio discovery failed: {err}")))?
     }
 
+    async fn enumerate_audio_apps(&self) -> Result<Vec<AudioAppEntry>, MediaError> {
+        tokio::task::spawn_blocking(enumerate_pipewire_audio_apps)
+            .await
+            .map_err(|err| {
+                MediaError::Backend(format!("PipeWire audio app enumeration failed: {err}"))
+            })?
+    }
+
     async fn start_capture(
         &self,
         req: AppAudioCaptureRequest,
@@ -1463,6 +1486,7 @@ impl AppAudioCaptureSource for LinuxAppAudioCapture {
 
         let target_clone = req.target.clone();
         let channels = req.channels;
+        let audio_filter = req.audio_filter.sanitized();
 
         let join_handle = thread::Builder::new()
             .name("ratrix-pw-audio".to_owned())
@@ -1470,6 +1494,7 @@ impl AppAudioCaptureSource for LinuxAppAudioCapture {
                 run_audio_loop(
                     target_clone,
                     channels,
+                    audio_filter,
                     frame_tx,
                     ended_tx,
                     ctrl_rx,
@@ -1625,6 +1650,86 @@ fn discover_pipewire_audio_targets() -> Result<Vec<AppAudioTargetDescriptor>, Me
     Ok(targets)
 }
 
+/// On-demand PipeWire `Stream/Output/Audio` enumeration returning grouped [`AudioAppEntry`] items
+/// with Ratrix itself and EasyEffects/virtual monitor plumbing unconditionally excluded.
+fn enumerate_pipewire_audio_apps() -> Result<Vec<AudioAppEntry>, MediaError> {
+    ensure_pipewire_init();
+
+    let Ok(mainloop) = MainLoopRc::new(None) else {
+        return Ok(Vec::new());
+    };
+    let Ok(context) = ContextRc::new(&mainloop, None) else {
+        return Ok(Vec::new());
+    };
+    let Ok(core) = context.connect_rc(None) else {
+        return Ok(Vec::new());
+    };
+    let Ok(registry) = core.get_registry() else {
+        return Ok(Vec::new());
+    };
+
+    let raw_streams: Rc<RefCell<Vec<RawAudioAppStream>>> = Rc::new(RefCell::new(Vec::new()));
+    let self_pid = std::process::id();
+
+    let pending = core.sync(0).ok();
+    let ml_done = mainloop.clone();
+    let _core_listener = core
+        .add_listener_local()
+        .done(move |id, seq| {
+            if Some(seq) == pending && id == pw::core::PW_ID_CORE {
+                ml_done.quit();
+            }
+        })
+        .register();
+
+    let ml_timeout = mainloop.clone();
+    let timer = mainloop.loop_().add_timer(move |_| ml_timeout.quit());
+    let _ = timer.update_timer(Some(Duration::from_millis(800)), None);
+
+    let streams_reg = Rc::clone(&raw_streams);
+    let _reg_listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            if global.type_ != ObjectType::Node {
+                return;
+            }
+            let Some(props) = global.props else {
+                return;
+            };
+            if props.get(*pw::keys::MEDIA_CLASS) != Some("Stream/Output/Audio") {
+                return;
+            }
+            let pid = props
+                .get(*pw::keys::APP_PROCESS_ID)
+                .and_then(|s| s.parse::<u32>().ok());
+            let node_name = props.get(*pw::keys::NODE_NAME).map(str::to_owned);
+            let app_name = props
+                .get(*pw::keys::APP_NAME)
+                .or_else(|| props.get(*pw::keys::NODE_DESCRIPTION))
+                .map(str::to_owned);
+            let binary_name = props.get(*pw::keys::APP_PROCESS_BINARY).map(str::to_owned);
+            streams_reg.borrow_mut().push(RawAudioAppStream {
+                pid,
+                node_name,
+                app_name,
+                binary_name,
+            });
+        })
+        .register();
+
+    mainloop.run();
+    drop(timer);
+    drop(_reg_listener);
+    drop(_core_listener);
+    drop(registry);
+    drop(core);
+    drop(context);
+    drop(mainloop);
+
+    let entries = group_audio_app_entries(&raw_streams.borrow(), self_pid);
+    Ok(entries)
+}
+
 const PW_AUDIO_READY_TIMEOUT: Duration = Duration::from_millis(750);
 
 struct AudioStreamState {
@@ -1688,44 +1793,11 @@ impl AudioLifecycleNotifier {
     }
 }
 
-/// Soft-limits an audio sample smoothly into `[-1.0, 1.0]` without hard wraparound or NaN leaks.
-#[inline]
-pub(crate) fn soft_limit_sample(sample: f32) -> f32 {
-    if !sample.is_finite() {
-        return 0.0;
-    }
-    const KNEE: f32 = 0.9;
-    let abs = sample.abs();
-    if abs <= KNEE {
-        sample
-    } else {
-        // Smooth asymptotic knee approaching ±1.0 for arbitrarily loud sums.
-        let excess = abs - KNEE;
-        let compressed = KNEE + (1.0 - KNEE) * (excess / (excess + (1.0 - KNEE)));
-        compressed.copysign(sample).clamp(-1.0, 1.0)
-    }
-}
-
 /// Returns `true` when a PipeWire node/app/binary label belongs to Ratrix itself
 /// (including native voice, playback, soundboard, voice-note, and screenshare streams).
+#[inline]
 pub(crate) fn is_ratrix_own_audio_node_name(raw: Option<&str>) -> bool {
-    let Some(s) = raw else {
-        return false;
-    };
-    let low = s.trim().to_ascii_lowercase();
-    if low.is_empty() {
-        return false;
-    }
-    low == "ratrix"
-        || low.contains("alsa_playback.ratrix")
-        || low.contains("pipewire alsa [ratrix]")
-        || low.contains("ratrix-screenshare-audio")
-        || low.contains("ratrix-app-audio-capture")
-        || low.contains("ratrix-sys-app-capture")
-        || low.contains("ratrix-voice-mic")
-        || low.contains("ratrix-voice-out")
-        || low.contains("ratrix-soundboard-out")
-        || low.contains("ratrix-voice-note-mic")
+    is_ratrix_own_audio_label(raw)
 }
 
 /// Captured identity of a selected per-app audio stream so recreated streams (new
@@ -1781,22 +1853,6 @@ fn normalize_app_binary_name(raw: Option<&str>) -> Option<String> {
     } else {
         Some(base.to_ascii_lowercase())
     }
-}
-
-fn is_generic_wrapper_binary(normalized: &str) -> bool {
-    matches!(
-        normalized,
-        "wine-preloader"
-            | "wine64-preloader"
-            | "wine"
-            | "wine64"
-            | "wineserver"
-            | "java"
-            | "javaw"
-            | "python"
-            | "python3"
-    ) || normalized.starts_with("python3.")
-        || normalized.starts_with("python2")
 }
 
 /// Returns `true` only when a PipeWire node strictly matches the originally selected application.
@@ -1894,31 +1950,7 @@ pub(crate) fn should_capture_system_audio_node(
     if media_class != Some("Stream/Output/Audio") {
         return false;
     }
-    if pid == Some(self_pid) {
-        return false;
-    }
-
-    let is_excluded_label = |raw: Option<&str>| -> bool {
-        if is_ratrix_own_audio_node_name(raw) {
-            return true;
-        }
-        let Some(s) = raw else {
-            return false;
-        };
-        let low = s.trim().to_ascii_lowercase();
-        if low.is_empty() {
-            return false;
-        }
-        // EasyEffects internal filter nodes and sink/source monitors cause double capture / loops.
-        low.starts_with("ee_soe_")
-            || low.starts_with("ee_sie_")
-            || low == "easyeffects_sink"
-            || low == "easyeffects_source"
-            || low.starts_with("easyeffects_sink.")
-            || low.starts_with("easyeffects_source.")
-    };
-
-    !(is_excluded_label(node_name) || is_excluded_label(app_name) || is_excluded_label(binary_name))
+    !is_always_excluded_audio_source(self_pid, pid, node_name, app_name, binary_name)
 }
 
 fn build_audio_stream_properties(
@@ -2136,6 +2168,7 @@ fn build_audio_enum_format_pod(dst_channels: AudioChannels) -> Result<Vec<u8>, S
 fn run_audio_loop(
     target: AppAudioTarget,
     dst_channels: AudioChannels,
+    initial_filter: ScreenshareAudioFilter,
     frame_tx: FrameSender<RawAudioFrame>,
     ended_tx: flume::Sender<Option<String>>,
     ctrl_rx: pw::channel::Receiver<PwControl>,
@@ -2178,24 +2211,27 @@ fn run_audio_loop(
         }
     };
 
-    let _ctrl_listener = ctrl_rx.attach(mainloop.loop_(), {
-        let mainloop = mainloop.clone();
-        move |msg| match msg {
-            PwControl::Stop => mainloop.quit(),
-        }
-    });
-
     if matches!(target, AppAudioTarget::SystemLoopback) {
         run_system_echo_free_audio_loop(
             mainloop.clone(),
             core.clone(),
             dst_channels,
+            initial_filter,
+            ctrl_rx,
             frame_tx,
             lifecycle,
             stop_flag,
         );
         return;
     }
+
+    let _ctrl_listener = ctrl_rx.attach(mainloop.loop_(), {
+        let mainloop = mainloop.clone();
+        move |msg| match msg {
+            PwControl::Stop => mainloop.quit(),
+            PwControl::UpdateAudioFilter(_) => {}
+        }
+    });
 
     let self_pid = std::process::id();
     let (mut current_target_id, fallback_pid, include_child_processes) = match &target {
@@ -2599,15 +2635,281 @@ const SYS_AUDIO_MIX_INTERVAL: Duration = Duration::from_millis(10);
 const SYS_AUDIO_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100; // 480 frames = 10 ms
 const SYS_AUDIO_MAX_QUEUE_FRAMES: usize = SYS_AUDIO_CHUNK_FRAMES_48K * 10; // 100 ms bounded cap per app
 
-/// Echo-free Linux `SystemLoopback` capture: observes PipeWire `Stream/Output/Audio` nodes via
-/// registry `global` / `global_remove`, skips Ratrix's own playback and EasyEffects internal filter
-/// nodes regardless of sink routing (`easyeffects_sink` vs `alsa_output.*`), attaches a lightweight
-/// per-app `TARGET_OBJECT` capture stream to each remaining app, and mixes them every 10 ms into
-/// canonical 48 kHz `f32` PCM with soft limiting.
+/// Registry metadata for an active non-Ratrix, non-EasyEffects `Stream/Output/Audio` node.
+///
+/// Retained in `known_nodes` for the lifetime of the registry object so live mid-stream
+/// `ScreenshareAudioFilter` updates can immediately attach or detach child capture streams
+/// without re-querying PipeWire or restarting video capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedAudioNode {
+    pub global_id: u32,
+    pub target_id: String,
+    pub label: String,
+    pub pid: Option<u32>,
+    pub node_name: Option<String>,
+    pub app_name: Option<String>,
+    pub binary_name: Option<String>,
+}
+
+/// Computes `(to_detach_global_ids, to_attach_nodes)` to reconcile currently attached child
+/// capture streams against `known_nodes` and the active [`ScreenshareAudioFilter`].
+///
+/// Always enforces unconditional Ratrix + EasyEffects exclusion via
+/// [`ScreenshareAudioFilter::matches_stream`].
+pub(crate) fn plan_audio_filter_reconcile(
+    known_nodes: &std::collections::HashMap<u32, ObservedAudioNode>,
+    active_child_ids: &std::collections::HashSet<u32>,
+    filter: &ScreenshareAudioFilter,
+    self_pid: u32,
+) -> (Vec<u32>, Vec<ObservedAudioNode>) {
+    let mut to_detach = Vec::new();
+    let mut to_attach = Vec::new();
+
+    for &child_id in active_child_ids {
+        let should_keep = known_nodes.get(&child_id).is_some_and(|node| {
+            filter.matches_stream(
+                self_pid,
+                node.pid,
+                node.node_name.as_deref(),
+                node.app_name.as_deref(),
+                node.binary_name.as_deref(),
+            )
+        });
+        if !should_keep {
+            to_detach.push(child_id);
+        }
+    }
+
+    for node in known_nodes.values() {
+        if active_child_ids.contains(&node.global_id) {
+            continue;
+        }
+        if filter.matches_stream(
+            self_pid,
+            node.pid,
+            node.node_name.as_deref(),
+            node.app_name.as_deref(),
+            node.binary_name.as_deref(),
+        ) {
+            to_attach.push(node.clone());
+        }
+    }
+
+    to_detach.sort_unstable();
+    to_attach.sort_by_key(|n| n.global_id);
+    (to_detach, to_attach)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_child_audio_stream(
+    node: &ObservedAudioNode,
+    core: &pw::core::CoreRc,
+    format_bytes: &[u8],
+    dst_channels: AudioChannels,
+    ch_count: usize,
+    max_queue_samples: usize,
+    children: &Rc<RefCell<std::collections::HashMap<u32, ChildAppAudioStream>>>,
+    pending_removals: &Rc<RefCell<Vec<u32>>>,
+    stop_flag: &Arc<AtomicBool>,
+) {
+    if stop_flag.load(Ordering::Acquire) || children.borrow().contains_key(&node.global_id) {
+        return;
+    }
+
+    let target = AppAudioTarget::Application {
+        id: node.target_id.clone(),
+        process_id: node.pid,
+        include_child_processes: true,
+    };
+    let (child_stream_name, child_props) = build_audio_stream_properties(&target);
+    let Ok(stream) = pw::stream::StreamRc::new(core.clone(), child_stream_name, child_props) else {
+        return;
+    };
+    let queue = Rc::new(RefCell::new(std::collections::VecDeque::with_capacity(
+        (SYS_AUDIO_MAX_QUEUE_FRAMES * 2).max(max_queue_samples) + 4096 * ch_count,
+    )));
+    let child_state = Rc::new(RefCell::new(AudioStreamState {
+        info: AudioInfoRaw::new(),
+        negotiated: false,
+        resampler: None,
+        last_rate: 0,
+    }));
+    let queue_proc = Rc::clone(&queue);
+    let global_id = node.global_id;
+    let pending_err = Rc::clone(pending_removals);
+    let stop_flag_child = Arc::clone(stop_flag);
+    let Ok(listener) = stream
+        .add_local_listener_with_user_data(child_state)
+        .state_changed(move |_, _, old, new| {
+            if stop_flag_child.load(Ordering::Acquire) {
+                return;
+            }
+            match new {
+                StreamState::Error(ref err) => {
+                    tracing::debug!(
+                        global_id,
+                        %err,
+                        "Per-app PipeWire capture stream errored; queuing removal"
+                    );
+                    if let Ok(mut pending) = pending_err.try_borrow_mut() {
+                        pending.push(global_id);
+                    }
+                }
+                StreamState::Unconnected
+                    if matches!(old, StreamState::Streaming | StreamState::Paused) =>
+                {
+                    if let Ok(mut pending) = pending_err.try_borrow_mut() {
+                        pending.push(global_id);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .param_changed(move |_, user_data, id, param| {
+            let Some(param) = param else {
+                return;
+            };
+            if id != ParamType::Format.as_raw() {
+                return;
+            }
+            let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
+                return;
+            };
+            if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
+                return;
+            }
+            let mut st = user_data.borrow_mut();
+            if st.info.parse(param).is_err() {
+                return;
+            }
+            let rate = st.info.rate().max(1);
+            if rate != CANONICAL_AUDIO_SAMPLE_RATE_HZ && rate != st.last_rate {
+                st.resampler =
+                    LinearResampler::new(dst_channels, rate, CANONICAL_AUDIO_SAMPLE_RATE_HZ).ok();
+                st.last_rate = rate;
+            } else if rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+                st.resampler = None;
+                st.last_rate = rate;
+            }
+            st.negotiated = true;
+        })
+        .process(move |stream, user_data| {
+            let mut st = user_data.borrow_mut();
+            if !st.negotiated {
+                return;
+            }
+            let src_channels = st.info.channels() as usize;
+            let src_rate = st.info.rate();
+            if src_channels == 0 || src_rate == 0 {
+                return;
+            }
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
+            let offset = data.chunk().offset() as usize;
+            let size = data.chunk().size() as usize;
+            if size == 0 {
+                return;
+            }
+            let Some(raw) = data.data() else {
+                return;
+            };
+            let Some(end) = offset.checked_add(size) else {
+                return;
+            };
+            let Some(bytes) = raw.get(offset..end) else {
+                return;
+            };
+            let Ok(samples) = decode_pipewire_audio_bytes(st.info.format(), bytes) else {
+                return;
+            };
+            let Ok(converted) = convert_interleaved_channels(&samples, src_channels, dst_channels)
+            else {
+                return;
+            };
+            let canonical = if src_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+                converted
+            } else if let Some(ref mut rs) = st.resampler {
+                match rs.process(&converted) {
+                    Ok(r) => r,
+                    Err(_) => return,
+                }
+            } else {
+                return;
+            };
+            if canonical.is_empty() {
+                return;
+            }
+            let mut q = queue_proc.borrow_mut();
+            q.extend(canonical);
+            if q.len() > max_queue_samples {
+                let excess = ((q.len() - max_queue_samples) / ch_count) * ch_count;
+                q.drain(..excess);
+            }
+        })
+        .register()
+    else {
+        return;
+    };
+
+    let Some(pod) = Pod::from_bytes(format_bytes) else {
+        drop(listener);
+        let _ = stream.set_active(false);
+        let _ = stream.disconnect();
+        drop(stream);
+        return;
+    };
+    let mut params = [pod];
+    if let Err(err) = stream.connect(
+        pw::spa::utils::Direction::Input,
+        None,
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+        &mut params,
+    ) {
+        tracing::debug!(
+            global_id,
+            target_id = %node.target_id,
+            %err,
+            "Failed connecting per-app PipeWire capture stream"
+        );
+        drop(listener);
+        let _ = stream.set_active(false);
+        let _ = stream.disconnect();
+        drop(stream);
+        return;
+    }
+    tracing::info!(
+        global_id,
+        app = %node.label,
+        target_object = %node.target_id,
+        "Attached echo-free per-app PipeWire audio capture stream"
+    );
+    children.borrow_mut().insert(
+        global_id,
+        ChildAppAudioStream {
+            _listener: listener,
+            stream,
+            queue,
+        },
+    );
+}
+
+/// Echo-free Linux `SystemLoopback` capture with live [`ScreenshareAudioFilter`] support:
+/// observes PipeWire `Stream/Output/Audio` nodes via registry `global` / `global_remove`,
+/// unconditionally skips Ratrix's own playback and EasyEffects internal filter nodes regardless of
+/// sink routing (`easyeffects_sink` vs `alsa_output.*`), dynamically attaches/detaches per-app
+/// `TARGET_OBJECT` capture streams on filter changes and app launches/exits, and mixes them every
+/// 10 ms into canonical 48 kHz `f32` PCM with soft limiting.
+#[allow(clippy::too_many_arguments)]
 fn run_system_echo_free_audio_loop(
     mainloop: MainLoopRc,
     core: pw::core::CoreRc,
     dst_channels: AudioChannels,
+    initial_filter: ScreenshareAudioFilter,
+    ctrl_rx: pw::channel::Receiver<PwControl>,
     frame_tx: FrameSender<RawAudioFrame>,
     lifecycle: Rc<RefCell<AudioLifecycleNotifier>>,
     stop_flag: Arc<AtomicBool>,
@@ -2632,6 +2934,10 @@ fn run_system_echo_free_audio_loop(
     };
     let format_bytes = Rc::new(format_bytes);
 
+    let active_filter: Rc<RefCell<ScreenshareAudioFilter>> =
+        Rc::new(RefCell::new(initial_filter.sanitized()));
+    let known_nodes: Rc<RefCell<std::collections::HashMap<u32, ObservedAudioNode>>> =
+        Rc::new(RefCell::new(std::collections::HashMap::new()));
     let children: Rc<RefCell<std::collections::HashMap<u32, ChildAppAudioStream>>> =
         Rc::new(RefCell::new(std::collections::HashMap::new()));
     let pending_removals: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2639,6 +2945,62 @@ fn run_system_echo_free_audio_loop(
     let ch_count = dst_channels.count();
     let chunk_samples = SYS_AUDIO_CHUNK_FRAMES_48K * ch_count;
     let max_queue_samples = SYS_AUDIO_MAX_QUEUE_FRAMES * ch_count;
+
+    // Live control listener handling both graceful stop and mid-stream filter updates.
+    let _ctrl_listener = ctrl_rx.attach(mainloop.loop_(), {
+        let mainloop = mainloop.clone();
+        let active_filter = Rc::clone(&active_filter);
+        let known_nodes = Rc::clone(&known_nodes);
+        let children = Rc::clone(&children);
+        let pending_removals = Rc::clone(&pending_removals);
+        let core_ctrl = core.clone();
+        let fmt_ctrl = Rc::clone(&format_bytes);
+        let stop_flag_ctrl = Arc::clone(&stop_flag);
+        move |msg| match msg {
+            PwControl::Stop => mainloop.quit(),
+            PwControl::UpdateAudioFilter(next_filter) => {
+                if stop_flag_ctrl.load(Ordering::Acquire) {
+                    return;
+                }
+                let sanitized = next_filter.sanitized();
+                tracing::info!(
+                    mode = ?sanitized.mode,
+                    app_count = sanitized.app_ids.len(),
+                    "Applying live mid-stream PipeWire screenshare audio filter update"
+                );
+                *active_filter.borrow_mut() = sanitized.clone();
+                let active_ids: std::collections::HashSet<u32> =
+                    children.borrow().keys().copied().collect();
+                let (to_detach, to_attach) = plan_audio_filter_reconcile(
+                    &known_nodes.borrow(),
+                    &active_ids,
+                    &sanitized,
+                    self_pid,
+                );
+                if !to_detach.is_empty() {
+                    pending_removals.borrow_mut().extend(to_detach);
+                    teardown_pending_children(
+                        &children,
+                        &pending_removals,
+                        ChildAppAudioStream::shutdown,
+                    );
+                }
+                for node in &to_attach {
+                    attach_child_audio_stream(
+                        node,
+                        &core_ctrl,
+                        &fmt_ctrl,
+                        dst_channels,
+                        ch_count,
+                        max_queue_samples,
+                        &children,
+                        &pending_removals,
+                        &stop_flag_ctrl,
+                    );
+                }
+            }
+        }
+    });
 
     // Resolve `ready_tx` promptly on first core.sync (or 750 ms fallback) without false-failing
     // when no apps are currently playing audio.
@@ -2672,6 +3034,9 @@ fn run_system_echo_free_audio_loop(
         })
         .register();
 
+    let known_add = Rc::clone(&known_nodes);
+    let known_remove = Rc::clone(&known_nodes);
+    let filter_add = Rc::clone(&active_filter);
     let children_add = Rc::clone(&children);
     let pending_for_state = Rc::clone(&pending_removals);
     let pending_for_remove = Rc::clone(&pending_removals);
@@ -2705,9 +3070,6 @@ fn run_system_echo_free_audio_loop(
             ) {
                 return;
             }
-            if children_add.borrow().contains_key(&global.id) {
-                return;
-            }
 
             let target_id = props
                 .get(*pw::keys::OBJECT_SERIAL)
@@ -2715,186 +3077,44 @@ fn run_system_echo_free_audio_loop(
                 .map(str::to_owned)
                 .unwrap_or_else(|| global.id.to_string());
             let label = app_name.or(node_name).unwrap_or("app").to_owned();
-            let target = AppAudioTarget::Application {
-                id: target_id.clone(),
-                process_id: pid,
-                include_child_processes: true,
+            let observed = ObservedAudioNode {
+                global_id: global.id,
+                target_id,
+                label,
+                pid,
+                node_name: node_name.map(str::to_owned),
+                app_name: app_name.map(str::to_owned),
+                binary_name: binary_name.map(str::to_owned),
             };
-            let (child_stream_name, child_props) = build_audio_stream_properties(&target);
-            let Ok(stream) =
-                pw::stream::StreamRc::new(core_for_child.clone(), child_stream_name, child_props)
-            else {
-                return;
-            };
-            let queue = Rc::new(RefCell::new(std::collections::VecDeque::with_capacity(
-                (SYS_AUDIO_MAX_QUEUE_FRAMES * 2).max(max_queue_samples) + 4096 * ch_count,
-            )));
-            let child_state = Rc::new(RefCell::new(AudioStreamState {
-                info: AudioInfoRaw::new(),
-                negotiated: false,
-                resampler: None,
-                last_rate: 0,
-            }));
-            let queue_proc = Rc::clone(&queue);
-            let global_id = global.id;
-            let pending_err = Rc::clone(&pending_for_state);
-            let stop_flag_child = Arc::clone(&stop_flag_state);
-            let Ok(listener) = stream
-                .add_local_listener_with_user_data(child_state)
-                .state_changed(move |_, _, old, new| {
-                    if stop_flag_child.load(Ordering::Acquire) {
-                        return;
-                    }
-                    match new {
-                        StreamState::Error(ref err) => {
-                            tracing::debug!(
-                                global_id,
-                                %err,
-                                "Per-app PipeWire capture stream errored; queuing removal"
-                            );
-                            if let Ok(mut pending) = pending_err.try_borrow_mut() {
-                                pending.push(global_id);
-                            }
-                        }
-                        StreamState::Unconnected
-                            if matches!(old, StreamState::Streaming | StreamState::Paused) =>
-                        {
-                            if let Ok(mut pending) = pending_err.try_borrow_mut() {
-                                pending.push(global_id);
-                            }
-                        }
-                        _ => {}
-                    }
-                })
-                .param_changed(move |_, user_data, id, param| {
-                    let Some(param) = param else {
-                        return;
-                    };
-                    if id != ParamType::Format.as_raw() {
-                        return;
-                    }
-                    let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
-                        return;
-                    };
-                    if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
-                        return;
-                    }
-                    let mut st = user_data.borrow_mut();
-                    if st.info.parse(param).is_err() {
-                        return;
-                    }
-                    let rate = st.info.rate().max(1);
-                    if rate != CANONICAL_AUDIO_SAMPLE_RATE_HZ && rate != st.last_rate {
-                        st.resampler = LinearResampler::new(
-                            dst_channels,
-                            rate,
-                            CANONICAL_AUDIO_SAMPLE_RATE_HZ,
-                        )
-                        .ok();
-                        st.last_rate = rate;
-                    } else if rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
-                        st.resampler = None;
-                        st.last_rate = rate;
-                    }
-                    st.negotiated = true;
-                })
-                .process(move |stream, user_data| {
-                    let mut st = user_data.borrow_mut();
-                    if !st.negotiated {
-                        return;
-                    }
-                    let src_channels = st.info.channels() as usize;
-                    let src_rate = st.info.rate();
-                    if src_channels == 0 || src_rate == 0 {
-                        return;
-                    }
-                    let Some(mut buffer) = stream.dequeue_buffer() else {
-                        return;
-                    };
-                    let Some(data) = buffer.datas_mut().first_mut() else {
-                        return;
-                    };
-                    let offset = data.chunk().offset() as usize;
-                    let size = data.chunk().size() as usize;
-                    if size == 0 {
-                        return;
-                    }
-                    let Some(raw) = data.data() else {
-                        return;
-                    };
-                    let Some(end) = offset.checked_add(size) else {
-                        return;
-                    };
-                    let Some(bytes) = raw.get(offset..end) else {
-                        return;
-                    };
-                    let Ok(samples) = decode_pipewire_audio_bytes(st.info.format(), bytes) else {
-                        return;
-                    };
-                    let Ok(converted) =
-                        convert_interleaved_channels(&samples, src_channels, dst_channels)
-                    else {
-                        return;
-                    };
-                    let canonical = if src_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
-                        converted
-                    } else if let Some(ref mut rs) = st.resampler {
-                        match rs.process(&converted) {
-                            Ok(r) => r,
-                            Err(_) => return,
-                        }
-                    } else {
-                        return;
-                    };
-                    if canonical.is_empty() {
-                        return;
-                    }
-                    let mut q = queue_proc.borrow_mut();
-                    q.extend(canonical);
-                    if q.len() > max_queue_samples {
-                        let excess = ((q.len() - max_queue_samples) / ch_count) * ch_count;
-                        q.drain(..excess);
-                    }
-                })
-                .register()
-            else {
-                return;
-            };
+            known_add.borrow_mut().insert(global.id, observed.clone());
 
-            let Some(pod) = Pod::from_bytes(&fmt_for_child) else {
-                return;
-            };
-            let mut params = [pod];
-            if let Err(err) = stream.connect(
-                pw::spa::utils::Direction::Input,
-                None,
-                StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
-                &mut params,
-            ) {
-                tracing::debug!(
-                    global_id,
-                    %target_id,
-                    %err,
-                    "Failed connecting per-app PipeWire capture stream"
-                );
+            let matches = filter_add.borrow().matches_stream(
+                self_pid,
+                observed.pid,
+                observed.node_name.as_deref(),
+                observed.app_name.as_deref(),
+                observed.binary_name.as_deref(),
+            );
+            if !matches {
                 return;
             }
-            tracing::info!(
-                global_id,
-                app = %label,
-                target_object = %target_id,
-                "Attached echo-free per-app PipeWire audio capture stream"
-            );
-            children_add.borrow_mut().insert(
-                global.id,
-                ChildAppAudioStream {
-                    _listener: listener,
-                    stream,
-                    queue,
-                },
+
+            attach_child_audio_stream(
+                &observed,
+                &core_for_child,
+                &fmt_for_child,
+                dst_channels,
+                ch_count,
+                max_queue_samples,
+                &children_add,
+                &pending_for_state,
+                &stop_flag_state,
             );
         })
         .global_remove(move |id| {
+            if let Ok(mut known) = known_remove.try_borrow_mut() {
+                known.remove(&id);
+            }
             if stop_flag_remove.load(Ordering::Acquire) {
                 return;
             }
@@ -2951,7 +3171,11 @@ fn run_system_echo_free_audio_loop(
     });
     let _ = ready_timer.update_timer(Some(PW_AUDIO_READY_TIMEOUT), None);
 
-    tracing::info!("Started echo-free PipeWire per-app SystemLoopback audio capture");
+    tracing::info!(
+        mode = ?active_filter.borrow().mode,
+        app_count = active_filter.borrow().app_ids.len(),
+        "Started echo-free PipeWire per-app SystemLoopback audio capture"
+    );
     if !stop_flag.load(Ordering::Acquire) {
         mainloop.run();
     }
@@ -2959,12 +3183,15 @@ fn run_system_echo_free_audio_loop(
     stop_flag.store(true, Ordering::Release);
     drop(ready_timer);
     drop(mix_timer);
+    drop(_ctrl_listener);
     lifecycle.borrow_mut().mark_ready_ok();
     drop(_reg_listener);
     drop(_core_listener);
     teardown_drained_children(&children, ChildAppAudioStream::shutdown);
+    known_nodes.borrow_mut().clear();
     drop(pending_removals);
     drop(children);
+    drop(known_nodes);
     drop(registry);
     drop(core);
     drop(mainloop);
@@ -3652,5 +3879,79 @@ mod tests {
         };
         drop(item);
         assert_eq!(*order.borrow(), vec!["listener", "stream"]);
+    }
+
+    #[test]
+    fn dynamic_mid_stream_filter_reconcile_handles_toggles_mode_switch_and_late_or_exiting_apps() {
+        let self_pid = 9000u32;
+        let mut known: std::collections::HashMap<u32, ObservedAudioNode> =
+            std::collections::HashMap::new();
+        let make_node = |id: u32, pid: u32, app: &str, bin: &str| ObservedAudioNode {
+            global_id: id,
+            target_id: format!("serial-{id}"),
+            label: app.to_owned(),
+            pid: Some(pid),
+            node_name: Some(app.to_owned()),
+            app_name: Some(app.to_owned()),
+            binary_name: Some(bin.to_owned()),
+        };
+
+        known.insert(10, make_node(10, 1001, "Firefox", "firefox"));
+        known.insert(11, make_node(11, 1002, "Firefox", "firefox"));
+        known.insert(20, make_node(20, 2001, "Spotify", "spotify"));
+        known.insert(30, make_node(30, 3001, "Discord", "discord"));
+        // Even if a forbidden node ever appeared in `known`, reconcile MUST refuse it.
+        known.insert(99, make_node(99, self_pid, "Ratrix", "ratrix"));
+
+        let mut active: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
+        // 1. Default ExcludeApps (empty list) attaches Firefox (both streams), Spotify, Discord — never Ratrix.
+        let default_filter = ScreenshareAudioFilter::default();
+        let (detach, attach) =
+            plan_audio_filter_reconcile(&known, &active, &default_filter, self_pid);
+        assert!(detach.is_empty());
+        let attach_ids: Vec<u32> = attach.iter().map(|n| n.global_id).collect();
+        assert_eq!(attach_ids, vec![10, 11, 20, 30]);
+        active.extend(attach_ids);
+
+        // 2. Mid-stream exclude Discord -> detaches ONLY Discord (30).
+        let excl_discord = ScreenshareAudioFilter::exclude(["discord"]);
+        let (detach, attach) =
+            plan_audio_filter_reconcile(&known, &active, &excl_discord, self_pid);
+        assert_eq!(detach, vec![30]);
+        assert!(attach.is_empty());
+        active.remove(&30);
+
+        // 3. Mid-stream mode flip to IncludeApps(["spotify", "rocket league", "ratrix"]) ->
+        //    detaches Firefox (10, 11), keeps Spotify (20), refuses Ratrix (99).
+        let incl_spotify_and_game =
+            ScreenshareAudioFilter::include(["spotify", "rocket league", "ratrix"]);
+        let (detach, attach) =
+            plan_audio_filter_reconcile(&known, &active, &incl_spotify_and_game, self_pid);
+        assert_eq!(detach, vec![10, 11]);
+        assert!(attach.is_empty());
+        for id in detach {
+            active.remove(&id);
+        }
+        assert_eq!(active, [20].into_iter().collect());
+
+        // 4. Late-starting selected app (Rocket League under wine64-preloader) appears mid-stream ->
+        //    attaches immediately!
+        known.insert(40, make_node(40, 4001, "Rocket League", "wine64-preloader"));
+        let (detach, attach) =
+            plan_audio_filter_reconcile(&known, &active, &incl_spotify_and_game, self_pid);
+        assert!(detach.is_empty());
+        assert_eq!(
+            attach.iter().map(|n| n.global_id).collect::<Vec<_>>(),
+            vec![40]
+        );
+        active.insert(40);
+
+        // 5. Exiting app (Spotify removed from registry) -> detaches cleanly.
+        known.remove(&20);
+        let (detach, attach) =
+            plan_audio_filter_reconcile(&known, &active, &incl_spotify_and_game, self_pid);
+        assert_eq!(detach, vec![20]);
+        assert!(attach.is_empty());
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use ratrix_media::{
     sanitize_cue_sounds_volume, EncoderBackend, EncoderCapability, GpuClass, GpuInfo, GpuVendor,
-    HardwareCapabilities, VideoCodec,
+    HardwareCapabilities, ScreenshareAudioFilter, ScreenshareAudioFilterMode, VideoCodec,
 };
 use ratrix_rtc::{
     validate_mic_input_gain, CallConnectionState, CallE2eeStatus, CallTelemetry, FrameRatePreset,
@@ -17,7 +17,8 @@ use ratrix_ui::{
     UiCallTelemetry, UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset, UiGpuClass,
     UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities, UiParticipantAudio,
     UiParticipantState, UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState,
-    UiScreenshareConfig, UiVideoCodec, UiVoiceInputMode, UiVoiceProfile,
+    UiScreenshareAudioFilter, UiScreenshareAudioFilterMode, UiScreenshareConfig, UiVideoCodec,
+    UiVoiceInputMode, UiVoiceProfile,
 };
 
 use crate::prefs::PersistedRtcPrefs;
@@ -54,6 +55,7 @@ pub(super) fn merge_core_rtc_state(
         .as_ref()
         .map(from_resolved_screenshare_plan);
     ui.local_screenshare_audio_active = core.local_screenshare_audio_active;
+    ui.screenshare_audio_filter = from_screenshare_audio_filter(&core.screenshare_audio_filter);
     ui.local_testing_mic = core.local_testing_mic;
     ui.participants = core
         .participants
@@ -264,6 +266,28 @@ pub fn to_voice_input_mode(m: UiVoiceInputMode) -> VoiceInputMode {
     }
 }
 
+pub fn from_screenshare_audio_filter(f: &ScreenshareAudioFilter) -> UiScreenshareAudioFilter {
+    let clean = f.sanitized();
+    UiScreenshareAudioFilter {
+        mode: match clean.mode {
+            ScreenshareAudioFilterMode::ExcludeApps => UiScreenshareAudioFilterMode::ExcludeApps,
+            ScreenshareAudioFilterMode::IncludeApps => UiScreenshareAudioFilterMode::IncludeApps,
+        },
+        app_ids: clean.app_ids,
+    }
+}
+
+pub fn to_screenshare_audio_filter(f: &UiScreenshareAudioFilter) -> ScreenshareAudioFilter {
+    ScreenshareAudioFilter {
+        mode: match f.mode {
+            UiScreenshareAudioFilterMode::ExcludeApps => ScreenshareAudioFilterMode::ExcludeApps,
+            UiScreenshareAudioFilterMode::IncludeApps => ScreenshareAudioFilterMode::IncludeApps,
+        },
+        app_ids: f.app_ids.clone(),
+    }
+    .sanitized()
+}
+
 pub fn to_screenshare_config(cfg: &UiScreenshareConfig) -> ScreenshareConfig {
     ScreenshareConfig {
         codec: to_video_codec(cfg.codec),
@@ -284,6 +308,7 @@ pub fn to_screenshare_config(cfg: &UiScreenshareConfig) -> ScreenshareConfig {
         include_system_audio: cfg.include_system_audio,
         capture_source_id: cfg.selected_capture_target_id.clone(),
         audio_source_id: cfg.selected_audio_target_id.clone(),
+        audio_filter: to_screenshare_audio_filter(&cfg.audio_filter),
         preserve_resolution: cfg.preserve_resolution,
     }
 }
@@ -309,6 +334,7 @@ fn from_resolved_screenshare_plan(plan: &ResolvedScreensharePlan) -> UiResolvedS
             include_system_audio: plan.config.include_system_audio,
             selected_capture_target_id: plan.config.capture_source_id.clone(),
             selected_audio_target_id: plan.config.audio_source_id.clone(),
+            audio_filter: from_screenshare_audio_filter(&plan.config.audio_filter),
             preserve_resolution: plan.config.preserve_resolution,
         },
         selected_encoder_backend: from_encoder_backend(plan.selected_encoder.backend),

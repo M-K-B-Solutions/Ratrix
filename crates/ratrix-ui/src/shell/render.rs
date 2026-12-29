@@ -48,6 +48,7 @@ use crate::{
         call_stage::{
             clear_room_call_participants_cache, render_call_stage,
             render_local_preview_context_menu, render_remote_stream_context_menu,
+            render_screenshare_audio_filter_popover,
         },
         encoder_rack::render_encoder_rack_overlay,
         login_view::render_login_screen,
@@ -194,6 +195,9 @@ impl Render for RatrixShell {
         };
         let encoder_rack_overlay =
             (is_logged_in && self.encoder_rack_open).then(|| render_encoder_rack_overlay(self, cx));
+        let screenshare_audio_popover_overlay = is_logged_in
+            .then(|| render_screenshare_audio_filter_popover(self, cx))
+            .flatten();
         let user_profile_overlay = self
             .user_profile_target
             .clone()
@@ -1427,6 +1431,8 @@ impl Render for RatrixShell {
             })
             // Floating Encoder Rack / Audio Mixer / Soundboard overlay
             .children(encoder_rack_overlay)
+            // Compact live mid-stream Screenshare Audio Sources popover
+            .children(screenshare_audio_popover_overlay)
             // Optional sharp Neo-Brutalist modal overlay
             .children(modal_overlay)
             // Optional compact monochrome User Profile Card overlay

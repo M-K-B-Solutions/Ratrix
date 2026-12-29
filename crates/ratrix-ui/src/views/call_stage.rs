@@ -30,7 +30,7 @@ use crate::{
     },
     timeline_state::derive_monogram_initials,
     views::{
-        encoder_rack::EncoderRackTab,
+        encoder_rack::{render_audio_app_filter_selector, EncoderRackTab},
         participant_mixer::{
             can_open_participant_mixer, format_remote_screenshare_audio_badge,
             format_remote_voice_override_badge, remote_participants_for_mixer,
@@ -224,6 +224,26 @@ pub fn build_toggle_screenshare_audio_command(rtc: &UiRtcState) -> Option<RtcVie
     Some(RtcViewCommand::SetScreenshareAudioEnabled {
         enabled: !rtc.local_screenshare_audio_active,
     })
+}
+
+/// Builds the live mid-stream per-app audio filter update command when local screenshare is active.
+#[inline]
+pub fn build_mid_stream_audio_filter_command(
+    rtc: &UiRtcState,
+    filter: &crate::rtc_bridge::UiScreenshareAudioFilter,
+) -> Option<RtcViewCommand> {
+    rtc.active_screenshare.as_ref()?;
+    Some(RtcViewCommand::UpdateScreenshareAudioFilter(
+        filter.sanitized(),
+    ))
+}
+
+/// Compact CallStage button label summarizing the active per-app screenshare audio filter.
+#[inline]
+pub fn share_audio_sources_button_label(
+    filter: &crate::rtc_bridge::UiScreenshareAudioFilter,
+) -> String {
+    format!("[APPS: {}]", filter.short_summary())
 }
 
 /// Returns `true` when the local screenshare preview/header should display `[AUDIO]`.
@@ -3274,6 +3294,20 @@ pub fn render_call_stage(
                             this.toggle_local_screenshare_audio();
                         })),
                     )
+                    .when(rtc.local_screenshare_audio_active, |row| {
+                        row.child(
+                            mono_toggle_button(
+                                "stage-share-audio-apps-btn",
+                                SharedString::from(share_audio_sources_button_label(
+                                    &rtc.screenshare_audio_filter,
+                                )),
+                                shell.screenshare_audio_popover_open,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_screenshare_audio_popover(cx);
+                            })),
+                        )
+                    })
                 })
                 .child(
                     mono_toggle_button("stage-encoder-rack-btn", "Screenshare", rack_enc_active)
@@ -3424,6 +3458,91 @@ pub fn render_call_stage(
         // 3. Bottom Call Control Strip (`44px` min-height wrapping single/multi-row Swiss control bar)
         .child(bottom_control_bar)
         .into_any_element()
+}
+
+/// Renders the compact mid-stream per-app audio-source popover accessible from `CallStage`
+/// active screenshare controls. Toggling apps or switching modes dispatches
+/// `UpdateScreenshareAudioFilter` immediately without restarting video.
+pub fn render_screenshare_audio_filter_popover(
+    shell: &RatrixShell,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    if !shell.screenshare_audio_popover_open {
+        return None;
+    }
+    let rtc = shell.rtc_state();
+    rtc.active_screenshare.as_ref()?;
+
+    let selector = render_audio_app_filter_selector(
+        "stage-aud-popover",
+        &shell.encoder_rack_form.audio_filter_picker.filter,
+        &rtc.audio_apps,
+        RtcViewCommand::RefreshAudioApps,
+        cx,
+    );
+
+    Some(
+        div()
+            .id("screenshare-audio-popover-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(crate::style::modal_scrim_bg())
+            .flex()
+            .items_end()
+            .justify_center()
+            .pb(px(56.0))
+            .px(px(spacing::SPACE_4))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_screenshare_audio_popover(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("screenshare-audio-popover-panel")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .w(px(440.0))
+                    .max_w_full()
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(spacing::SPACE_3))
+                            .py(px(spacing::SPACE_2))
+                            .bg(mono_rgb(palette::BG_BASE))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .child("SCREENSHARE AUDIO SOURCES (LIVE)"),
+                            )
+                            .child(
+                                mono_ghost_button("stage-aud-popover-close", "Close").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.close_screenshare_audio_popover(cx);
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(div().p(px(spacing::SPACE_3)).child(selector)),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Renders the root-level right-click monochrome context menu over the active remote screenshare.
@@ -4765,5 +4884,68 @@ mod tests {
         assert!(cached_rejoined
             .iter()
             .any(|b| b.user_id.as_deref() == Some("@bob:hs") && b.is_sfu_connected));
+    }
+
+    #[test]
+    fn mid_stream_audio_filter_popover_labels_and_command_generation() {
+        use crate::rtc_bridge::{
+            RtcViewCommand, UiEncoderBackend, UiResolvedScreensharePlan, UiScreenshareAudioFilter,
+            UiScreenshareAudioFilterMode,
+        };
+        use crate::views::call_stage::{
+            build_mid_stream_audio_filter_command, share_audio_sources_button_label,
+        };
+
+        // Inactive share yields None (no live filter command emitted when not sharing).
+        let mut rtc = UiRtcState::default();
+        let excl = UiScreenshareAudioFilter {
+            mode: UiScreenshareAudioFilterMode::ExcludeApps,
+            app_ids: vec!["discord".to_owned(), "ratrix".to_owned()],
+        };
+        assert_eq!(build_mid_stream_audio_filter_command(&rtc, &excl), None);
+        assert_eq!(
+            share_audio_sources_button_label(&UiScreenshareAudioFilter::default()),
+            "[APPS: ALL APPS]"
+        );
+
+        // Active share emits sanitized UpdateScreenshareAudioFilter without touching video.
+        rtc.active_screenshare = Some(UiResolvedScreensharePlan {
+            config: UiScreenshareConfig::default(),
+            selected_encoder_backend: UiEncoderBackend::Software,
+            selected_encoder_name: "Software".to_owned(),
+            fallback_reason: None,
+        });
+        rtc.local_screenshare_audio_active = true;
+
+        let cmd = build_mid_stream_audio_filter_command(&rtc, &excl).expect("command emitted");
+        assert_eq!(
+            cmd,
+            RtcViewCommand::UpdateScreenshareAudioFilter(UiScreenshareAudioFilter {
+                mode: UiScreenshareAudioFilterMode::ExcludeApps,
+                app_ids: vec!["discord".to_owned()],
+            })
+        );
+        assert_eq!(
+            share_audio_sources_button_label(&excl.sanitized()),
+            "[APPS: ALL -1]"
+        );
+
+        let incl = UiScreenshareAudioFilter {
+            mode: UiScreenshareAudioFilterMode::IncludeApps,
+            app_ids: vec!["Firefox".to_owned(), "Spotify".to_owned()],
+        };
+        assert_eq!(
+            share_audio_sources_button_label(&incl.sanitized()),
+            "[APPS: ONLY 2]"
+        );
+        assert_eq!(
+            build_mid_stream_audio_filter_command(&rtc, &incl),
+            Some(RtcViewCommand::UpdateScreenshareAudioFilter(
+                UiScreenshareAudioFilter {
+                    mode: UiScreenshareAudioFilterMode::IncludeApps,
+                    app_ids: vec!["firefox".to_owned(), "spotify".to_owned()],
+                }
+            ))
+        );
     }
 }

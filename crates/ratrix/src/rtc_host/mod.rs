@@ -60,9 +60,9 @@ use audio_and_ptt::{
 use capture_host::{
     apply_selection_from_config, clear_discovered_targets, clear_portal_restore_token,
     clear_synthetic_capture, ensure_runtime_encoders_reconciled, needs_lazy_target_discovery,
-    refresh_targets, set_synthetic_capture, view_command_needs_runtime_encoders,
-    CaptureSelectionState, LazyRuntimeEncoders, PlatformScreenshareProvider,
-    RuntimeEncoderReconcileCtx,
+    refresh_audio_apps, refresh_targets, set_synthetic_capture,
+    view_command_needs_runtime_encoders, CaptureSelectionState, LazyRuntimeEncoders,
+    PlatformScreenshareProvider, RuntimeEncoderReconcileCtx,
 };
 use soundboard::{
     spawn_soundboard_open, DecodedClipLru, DecodedPlayJob, LazySoundboardSlot,
@@ -83,9 +83,9 @@ use video_preview::{convert_local_preview_frame_with_pool, LOCAL_PREVIEW_POOL_MA
 
 use bridge_convert::merge_core_rtc_state;
 pub use bridge_convert::{
-    from_call_telemetry, from_graphics_prefs, from_hardware_caps, from_voice_input_mode,
-    from_voice_profile, to_encoder_backend, to_screenshare_config, to_voice_input_mode,
-    to_voice_profile,
+    from_call_telemetry, from_graphics_prefs, from_hardware_caps, from_screenshare_audio_filter,
+    from_voice_input_mode, from_voice_profile, to_encoder_backend, to_screenshare_audio_filter,
+    to_screenshare_config, to_voice_input_mode, to_voice_profile,
 };
 #[allow(unused_imports)]
 pub use bridge_convert::{
@@ -224,6 +224,7 @@ pub fn start_rtc_host(
         selected_audio_output: prefs.selected_audio_output.clone(),
         noise_suppression_enabled: prefs.noise_suppression_enabled,
         auto_watch_screenshares: prefs.auto_watch_screenshares,
+        screenshare_audio_filter: from_screenshare_audio_filter(&prefs.screenshare_audio_filter),
         mic_input_gain: validate_mic_input_gain(prefs.mic_input_gain),
         soundboard_master_volume: validate_soundboard_volume(prefs.soundboard_master_volume)
             .unwrap_or(DEFAULT_SOUNDBOARD_MASTER_VOLUME),
@@ -282,7 +283,10 @@ async fn run_rtc_host_loop(
     ringtone_settings_tx: tokio::sync::watch::Sender<(f32, bool)>,
 ) {
     let (rtc_bridge, rtc_endpoints) = create_rtc_bridge();
-    let selection = Arc::new(StdMutex::new(CaptureSelectionState::default()));
+    let selection = Arc::new(StdMutex::new(CaptureSelectionState {
+        audio_filter: prefs.screenshare_audio_filter.sanitized(),
+        ..Default::default()
+    }));
     let screenshare_provider = Arc::new(PlatformScreenshareProvider::new(Arc::clone(&selection)));
     let audio_selection = Arc::new(StdMutex::new(AudioDeviceSelection {
         input_device: prefs.selected_audio_input.clone(),
@@ -337,6 +341,9 @@ async fn run_rtc_host_loop(
     rtc_bridge.send(RtcCommand::SetVoiceInputMode(prefs.voice_input_mode));
     rtc_bridge.send(RtcCommand::SetAutoWatchScreenshares(
         prefs.auto_watch_screenshares,
+    ));
+    rtc_bridge.send(RtcCommand::UpdateScreenshareAudioFilter(
+        prefs.screenshare_audio_filter.sanitized(),
     ));
     rtc_bridge.send(RtcCommand::SetSoundboardMasterVolume(
         ui_state.soundboard_master_volume,
@@ -975,6 +982,10 @@ async fn run_rtc_host_loop(
                         refresh_targets(&selection, &mut ui_state).await;
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
+                    RtcViewCommand::RefreshAudioApps => {
+                        refresh_audio_apps(&selection, &mut ui_state).await;
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
                     RtcViewCommand::StartScreenshare(cfg) => {
                         if needs_lazy_target_discovery(&selection) {
                             refresh_targets(&selection, &mut ui_state).await;
@@ -983,6 +994,15 @@ async fn run_rtc_host_loop(
                         clear_portal_restore_token(&selection);
                         clear_synthetic_capture(&selection);
                         apply_selection_from_config(&selection, &cfg);
+                        let filter = to_screenshare_audio_filter(&cfg.audio_filter);
+                        if prefs.screenshare_audio_filter != filter {
+                            prefs.screenshare_audio_filter = filter.clone();
+                            ui_state.screenshare_audio_filter =
+                                from_screenshare_audio_filter(&filter);
+                            if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                                tracing::warn!(%err, "Failed persisting screenshare_audio_filter");
+                            }
+                        }
                         rtc_bridge.send(RtcCommand::StartScreenshare(to_screenshare_config(&cfg)));
                     }
                     RtcViewCommand::StartSyntheticScreenshare {
@@ -1015,6 +1035,15 @@ async fn run_rtc_host_loop(
                             == cfg.selected_capture_target_id;
                         apply_selection_from_config(&selection, &cfg);
                         lock_unpoisoned(&selection).reuse_restore_token_once = same_capture_target;
+                        let filter = to_screenshare_audio_filter(&cfg.audio_filter);
+                        if prefs.screenshare_audio_filter != filter {
+                            prefs.screenshare_audio_filter = filter.clone();
+                            ui_state.screenshare_audio_filter =
+                                from_screenshare_audio_filter(&filter);
+                            if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                                tracing::warn!(%err, "Failed persisting screenshare_audio_filter");
+                            }
+                        }
                         rtc_bridge.send(RtcCommand::UpdateScreenshare(to_screenshare_config(&cfg)));
                     }
                     RtcViewCommand::StopScreenshare => {
@@ -1029,6 +1058,22 @@ async fn run_rtc_host_loop(
                     }
                     RtcViewCommand::SetScreenshareAudioEnabled { enabled } => {
                         rtc_bridge.send(RtcCommand::SetScreenshareAudioEnabled { enabled });
+                    }
+                    RtcViewCommand::UpdateScreenshareAudioFilter(ui_filter) => {
+                        let filter = to_screenshare_audio_filter(&ui_filter);
+                        lock_unpoisoned(&selection).audio_filter = filter.clone();
+                        let ui_sanitized = from_screenshare_audio_filter(&filter);
+                        ui_state.screenshare_audio_filter = ui_sanitized;
+                        if prefs.screenshare_audio_filter != filter {
+                            prefs.screenshare_audio_filter = filter.clone();
+                            if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                                tracing::warn!(%err, "Failed persisting screenshare_audio_filter");
+                            }
+                        }
+                        rtc_bridge.send(RtcCommand::UpdateScreenshareAudioFilter(filter));
+                        let _ = endpoints
+                            .evt_tx
+                            .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::SetLocalScreensharePreviewEnabled(enabled) => {
                         local_preview_enabled.store(enabled, Ordering::Release);

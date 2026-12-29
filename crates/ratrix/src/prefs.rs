@@ -10,8 +10,9 @@ use std::{
 
 use ratrix_core::{sanitize_room_drafts, RoomDraft, SelectableUserStatus};
 use ratrix_media::{
-    sanitize_cue_sounds_volume, EncoderBackend, GpuClass, HardwareCapabilities, VideoCodec,
-    DEFAULT_CUE_SOUNDS_VOLUME, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
+    sanitize_cue_sounds_volume, EncoderBackend, GpuClass, HardwareCapabilities,
+    ScreenshareAudioFilter, VideoCodec, DEFAULT_CUE_SOUNDS_VOLUME,
+    DEFAULT_SOUNDBOARD_MASTER_VOLUME,
 };
 use ratrix_rtc::{
     canonical_participant_volume_key, sanitize_participant_gain, AudioTrackRole,
@@ -185,6 +186,9 @@ pub struct PersistedRtcPrefs {
     pub mic_input_gain: f32,
     #[serde(default = "default_auto_watch_screenshares")]
     pub auto_watch_screenshares: bool,
+    /// Last-used per-app screenshare audio filter (`ExcludeApps` / `IncludeApps`).
+    #[serde(default)]
+    pub screenshare_audio_filter: ScreenshareAudioFilter,
     #[serde(default = "default_cue_sounds_volume")]
     pub cue_sounds_volume: f32,
     #[serde(default = "default_true")]
@@ -227,6 +231,7 @@ impl Default for PersistedRtcPrefs {
             noise_suppression_default_on_migrated: true,
             mic_input_gain: ratrix_rtc::DEFAULT_MIC_INPUT_GAIN,
             auto_watch_screenshares: true,
+            screenshare_audio_filter: ScreenshareAudioFilter::default(),
             cue_sounds_volume: DEFAULT_CUE_SOUNDS_VOLUME,
             cue_join_leave_enabled: true,
             cue_mute_deafen_enabled: true,
@@ -465,6 +470,7 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
             prefs.sanitize_room_drafts();
             prefs.sanitize_mic_input_gain();
             prefs.sanitize_cue_sounds_volume();
+            prefs.screenshare_audio_filter.sanitize_in_place();
             prefs.reconcile_voice_auto_sensitivity();
             let migrated_tray = prefs.migrate_minimize_to_tray_default();
             let migrated_ns = prefs.migrate_noise_suppression_default();
@@ -784,6 +790,7 @@ mod tests {
             noise_suppression_default_on_migrated: true,
             mic_input_gain: 1.5,
             auto_watch_screenshares: false,
+            screenshare_audio_filter: ScreenshareAudioFilter::include(["firefox"]),
             cue_sounds_volume: 0.45,
             cue_join_leave_enabled: false,
             cue_mute_deafen_enabled: false,
@@ -1160,6 +1167,7 @@ mod tests {
             noise_suppression_default_on_migrated: true,
             mic_input_gain: ratrix_rtc::DEFAULT_MIC_INPUT_GAIN,
             auto_watch_screenshares: true,
+            screenshare_audio_filter: ScreenshareAudioFilter::default(),
             cue_sounds_volume: 0.25,
             cue_join_leave_enabled: false,
             cue_mute_deafen_enabled: false,
@@ -1433,5 +1441,34 @@ mod tests {
             let reloaded = load_rtc_prefs(dir.path());
             assert_eq!(reloaded.last_user_status, status);
         }
+    }
+
+    #[test]
+    fn screenshare_audio_filter_prefs_default_sanitize_and_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Missing field in legacy prefs defaults to ExcludeApps with empty exclusion list.
+        fs::write(rtc_prefs_path(dir.path()), "{}").expect("write legacy");
+        let loaded = load_rtc_prefs(dir.path());
+        assert_eq!(
+            loaded.screenshare_audio_filter,
+            ScreenshareAudioFilter::default()
+        );
+
+        let mut prefs = loaded;
+        prefs.screenshare_audio_filter = ScreenshareAudioFilter {
+            mode: ratrix_media::ScreenshareAudioFilterMode::IncludeApps,
+            app_ids: vec![
+                "Firefox".to_owned(),
+                "ratrix".to_owned(),
+                "easyeffects".to_owned(),
+                "Spotify.exe".to_owned(),
+            ],
+        };
+        save_rtc_prefs(dir.path(), &prefs).expect("save filter");
+        let reloaded = load_rtc_prefs(dir.path());
+        assert_eq!(
+            reloaded.screenshare_audio_filter,
+            ScreenshareAudioFilter::include(["firefox", "spotify"])
+        );
     }
 }

@@ -1,7 +1,8 @@
 //! Granular screenshare video presets, bitrate validation, and `HardwareProbe` encoder filtering.
 
 use ratrix_media::{
-    software_fallback_encoder, EncoderBackend, EncoderCapability, HardwareCapabilities, VideoCodec,
+    software_fallback_encoder, EncoderBackend, EncoderCapability, HardwareCapabilities,
+    ScreenshareAudioFilter, VideoCodec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +151,10 @@ pub struct ScreenshareConfig {
     pub capture_source_id: Option<String>,
     #[serde(default)]
     pub audio_source_id: Option<String>,
+    /// Per-app selective screenshare audio filter (`ExcludeApps` / `IncludeApps`), live-updatable
+    /// mid-stream without restarting video capture or encoding.
+    #[serde(default)]
+    pub audio_filter: ScreenshareAudioFilter,
     /// When `true` (used by opt-in synthetic performance benchmarks), instructs WebRTC to
     /// preserve both resolution and framerate (`MaintainFramerateAndResolution`) instead of
     /// scaling resolution down under transient BWE ramp-up or bandwidth-limitation probes.
@@ -169,6 +174,7 @@ impl Default for ScreenshareConfig {
             include_system_audio: true,
             capture_source_id: None,
             audio_source_id: None,
+            audio_filter: ScreenshareAudioFilter::default(),
             preserve_resolution: false,
         }
     }
@@ -185,16 +191,20 @@ pub struct ResolvedScreensharePlan {
 /// Classification of how an in-flight `UpdateScreenshare` plan change must be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenshareUpdateKind {
-    /// Only resolution and/or FPS changed (or no parameters changed): update the live
-    /// `ratrix-screen-encode` worker in place without tearing down OS capture or republishing.
+    /// Only resolution, FPS, and/or per-app audio filter changed (or no parameters changed):
+    /// update the live `ratrix-screen-encode` worker and/or live audio filter in place without
+    /// tearing down OS capture or republishing video.
     LiveResolutionOrFpsOnly,
+    /// Only the per-app `audio_filter` changed (resolution and FPS unchanged): update the active
+    /// audio capture filter in place without touching video capture, encoder, or track.
+    LiveAudioFilterOnly,
     /// Codec, encoder backend, bitrate, capture/audio source, `include_system_audio`, or
     /// simulcast changed: requires full capture + LiveKit track restart/republish.
     RequiresRestart,
 }
 
 /// Determines whether transitioning from `current` to `next` can update the live encode worker
-/// in place (resolution/FPS only) or requires tearing down and republishing the screenshare.
+/// and/or live audio filter in place or requires tearing down and republishing the screenshare.
 pub fn classify_screenshare_update(
     current: &ResolvedScreensharePlan,
     next: &ResolvedScreensharePlan,
@@ -219,7 +229,13 @@ pub fn classify_screenshare_update(
         && same_simulcast
         && same_preserve_resolution
     {
-        ScreenshareUpdateKind::LiveResolutionOrFpsOnly
+        let same_video_dims = cur.resolution == nxt.resolution && cur.fps == nxt.fps;
+        let same_audio_filter = cur.audio_filter.sanitized() == nxt.audio_filter.sanitized();
+        if same_video_dims && !same_audio_filter {
+            ScreenshareUpdateKind::LiveAudioFilterOnly
+        } else {
+            ScreenshareUpdateKind::LiveResolutionOrFpsOnly
+        }
     } else {
         ScreenshareUpdateKind::RequiresRestart
     }
@@ -830,9 +846,38 @@ mod tests {
             include_system_audio: true,
             capture_source_id: Some("monitor-1".to_owned()),
             audio_source_id: Some("system-loopback".to_owned()),
+            audio_filter: ScreenshareAudioFilter::default(),
             preserve_resolution: false,
         };
         let base = validate_screenshare_config(&base_cfg, &caps).expect("base plan");
+
+        // Audio filter changes MUST stay live-only and never trigger a video restart.
+        let filter_only = validate_screenshare_config(
+            &ScreenshareConfig {
+                audio_filter: ScreenshareAudioFilter::include(["firefox", "spotify"]),
+                ..base_cfg.clone()
+            },
+            &caps,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_screenshare_update(&base, &filter_only),
+            ScreenshareUpdateKind::LiveAudioFilterOnly
+        );
+
+        let res_and_filter = validate_screenshare_config(
+            &ScreenshareConfig {
+                resolution: ResolutionPreset::P720,
+                audio_filter: ScreenshareAudioFilter::exclude(["discord"]),
+                ..base_cfg.clone()
+            },
+            &caps,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_screenshare_update(&base, &res_and_filter),
+            ScreenshareUpdateKind::LiveResolutionOrFpsOnly
+        );
 
         // Resolution-only, FPS-only, and combined resolution+FPS updates stay live in place.
         let res_only = validate_screenshare_config(

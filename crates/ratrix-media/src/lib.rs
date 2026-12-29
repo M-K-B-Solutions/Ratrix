@@ -63,13 +63,17 @@ pub use hardware::{
     GpuVendor, HardwareCapabilities, ResolvedAudioDevice, VideoCodec,
 };
 pub use screenshare_audio::{
-    f32_to_i16_stereo_clamped, f32_to_i16_with_gain_into, validate_screenshare_audio_gain,
-    BoundedPcmRingBuffer, ScreenshareAudioCapturer, ScreenshareAudioConfig, ScreenshareAudioHandle,
-    ScreenshareAudioNormalizer, ScreenshareAudioPcmFrame, DEFAULT_PCM_RING_CAPACITY_SAMPLES,
-    DEFAULT_SCREENSHARE_AUDIO_GAIN, MAX_SCREENSHARE_AUDIO_GAIN, MIN_SCREENSHARE_AUDIO_GAIN,
-    SCREENSHARE_AUDIO_CHANNELS, SCREENSHARE_AUDIO_FRAME_SAMPLES,
-    SCREENSHARE_AUDIO_FRAME_SAMPLES_PER_CHANNEL, SCREENSHARE_AUDIO_NODE_NAME,
-    SCREENSHARE_AUDIO_SAMPLE_RATE_HZ,
+    canonicalize_audio_app_id, derive_audio_app_identity, enumerate_audio_apps,
+    f32_to_i16_stereo_clamped, f32_to_i16_with_gain_into, group_audio_app_entries,
+    is_always_excluded_audio_label, is_always_excluded_audio_source, is_generic_wrapper_binary,
+    is_ratrix_own_audio_label, mix_f32_sources_soft_limited, soft_limit_sample,
+    validate_screenshare_audio_gain, AudioAppEntry, BoundedPcmRingBuffer, RawAudioAppStream,
+    ScreenshareAudioCapturer, ScreenshareAudioConfig, ScreenshareAudioFilter,
+    ScreenshareAudioFilterMode, ScreenshareAudioHandle, ScreenshareAudioNormalizer,
+    ScreenshareAudioPcmFrame, DEFAULT_PCM_RING_CAPACITY_SAMPLES, DEFAULT_SCREENSHARE_AUDIO_GAIN,
+    MAX_SCREENSHARE_AUDIO_GAIN, MIN_SCREENSHARE_AUDIO_GAIN, SCREENSHARE_AUDIO_CHANNELS,
+    SCREENSHARE_AUDIO_FRAME_SAMPLES, SCREENSHARE_AUDIO_FRAME_SAMPLES_PER_CHANNEL,
+    SCREENSHARE_AUDIO_NODE_NAME, SCREENSHARE_AUDIO_SAMPLE_RATE_HZ,
 };
 pub use soundboard_decode::{
     decode_chat_audio_attachment, decode_soundboard_audio, parse_opus_head, DecodedSoundClip,

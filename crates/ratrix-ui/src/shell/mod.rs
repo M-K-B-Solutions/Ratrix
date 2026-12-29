@@ -249,6 +249,7 @@ pub struct RatrixShell {
     active_ringtone: Option<RingtoneKind>,
     incoming_call_timer_gen: u64,
     pub encoder_rack_open: bool,
+    pub screenshare_audio_popover_open: bool,
     pub telemetry_hud_expanded: bool,
     pub screenshare_audio_warning: ScreenshareAudioWarningState,
     pub soundboard_panel: SoundboardPanelState,
@@ -329,6 +330,7 @@ impl RatrixShell {
             initial_rtc_state.graphics_prefs.default_encoder_backend,
             initial_rtc_state.graphics_prefs.default_screenshare_codec,
             &initial_rtc_state.hardware,
+            &initial_rtc_state.screenshare_audio_filter,
             cx,
         );
         let soundboard_panel = SoundboardPanelState::new(cx);
@@ -1376,6 +1378,7 @@ impl RatrixShell {
             active_ringtone: None,
             incoming_call_timer_gen: 0,
             encoder_rack_open: false,
+            screenshare_audio_popover_open: false,
             telemetry_hud_expanded: false,
             screenshare_audio_warning: ScreenshareAudioWarningState::default(),
             soundboard_panel,
