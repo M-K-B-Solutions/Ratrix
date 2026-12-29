@@ -14,6 +14,7 @@ pub mod channel;
 pub mod error;
 pub mod frame;
 pub mod hardware;
+pub mod hotkeys;
 pub mod screenshare_audio;
 pub mod soundboard_decode;
 pub mod soundboard_mixer;
@@ -61,6 +62,16 @@ pub use hardware::{
     resolve_preferred_or_fallback_device, software_fallback_encoder, ui_gpu_tradeoff_description,
     AudioDeviceDirection, AudioDeviceInfo, EncoderBackend, EncoderCapability, GpuClass, GpuInfo,
     GpuVendor, HardwareCapabilities, ResolvedAudioDevice, VideoCodec,
+};
+pub use hotkeys::{
+    chord_to_win32_hotkey, chord_to_x11_binding, chord_to_xdg_trigger, normalize_hotkey_key_name,
+    win32_hotkey_to_chord, x11_binding_to_chord, xdg_trigger_to_chord, GlobalHotkeyBackendStatus,
+    GlobalHotkeyChord, GlobalHotkeyEvent, GlobalHotkeyModifiers, GlobalHotkeySpec,
+    GlobalHotkeysBackend, GlobalHotkeysSession, GlobalHotkeysStartOutcome, Win32HotkeyBinding,
+    X11KeyBinding, GLOBAL_HOTKEY_EVENT_CHANNEL_CAPACITY, GLOBAL_HOTKEY_SHUTDOWN_TIMEOUT,
+    WIN32_MOD_ALT, WIN32_MOD_CONTROL, WIN32_MOD_NOREPEAT, WIN32_MOD_SHIFT, WIN32_MOD_WIN,
+    X11_IGNORED_LOCK_MASKS, X11_MOD_CONTROL, X11_MOD_LOCK, X11_MOD_MOD1_ALT, X11_MOD_MOD2_NUMLOCK,
+    X11_MOD_MOD4_SUPER, X11_MOD_SHIFT, X11_SIGNIFICANT_MOD_MASK,
 };
 pub use screenshare_audio::{
     canonicalize_audio_app_id, derive_audio_app_identity, enumerate_audio_apps,
@@ -112,15 +123,17 @@ pub use linux::{
     configure_glibc_arena_limit, reclaim_idle_process_memory, reclaim_os_heap_memory,
     set_x11_window_always_on_top,
     start_audio_device_watcher as start_platform_audio_device_watcher,
-    LinuxAppAudioCapture as PlatformAppAudioCapture, LinuxGlobalPtt as PlatformGlobalPtt,
-    LinuxHardwareProbe as PlatformHardwareProbe, LinuxScreenCapture as PlatformScreenCapture,
+    LinuxAppAudioCapture as PlatformAppAudioCapture, LinuxGlobalHotkeys as PlatformGlobalHotkeys,
+    LinuxGlobalPtt as PlatformGlobalPtt, LinuxHardwareProbe as PlatformHardwareProbe,
+    LinuxScreenCapture as PlatformScreenCapture,
 };
 
 #[cfg(target_os = "windows")]
 pub use windows::{
     reclaim_idle_process_memory, reclaim_os_heap_memory, set_win32_window_always_on_top,
     start_audio_device_watcher as start_platform_audio_device_watcher,
-    WindowsAppAudioCapture as PlatformAppAudioCapture, WindowsGlobalPtt as PlatformGlobalPtt,
+    WindowsAppAudioCapture as PlatformAppAudioCapture,
+    WindowsGlobalHotkeys as PlatformGlobalHotkeys, WindowsGlobalPtt as PlatformGlobalPtt,
     WindowsHardwareProbe as PlatformHardwareProbe, WindowsScreenCapture as PlatformScreenCapture,
 };
 

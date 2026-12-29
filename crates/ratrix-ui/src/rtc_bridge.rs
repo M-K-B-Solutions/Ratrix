@@ -1314,6 +1314,7 @@ pub struct UiRtcState {
     pub call_notice: Option<String>,
     pub pending_takeover_prompt: Option<UiCallTakeoverPrompt>,
     pub mic_unavailable_warning: Option<String>,
+    pub global_hotkeys_status: crate::keybindings::GlobalHotkeysStatus,
     pub last_error: Option<String>,
 }
 
@@ -1361,6 +1362,7 @@ impl Default for UiRtcState {
             call_notice: None,
             pending_takeover_prompt: None,
             mic_unavailable_warning: None,
+            global_hotkeys_status: crate::keybindings::GlobalHotkeysStatus::Inactive,
             last_error: None,
         }
     }
@@ -1793,6 +1795,11 @@ pub enum RtcViewCommand {
     SetPttShortcut(String),
     SetPttPressed(bool),
     SetKeybindings(crate::keybindings::KeybindingsConfig),
+    /// Dispatches an in-app call keybinding through `rtc_host` so cross-source deduplication
+    /// against active OS global hotkeys is enforced at the single authoritative convergence point.
+    TriggerKeybindAction(crate::keybindings::KeybindAction),
+    /// Opens the Wayland compositor's `org.freedesktop.portal.GlobalShortcuts` configuration dialog.
+    ConfigureGlobalHotkeysInPortal,
     SetIdleMicTest(bool),
     SetMicMeterStreaming(bool),
     /// Toggles local "Hear Yourself" echo-excluded playback during Settings mic testing (default OFF).
@@ -2009,6 +2016,11 @@ pub enum RtcViewEvent {
         message: String,
     },
     AudioDeviceNotice(UiAudioDeviceNotice),
+    /// Emitted when an OS-level background global hotkey fires so GPUI can record focus
+    /// deduplication and handle UI-dependent actions (such as opening the screenshare picker).
+    GlobalHotkeyTriggered {
+        action: crate::keybindings::KeybindAction,
+    },
     ErrorOccurred {
         scope: String,
         message: String,

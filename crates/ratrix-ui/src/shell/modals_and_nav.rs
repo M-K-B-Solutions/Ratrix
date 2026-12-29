@@ -943,6 +943,23 @@ impl RatrixShell {
         cx.notify();
     }
 
+    pub fn toggle_keybind_global_scope(&mut self, action: KeybindAction, cx: &mut Context<Self>) {
+        self.keybind_recorder.cancel();
+        if let Some(enabled) = self.keybindings.toggle_global_enabled(action) {
+            self.keybind_recorder.status_notice = Some(if enabled {
+                format!("Enabled global hotkey for {}", action.label())
+            } else {
+                format!("Disabled global hotkey for {}", action.label())
+            });
+            self.persist_and_broadcast_keybindings(action == KeybindAction::PushToTalk, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn configure_global_hotkeys_in_portal(&mut self) {
+        self.dispatch_rtc(RtcViewCommand::ConfigureGlobalHotkeysInPortal);
+    }
+
     pub fn apply_ptt_shortcut_from_audio_tab(&mut self, trigger: String, cx: &mut Context<Self>) {
         let trimmed = trigger.trim().to_owned();
         self.keybindings
@@ -973,6 +990,18 @@ impl RatrixShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if action.is_global_eligible() {
+            // Suppress duplicate in-app GPUI keydown when an active OS grab (X11/Win32) owns
+            // this chord or when the global hotkey listener already triggered it within 150 ms.
+            if self
+                .rtc_state
+                .global_hotkeys_status
+                .owns_action_via_os_grab(&self.keybindings, action)
+                || !super::coordinator::accept_in_app_keybind_trigger(action, cx)
+            {
+                return;
+            }
+        }
         match action {
             KeybindAction::ToggleMute => self.toggle_mic_mute_keybind(),
             KeybindAction::ToggleDeafen => self.toggle_deafen_keybind(),

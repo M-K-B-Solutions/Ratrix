@@ -5,7 +5,10 @@
 //! global hotkeys on top of the exact same [`KeybindAction`], [`KeyChord`], and
 //! [`KeybindingsConfig`] model without changing persisted schemas.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 
 use ratrix_core::RoomItem;
 use serde::{Deserialize, Serialize};
@@ -129,6 +132,67 @@ impl KeybindAction {
                 | Self::ToggleDeafen
                 | Self::DisconnectCall
         )
+    }
+
+    /// Actions eligible to be registered as OS-level background global hotkeys (M3 Slice 3B).
+    pub const GLOBAL_ELIGIBLE: [Self; 5] = [
+        Self::ToggleMute,
+        Self::ToggleDeafen,
+        Self::DisconnectCall,
+        Self::ToggleScreenshare,
+        Self::PushToTalk,
+    ];
+
+    /// Returns `true` when this action supports background OS-level global hotkeys.
+    #[inline]
+    pub const fn is_global_eligible(self) -> bool {
+        matches!(
+            self,
+            Self::ToggleMute
+                | Self::ToggleDeafen
+                | Self::DisconnectCall
+                | Self::ToggleScreenshare
+                | Self::PushToTalk
+        )
+    }
+
+    /// Stable OS shortcut identifier used by Wayland `GlobalShortcuts`, X11, and Windows backends.
+    #[inline]
+    pub const fn global_shortcut_id(self) -> Option<&'static str> {
+        match self {
+            Self::ToggleMute => Some("ratrix-toggle-mute"),
+            Self::ToggleDeafen => Some("ratrix-toggle-deafen"),
+            Self::DisconnectCall => Some("ratrix-disconnect-call"),
+            Self::ToggleScreenshare => Some("ratrix-toggle-screenshare"),
+            Self::PushToTalk => Some("ratrix-ptt"),
+            _ => None,
+        }
+    }
+
+    /// Reverse lookup from OS global shortcut identifier to [`KeybindAction`].
+    #[inline]
+    pub fn from_global_shortcut_id(id: &str) -> Option<Self> {
+        match id {
+            "ratrix-toggle-mute" => Some(Self::ToggleMute),
+            "ratrix-toggle-deafen" => Some(Self::ToggleDeafen),
+            "ratrix-disconnect-call" => Some(Self::DisconnectCall),
+            "ratrix-toggle-screenshare" => Some(Self::ToggleScreenshare),
+            "ratrix-ptt" => Some(Self::PushToTalk),
+            _ => None,
+        }
+    }
+
+    /// Human-readable description displayed in compositor shortcut portals (e.g. KDE Plasma 6).
+    #[inline]
+    pub const fn global_shortcut_description(self) -> &'static str {
+        match self {
+            Self::ToggleMute => "Ratrix: Toggle Microphone Mute",
+            Self::ToggleDeafen => "Ratrix: Toggle Call Deafen",
+            Self::DisconnectCall => "Ratrix: Disconnect Call",
+            Self::ToggleScreenshare => "Ratrix: Toggle Screenshare",
+            Self::PushToTalk => "Ratrix Push-to-Talk",
+            _ => self.label(),
+        }
     }
 
     /// Returns the actions belonging to `group` in display order.
@@ -425,6 +489,10 @@ fn format_key_display(key: &str) -> String {
 pub struct KeybindingsConfig {
     #[serde(default)]
     pub bindings: BTreeMap<KeybindAction, Option<KeyChord>>,
+    /// Global-eligible actions opted into background OS-level global hotkeys (`v0.5.0` M3 Slice 3B).
+    /// Defaults to empty (OFF) so upgrades never unexpectedly grab desktop keys until the user opts in.
+    #[serde(default)]
+    pub global_enabled: BTreeSet<KeybindAction>,
 }
 
 impl Default for KeybindingsConfig {
@@ -433,7 +501,10 @@ impl Default for KeybindingsConfig {
         for action in KeybindAction::ALL {
             bindings.insert(action, Self::default_chord(action));
         }
-        Self { bindings }
+        Self {
+            bindings,
+            global_enabled: BTreeSet::new(),
+        }
     }
 }
 
@@ -522,15 +593,55 @@ impl KeybindingsConfig {
         had
     }
 
-    /// Restores every action to its built-in default chord.
+    /// Restores every action to its built-in default chord and resets opt-in global scopes to OFF.
     pub fn reset_defaults(&mut self) {
         *self = Self::default();
+    }
+
+    /// Returns `true` when `action` is global-eligible and opted into OS-level global hotkeys.
+    #[inline]
+    pub fn is_global_enabled(&self, action: KeybindAction) -> bool {
+        action.is_global_eligible() && self.global_enabled.contains(&action)
+    }
+
+    /// Sets the per-action global hotkey opt-in flag. Non-global-eligible actions are ignored.
+    /// Returns `true` if the stored state changed.
+    pub fn set_global_enabled(&mut self, action: KeybindAction, enabled: bool) -> bool {
+        if !action.is_global_eligible() {
+            return false;
+        }
+        if enabled {
+            self.global_enabled.insert(action)
+        } else {
+            self.global_enabled.remove(&action)
+        }
+    }
+
+    /// Flips the per-action global hotkey opt-in flag for a global-eligible action.
+    /// Returns `Some(new_state)` if eligible, or `None` if ineligible.
+    pub fn toggle_global_enabled(&mut self, action: KeybindAction) -> Option<bool> {
+        if !action.is_global_eligible() {
+            return None;
+        }
+        let next = !self.global_enabled.contains(&action);
+        self.set_global_enabled(action, next);
+        Some(next)
+    }
+
+    /// Returns `true` when at least one global-eligible action is opted into global hotkeys.
+    #[inline]
+    pub fn has_any_global_enabled(&self) -> bool {
+        self.global_enabled
+            .iter()
+            .any(|action| action.is_global_eligible())
     }
 
     /// Normalizes loaded chords, drops any accidental duplicates (keeping the earlier action in
     /// `KeybindAction::ALL` order), and fills any missing actions from defaults without overriding
     /// explicitly unbound (`None`) entries or introducing conflicts.
     pub fn merge_missing_defaults(&mut self) {
+        self.global_enabled
+            .retain(|action| action.is_global_eligible());
         let mut seen: Vec<KeyChord> = Vec::new();
         for action in KeybindAction::ALL {
             if let Some(slot) = self.bindings.get_mut(&action) {
@@ -768,6 +879,267 @@ pub fn resolve_keybind_dispatch(
     Some(action)
 }
 
+/// Live status of the OS background global hotkeys backend (`v0.5.0` M3 Slice 3B).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlobalHotkeysStatus {
+    /// No global hotkeys (and no active Push-to-Talk) are enabled; zero OS listeners spawned.
+    #[default]
+    Inactive,
+    /// Active via direct OS hotkey registration (Linux X11 `XGrabKey` or Windows `RegisterHotKey`).
+    Active {
+        backend: String,
+        registered_count: usize,
+    },
+    /// Active via Wayland `org.freedesktop.portal.GlobalShortcuts` (compositor-managed).
+    PortalConfigured {
+        registered_count: usize,
+        can_configure_in_portal: bool,
+        bound_triggers: BTreeMap<KeybindAction, String>,
+    },
+    /// Current OS session / compositor does not expose global hotkey support.
+    Unsupported { reason: String },
+    /// One or more configured global chords could not be registered (e.g. X11 `BadAccess` or
+    /// Win32 `RegisterHotKey` conflict because another application already owns the shortcut).
+    Conflict {
+        actions: Vec<KeybindAction>,
+        #[serde(default)]
+        backend: String,
+        #[serde(default)]
+        registered_count: usize,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+}
+
+/// Visual tone for the monochrome `Settings → Keybindings` global hotkey status row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalHotkeysStatusTone {
+    Neutral,
+    Ok,
+    Warn,
+}
+
+/// Pure UI projection of [`GlobalHotkeysStatus`] rendered in `Settings → Keybindings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalHotkeysStatusView {
+    pub badge: String,
+    pub summary: String,
+    pub tone: GlobalHotkeysStatusTone,
+    pub show_configure_portal_button: bool,
+}
+
+impl GlobalHotkeysStatus {
+    /// Returns `true` when `action` failed to register due to a desktop shortcut conflict.
+    pub fn is_action_conflicted(&self, action: KeybindAction) -> bool {
+        match self {
+            Self::Conflict { actions, .. } => actions.contains(&action),
+            _ => false,
+        }
+    }
+
+    /// Returns the compositor-reported trigger label when running under Wayland GlobalShortcuts.
+    pub fn portal_trigger_for(&self, action: KeybindAction) -> Option<&str> {
+        match self {
+            Self::PortalConfigured { bound_triggers, .. } => {
+                bound_triggers.get(&action).map(String::as_str)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when an active non-portal OS grab (`XGrabKey` / `RegisterHotKey`) currently
+    /// owns `action`'s chord so focused GPUI keydown can suppress duplicate local dispatch.
+    pub fn owns_action_via_os_grab(
+        &self,
+        config: &KeybindingsConfig,
+        action: KeybindAction,
+    ) -> bool {
+        if !config.is_global_enabled(action) || config.get(action).is_none() {
+            return false;
+        }
+        match self {
+            Self::Active {
+                registered_count, ..
+            } => *registered_count > 0,
+            Self::Conflict {
+                actions,
+                registered_count,
+                ..
+            } => *registered_count > 0 && !actions.contains(&action),
+            Self::Inactive | Self::PortalConfigured { .. } | Self::Unsupported { .. } => false,
+        }
+    }
+
+    /// Projects this status into crisp monochrome copy and button visibility for `Settings → Keybindings`.
+    pub fn project(&self) -> GlobalHotkeysStatusView {
+        match self {
+            Self::Inactive => GlobalHotkeysStatusView {
+                badge: "[GLOBAL: OFF]".to_owned(),
+                summary: "Global hotkeys are inactive (zero background listeners). Toggle [GLOBAL] on call actions below to use shortcuts while unfocused or minimized to tray.".to_owned(),
+                tone: GlobalHotkeysStatusTone::Neutral,
+                show_configure_portal_button: false,
+            },
+            Self::Active {
+                backend,
+                registered_count,
+            } => {
+                let noun = if *registered_count == 1 {
+                    "shortcut"
+                } else {
+                    "shortcuts"
+                };
+                GlobalHotkeysStatusView {
+                    badge: "[GLOBAL: ACTIVE]".to_owned(),
+                    summary: format!(
+                        "Active via {backend} ({registered_count} {noun}). Enabled call shortcuts work unfocused and while minimized to tray."
+                    ),
+                    tone: GlobalHotkeysStatusTone::Ok,
+                    show_configure_portal_button: false,
+                }
+            }
+            Self::PortalConfigured {
+                registered_count,
+                can_configure_in_portal,
+                ..
+            } => {
+                let noun = if *registered_count == 1 {
+                    "shortcut"
+                } else {
+                    "shortcuts"
+                };
+                let hint = if *can_configure_in_portal {
+                    " Use [CONFIGURE IN SYSTEM PORTAL] to customize triggers in your compositor."
+                } else {
+                    " Triggers are managed by your Wayland compositor portal."
+                };
+                GlobalHotkeysStatusView {
+                    badge: "[GLOBAL: PORTAL]".to_owned(),
+                    summary: format!(
+                        "Wayland GlobalShortcuts portal active ({registered_count} {noun}).{hint}"
+                    ),
+                    tone: GlobalHotkeysStatusTone::Ok,
+                    show_configure_portal_button: *can_configure_in_portal,
+                }
+            }
+            Self::Unsupported { reason } => GlobalHotkeysStatusView {
+                badge: "[GLOBAL: UNSUPPORTED]".to_owned(),
+                summary: reason.clone(),
+                tone: GlobalHotkeysStatusTone::Warn,
+                show_configure_portal_button: false,
+            },
+            Self::Conflict {
+                actions,
+                backend,
+                registered_count,
+                detail,
+            } => {
+                let names = if actions.is_empty() {
+                    "one or more shortcuts".to_owned()
+                } else {
+                    actions
+                        .iter()
+                        .map(|a| a.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let backend_suffix = if backend.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({backend})")
+                };
+                let extra = detail
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty())
+                    .map(|d| format!(" {d}"))
+                    .unwrap_or_default();
+                let active_note = if *registered_count > 0 {
+                    format!(" {registered_count} other global shortcut(s) remain active.")
+                } else {
+                    String::new()
+                };
+                GlobalHotkeysStatusView {
+                    badge: "[GLOBAL: CONFLICT]".to_owned(),
+                    summary: format!(
+                        "Global shortcut conflict{backend_suffix}: {names} already claimed by another application.{active_note}{extra}"
+                    ),
+                    tone: GlobalHotkeysStatusTone::Warn,
+                    show_configure_portal_button: false,
+                }
+            }
+        }
+    }
+}
+
+/// Origin of a keybinding activation for cross-source focus deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyTriggerSource {
+    InApp,
+    Global,
+}
+
+/// Deduplication window preventing focused double-firing between OS global hotkeys and GPUI keydown.
+pub const GLOBAL_HOTKEY_DEDUP_WINDOW: Duration = Duration::from_millis(150);
+
+/// Per-action cross-source deduplicator ensuring a single keypress when Ratrix is focused never
+/// toggles Mute, Deafen, Disconnect, or Screenshare twice (even when Wayland/X11/Win32 delivers
+/// both the OS global hotkey signal and GPUI's in-app keydown within 150 ms).
+#[derive(Debug, Clone)]
+pub struct GlobalHotkeyDeduplicator {
+    window: Duration,
+    last_trigger: BTreeMap<KeybindAction, (HotkeyTriggerSource, Instant)>,
+}
+
+impl Default for GlobalHotkeyDeduplicator {
+    fn default() -> Self {
+        Self::new(GLOBAL_HOTKEY_DEDUP_WINDOW)
+    }
+}
+
+impl GlobalHotkeyDeduplicator {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_trigger: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` if `action` from `source` should be executed, or `false` if the opposite
+    /// source already triggered the exact same `action` within `self.window`.
+    pub fn should_accept_at(
+        &mut self,
+        action: KeybindAction,
+        source: HotkeyTriggerSource,
+        now: Instant,
+    ) -> bool {
+        if let Some(&(prev_source, prev_at)) = self.last_trigger.get(&action) {
+            if prev_source != source && now.saturating_duration_since(prev_at) <= self.window {
+                return false;
+            }
+        }
+        self.last_trigger.insert(action, (source, now));
+        true
+    }
+
+    #[inline]
+    pub fn should_accept(&mut self, action: KeybindAction, source: HotkeyTriggerSource) -> bool {
+        self.should_accept_at(action, source, Instant::now())
+    }
+
+    /// Records a trigger from `source` without suppressing (e.g. when syncing remote Global events).
+    pub fn record_at(&mut self, action: KeybindAction, source: HotkeyTriggerSource, now: Instant) {
+        self.last_trigger.insert(action, (source, now));
+    }
+
+    #[inline]
+    pub fn record(&mut self, action: KeybindAction, source: HotkeyTriggerSource) {
+        self.record_at(action, source, Instant::now());
+    }
+
+    pub fn clear(&mut self) {
+        self.last_trigger.clear();
+    }
+}
+
 /// Computes the next or previous joined room/DM with `unread_count > 0`, wrapping cleanly.
 /// Returns `None` when no unread rooms exist (or when the only unread room is already active).
 pub fn resolve_next_unread_room_id(
@@ -943,6 +1315,7 @@ mod tests {
                     Some(KeyChord::new(Modifiers::CTRL, "0").unwrap()),
                 ),
             ]),
+            global_enabled: BTreeSet::new(),
         };
         partial.merge_missing_defaults();
 
@@ -1184,5 +1557,153 @@ mod tests {
             resolve_keybind_dispatch(&cfg, &make_keystroke("up", false, true, true, false), ctx),
             Some(KeybindAction::PrevUnreadRoom)
         );
+    }
+
+    #[test]
+    fn global_vs_in_app_deduplicator_prevents_focused_double_toggle() {
+        let mut dedup = GlobalHotkeyDeduplicator::default();
+        let t0 = Instant::now();
+
+        // Global hotkey arrives first -> accepted.
+        assert!(dedup.should_accept_at(KeybindAction::ToggleMute, HotkeyTriggerSource::Global, t0));
+        // Trailing focused GPUI keydown within 150 ms -> suppressed (never double-toggles!).
+        assert!(!dedup.should_accept_at(
+            KeybindAction::ToggleMute,
+            HotkeyTriggerSource::InApp,
+            t0 + Duration::from_millis(25),
+        ));
+        // Different action is NOT blocked by ToggleMute's dedup window.
+        assert!(dedup.should_accept_at(
+            KeybindAction::ToggleDeafen,
+            HotkeyTriggerSource::InApp,
+            t0 + Duration::from_millis(30),
+        ));
+        // Reverse order: InApp arrived first for ToggleDeafen, so Global within 150 ms is suppressed.
+        assert!(!dedup.should_accept_at(
+            KeybindAction::ToggleDeafen,
+            HotkeyTriggerSource::Global,
+            t0 + Duration::from_millis(80),
+        ));
+        // After the 150 ms window expires, the next press is accepted again.
+        assert!(dedup.should_accept_at(
+            KeybindAction::ToggleMute,
+            HotkeyTriggerSource::InApp,
+            t0 + GLOBAL_HOTKEY_DEDUP_WINDOW + Duration::from_millis(5),
+        ));
+
+        // OS-grab ownership suppresses duplicate in-app keydown only for non-conflicted active actions.
+        let mut cfg = KeybindingsConfig::default();
+        cfg.set_global_enabled(KeybindAction::ToggleMute, true);
+        cfg.set_global_enabled(KeybindAction::ToggleDeafen, true);
+        let active = GlobalHotkeysStatus::Active {
+            backend: "X11 XGrabKey".to_owned(),
+            registered_count: 2,
+        };
+        assert!(active.owns_action_via_os_grab(&cfg, KeybindAction::ToggleMute));
+        assert!(!active.owns_action_via_os_grab(&cfg, KeybindAction::ToggleScreenshare));
+
+        let conflict = GlobalHotkeysStatus::Conflict {
+            actions: vec![KeybindAction::ToggleMute],
+            backend: "X11 XGrabKey".to_owned(),
+            registered_count: 1,
+            detail: None,
+        };
+        assert!(!conflict.owns_action_via_os_grab(&cfg, KeybindAction::ToggleMute));
+        assert!(conflict.owns_action_via_os_grab(&cfg, KeybindAction::ToggleDeafen));
+    }
+
+    #[test]
+    fn global_hotkeys_status_projection_covers_inactive_active_portal_unsupported_and_conflict() {
+        let inactive = GlobalHotkeysStatus::Inactive.project();
+        assert_eq!(inactive.badge, "[GLOBAL: OFF]");
+        assert_eq!(inactive.tone, GlobalHotkeysStatusTone::Neutral);
+        assert!(!inactive.show_configure_portal_button);
+
+        let active = GlobalHotkeysStatus::Active {
+            backend: "Windows RegisterHotKey".to_owned(),
+            registered_count: 2,
+        }
+        .project();
+        assert_eq!(active.badge, "[GLOBAL: ACTIVE]");
+        assert_eq!(active.tone, GlobalHotkeysStatusTone::Ok);
+        assert!(active.summary.contains("Windows RegisterHotKey"));
+        assert!(!active.show_configure_portal_button);
+
+        let portal = GlobalHotkeysStatus::PortalConfigured {
+            registered_count: 3,
+            can_configure_in_portal: true,
+            bound_triggers: BTreeMap::from([(
+                KeybindAction::ToggleMute,
+                "Ctrl+Shift+M".to_owned(),
+            )]),
+        };
+        assert_eq!(
+            portal.portal_trigger_for(KeybindAction::ToggleMute),
+            Some("Ctrl+Shift+M")
+        );
+        let portal_view = portal.project();
+        assert_eq!(portal_view.badge, "[GLOBAL: PORTAL]");
+        assert_eq!(portal_view.tone, GlobalHotkeysStatusTone::Ok);
+        assert!(portal_view.show_configure_portal_button);
+        assert!(portal_view.summary.contains("[CONFIGURE IN SYSTEM PORTAL]"));
+
+        let unsupported = GlobalHotkeysStatus::Unsupported {
+            reason: "Wayland compositor does not expose org.freedesktop.portal.GlobalShortcuts."
+                .to_owned(),
+        }
+        .project();
+        assert_eq!(unsupported.badge, "[GLOBAL: UNSUPPORTED]");
+        assert_eq!(unsupported.tone, GlobalHotkeysStatusTone::Warn);
+        assert!(unsupported
+            .summary
+            .contains("org.freedesktop.portal.GlobalShortcuts"));
+        assert!(!unsupported.show_configure_portal_button);
+
+        let conflict = GlobalHotkeysStatus::Conflict {
+            actions: vec![KeybindAction::ToggleMute, KeybindAction::DisconnectCall],
+            backend: "X11 XGrabKey".to_owned(),
+            registered_count: 1,
+            detail: Some("BadAccess".to_owned()),
+        };
+        assert!(conflict.is_action_conflicted(KeybindAction::ToggleMute));
+        assert!(!conflict.is_action_conflicted(KeybindAction::ToggleDeafen));
+        let conflict_view = conflict.project();
+        assert_eq!(conflict_view.badge, "[GLOBAL: CONFLICT]");
+        assert_eq!(conflict_view.tone, GlobalHotkeysStatusTone::Warn);
+        assert!(conflict_view.summary.contains("Toggle Mute"));
+        assert!(conflict_view.summary.contains("Disconnect Call"));
+        assert!(!conflict_view.show_configure_portal_button);
+    }
+
+    #[test]
+    fn global_scope_flags_default_off_and_reject_non_global_actions() {
+        let mut cfg = KeybindingsConfig::default();
+        assert!(!cfg.has_any_global_enabled());
+        for action in KeybindAction::GLOBAL_ELIGIBLE {
+            assert!(action.is_global_eligible());
+            let id = action
+                .global_shortcut_id()
+                .expect("global-eligible action must have shortcut id");
+            assert_eq!(KeybindAction::from_global_shortcut_id(id), Some(action));
+            assert!(!cfg.is_global_enabled(action));
+        }
+
+        // Ineligible navigation actions cannot be marked global.
+        assert!(!KeybindAction::QuickSwitcher.is_global_eligible());
+        assert!(!cfg.set_global_enabled(KeybindAction::QuickSwitcher, true));
+        assert_eq!(
+            cfg.toggle_global_enabled(KeybindAction::FocusComposer),
+            None
+        );
+
+        // Eligible actions toggle cleanly.
+        assert_eq!(
+            cfg.toggle_global_enabled(KeybindAction::ToggleMute),
+            Some(true)
+        );
+        assert!(cfg.has_any_global_enabled());
+        assert!(cfg.is_global_enabled(KeybindAction::ToggleMute));
+        cfg.reset_defaults();
+        assert!(!cfg.has_any_global_enabled());
     }
 }

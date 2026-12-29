@@ -1755,3 +1755,213 @@ async fn one_shot_cues_reuse_single_ephemeral_session_across_rapid_triggers_and_
     assert_eq!(state.active_sessions.load(Ordering::Acquire), 0);
     assert!(!controller.is_worker_active());
 }
+
+#[tokio::test]
+async fn global_hotkeys_zero_active_bindings_fast_path_reconfigure_and_conflict_sync() {
+    use std::sync::atomic::AtomicUsize;
+
+    use ratrix_media::GlobalHotkeyBackendStatus;
+    use ratrix_ui::{GlobalHotkeysStatus, KeybindAction, KeybindingsConfig};
+
+    struct MockGlobalHotkeysSession {
+        status: GlobalHotkeyBackendStatus,
+        reconfigs: Arc<AtomicUsize>,
+        stops: Arc<AtomicUsize>,
+        next_reconfig_status: Option<GlobalHotkeyBackendStatus>,
+    }
+
+    impl HostGlobalHotkeysSessionHandle for MockGlobalHotkeysSession {
+        fn status(&self) -> &GlobalHotkeyBackendStatus {
+            &self.status
+        }
+
+        fn reconfigure_async(
+            &mut self,
+            specs: Vec<GlobalHotkeySpec>,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            Option<GlobalHotkeyBackendStatus>,
+                            ratrix_media::MediaError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            let reconfigs = Arc::clone(&self.reconfigs);
+            let next = self.next_reconfig_status.clone().unwrap_or_else(|| {
+                GlobalHotkeyBackendStatus::Active {
+                    backend: "Mock".to_owned(),
+                    registered_ids: specs.into_iter().map(|s| s.id).collect(),
+                }
+            });
+            self.status = next.clone();
+            Box::pin(async move {
+                reconfigs.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(next))
+            })
+        }
+
+        fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let stops = Arc::clone(&self.stops);
+            Box::pin(async move {
+                stops.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct MockGlobalHotkeysBackend {
+        starts: AtomicUsize,
+        reconfigs: Arc<AtomicUsize>,
+        stops: Arc<AtomicUsize>,
+    }
+
+    impl HostGlobalHotkeysBackend for MockGlobalHotkeysBackend {
+        type Session = MockGlobalHotkeysSession;
+
+        async fn start(
+            &self,
+            specs: Vec<GlobalHotkeySpec>,
+        ) -> HostGlobalHotkeysStart<Self::Session> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            if specs.is_empty() {
+                return HostGlobalHotkeysStart::Inactive;
+            }
+            let status = GlobalHotkeyBackendStatus::Active {
+                backend: "Mock".to_owned(),
+                registered_ids: specs.into_iter().map(|s| s.id).collect(),
+            };
+            HostGlobalHotkeysStart::Started(MockGlobalHotkeysSession {
+                status,
+                reconfigs: Arc::clone(&self.reconfigs),
+                stops: Arc::clone(&self.stops),
+                next_reconfig_status: None,
+            })
+        }
+    }
+
+    let backend = MockGlobalHotkeysBackend {
+        starts: AtomicUsize::new(0),
+        reconfigs: Arc::new(AtomicUsize::new(0)),
+        stops: Arc::new(AtomicUsize::new(0)),
+    };
+    let mut last_specs = Vec::new();
+    let mut status = GlobalHotkeysStatus::Inactive;
+    let mut ptt_config = UiPttConfig::default();
+    let mut session = None;
+
+    // 1. Default config (all global toggles OFF, VAD mode) -> empty specs -> ZERO listeners spawned.
+    let mut kb = KeybindingsConfig::default();
+    let vad = VoiceInputMode::default();
+    let empty_specs = build_desired_global_hotkey_specs(&kb, vad, false, "F13", true);
+    assert!(empty_specs.is_empty());
+    let changed = sync_host_global_hotkeys_session_with(
+        &backend,
+        empty_specs,
+        &mut last_specs,
+        &mut status,
+        &mut ptt_config,
+        &mut session,
+        true,
+        false,
+    )
+    .await;
+    assert!(!changed);
+    assert!(session.is_none());
+    assert_eq!(backend.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(status, GlobalHotkeysStatus::Inactive);
+
+    // 2. Opt in ToggleMute -> starts listener once and reports Active(1).
+    kb.set_global_enabled(KeybindAction::ToggleMute, true);
+    let specs_one = build_desired_global_hotkey_specs(&kb, vad, false, "F13", true);
+    assert_eq!(specs_one.len(), 1);
+    assert_eq!(specs_one[0].id, "ratrix-toggle-mute");
+    assert!(
+        sync_host_global_hotkeys_session_with(
+            &backend,
+            specs_one.clone(),
+            &mut last_specs,
+            &mut status,
+            &mut ptt_config,
+            &mut session,
+            true,
+            false,
+        )
+        .await
+    );
+    assert!(session.is_some());
+    assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        status,
+        GlobalHotkeysStatus::Active {
+            backend: "Mock".to_owned(),
+            registered_count: 1,
+        }
+    );
+
+    // 3. Re-syncing identical specs is a strict no-op (zero extra start/reconfigure calls).
+    assert!(
+        !sync_host_global_hotkeys_session_with(
+            &backend,
+            specs_one,
+            &mut last_specs,
+            &mut status,
+            &mut ptt_config,
+            &mut session,
+            true,
+            false,
+        )
+        .await
+    );
+    assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.reconfigs.load(Ordering::SeqCst), 0);
+
+    // 4. Adding ToggleDeafen reconfigures in place without respawning, and surfaces Conflict cleanly.
+    session.as_mut().unwrap().next_reconfig_status = Some(GlobalHotkeyBackendStatus::Conflict {
+        backend: "Mock".to_owned(),
+        conflict_ids: vec!["ratrix-toggle-deafen".to_owned()],
+        registered_ids: vec!["ratrix-toggle-mute".to_owned()],
+        detail: "BadAccess".to_owned(),
+    });
+    kb.set_global_enabled(KeybindAction::ToggleDeafen, true);
+    let specs_two = build_desired_global_hotkey_specs(&kb, vad, false, "F13", true);
+    assert!(
+        sync_host_global_hotkeys_session_with(
+            &backend,
+            specs_two,
+            &mut last_specs,
+            &mut status,
+            &mut ptt_config,
+            &mut session,
+            true,
+            false,
+        )
+        .await
+    );
+    assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.reconfigs.load(Ordering::SeqCst), 1);
+    assert!(status.is_action_conflicted(KeybindAction::ToggleDeafen));
+    assert!(!status.is_action_conflicted(KeybindAction::ToggleMute));
+
+    // 5. Disabling all global toggles stops the listener cleanly and returns Inactive.
+    kb.reset_defaults();
+    let specs_zero = build_desired_global_hotkey_specs(&kb, vad, false, "F13", true);
+    assert!(specs_zero.is_empty());
+    assert!(
+        sync_host_global_hotkeys_session_with(
+            &backend,
+            specs_zero,
+            &mut last_specs,
+            &mut status,
+            &mut ptt_config,
+            &mut session,
+            true,
+            false,
+        )
+        .await
+    );
+    assert!(session.is_none());
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(status, GlobalHotkeysStatus::Inactive);
+}

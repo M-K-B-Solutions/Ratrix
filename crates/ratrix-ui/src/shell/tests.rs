@@ -2036,3 +2036,32 @@ fn dnd_suppresses_desktop_notifications_and_incoming_ringtone_while_online_and_i
         );
     }
 }
+
+#[test]
+fn tray_tooltip_reflects_call_mute_deafen_and_disconnect_state() {
+    use super::coordinator::build_tray_tooltip_with_rtc;
+    use crate::{UiCallConnectionState, UiRtcState};
+
+    let state = AppState::empty_logged_out();
+    let mut rtc = UiRtcState::default();
+
+    // Idle call: base tooltip without call suffix.
+    let idle_tip = build_tray_tooltip_with_rtc(&state, &rtc);
+    assert!(!idle_tip.contains("Call ["));
+
+    // Active live call -> [LIVE].
+    rtc.connection = UiCallConnectionState::Connected;
+    assert!(build_tray_tooltip_with_rtc(&state, &rtc).ends_with("· Call [LIVE]"));
+
+    // Global ToggleMute while minimized to tray -> [MUTED].
+    rtc.mic_muted = true;
+    assert!(build_tray_tooltip_with_rtc(&state, &rtc).ends_with("· Call [MUTED]"));
+
+    // Global ToggleDeafen while minimized to tray -> [DEAFENED] takes precedence.
+    rtc.deafened = true;
+    assert!(build_tray_tooltip_with_rtc(&state, &rtc).ends_with("· Call [DEAFENED]"));
+
+    // Global DisconnectCall while minimized to tray -> returns to idle tooltip.
+    rtc.connection = UiCallConnectionState::Idle;
+    assert_eq!(build_tray_tooltip_with_rtc(&state, &rtc), idle_tip);
+}

@@ -21,7 +21,9 @@ use crate::{
         DesktopEvent, ForegroundTrayInit, RingtoneKind, WindowCloseAction,
     },
     foreground_tray::{ForegroundTraySlot, TrayUpdate},
-    keybindings::KeybindingsConfig,
+    keybindings::{
+        GlobalHotkeyDeduplicator, HotkeyTriggerSource, KeybindAction, KeybindingsConfig,
+    },
     modals::settings_modal::SettingsTab,
     perf_control::PerfControlCommand,
     perf_state::{build_perf_state_snapshot, PerfStateEmitter, PerfStateSinkFn},
@@ -341,6 +343,7 @@ pub(super) struct ForegroundCoordinator {
     pub(super) initial_telemetry_hud_expanded: bool,
     pub(super) initial_whats_new: Option<crate::whats_new::ResolvedWhatsNew>,
     pub(super) keybindings: KeybindingsConfig,
+    pub(super) hotkey_dedup: GlobalHotkeyDeduplicator,
     pub(super) diagnostic_log_path: Option<PathBuf>,
     pub(super) quitting: bool,
     pub(super) quit_dispatched: bool,
@@ -406,8 +409,9 @@ impl ForegroundCoordinator {
     }
 
     fn publish_tray_state(&mut self) {
-        let update = build_tray_update(
+        let update = build_tray_update_with_rtc(
             &self.latest_state,
+            &self.latest_rtc_state,
             self.main_window_visible,
             self.can_hide_to_tray(),
         );
@@ -1768,18 +1772,44 @@ pub(super) fn build_tray_tooltip(state: &AppState) -> String {
     format!("Ratrix ({user}) {}", state.e2ee.tag())
 }
 
-pub(super) fn build_tray_update(
+pub(super) fn build_tray_tooltip_with_rtc(state: &AppState, rtc: &UiRtcState) -> String {
+    let base = build_tray_tooltip(state);
+    if !rtc.connection.is_active() {
+        return base;
+    }
+    let audio_tag = if rtc.deafened {
+        "[DEAFENED]"
+    } else if rtc.mic_muted {
+        "[MUTED]"
+    } else {
+        "[LIVE]"
+    };
+    format!("{base} · Call {audio_tag}")
+}
+
+pub(super) fn build_tray_update_with_rtc(
     state: &AppState,
+    rtc: &UiRtcState,
     window_visible: bool,
     can_hide_to_tray: bool,
 ) -> TrayUpdate {
     TrayUpdate {
-        tooltip: build_tray_tooltip(state),
+        tooltip: build_tray_tooltip_with_rtc(state, rtc),
         unread_count: compute_unmuted_unread_total(state),
         window_visible,
         can_hide_to_tray,
         logged_in: matches!(state.auth, AuthState::LoggedIn(_)),
     }
+}
+
+/// Checks cross-source focus deduplication for an in-app keybind trigger in GPUI.
+pub(super) fn accept_in_app_keybind_trigger(action: KeybindAction, cx: &mut App) -> bool {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return true;
+    }
+    cx.global_mut::<ForegroundCoordinator>()
+        .hotkey_dedup
+        .should_accept(action, HotkeyTriggerSource::InApp)
 }
 
 /// Launches the foreground GPUI event loop and opens the primary Ratrix desktop window.
@@ -1911,6 +1941,7 @@ pub fn run_app_with_updater(
             initial_telemetry_hud_expanded: options.initial_telemetry_hud_expanded,
             initial_whats_new: options.initial_whats_new,
             keybindings: options.initial_keybindings,
+            hotkey_dedup: GlobalHotkeyDeduplicator::default(),
             diagnostic_log_path: options.diagnostic_log_path,
             quitting: false,
             quit_dispatched: false,
@@ -2288,6 +2319,7 @@ pub fn run_app_with_updater(
                                 if coord.active_window.is_none() {
                                     sync_coordinator_ringtone(coord);
                                 }
+                                coord.publish_tray_state();
                                 coord.maybe_emit_perf_state();
                                 (coord.active_window, coord.popout_window)
                             };
@@ -2504,6 +2536,54 @@ pub fn run_app_with_updater(
                                 let _ = handle.update(cx, |shell, _window, cx| {
                                     shell.handle_audio_device_notice(notice, cx);
                                 });
+                            }
+                        });
+                    }
+                    RtcViewEvent::GlobalHotkeyTriggered { action } => {
+                        cx.update(|cx| {
+                            let (accepted, active_window, in_call, is_sharing) = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                let accepted = coord
+                                    .hotkey_dedup
+                                    .should_accept(action, HotkeyTriggerSource::Global);
+                                (
+                                    accepted,
+                                    coord.active_window,
+                                    coord.latest_rtc_state.connection.is_active(),
+                                    coord.latest_rtc_state.active_screenshare.is_some(),
+                                )
+                            };
+                            if !accepted {
+                                return;
+                            }
+                            if action == KeybindAction::ToggleScreenshare && in_call && !is_sharing
+                            {
+                                if let Some(handle) = active_window {
+                                    let _ = handle.update(cx, |shell, _window, cx| {
+                                        if shell.encoder_rack_open {
+                                            shell.close_encoder_rack(cx);
+                                        } else {
+                                            shell.open_encoder_rack(
+                                                crate::views::encoder_rack::EncoderRackTab::Encoder,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    // Hidden in tray: restore window so the user can pick a screen.
+                                    open_or_focus_main_window(cx, None);
+                                    if let Some(handle) = cx
+                                        .try_global::<ForegroundCoordinator>()
+                                        .and_then(|c| c.active_window)
+                                    {
+                                        let _ = handle.update(cx, |shell, _window, cx| {
+                                            shell.open_encoder_rack(
+                                                crate::views::encoder_rack::EncoderRackTab::Encoder,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }
                             }
                         });
                     }

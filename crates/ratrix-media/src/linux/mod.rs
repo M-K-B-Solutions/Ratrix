@@ -2,6 +2,7 @@
 //! and hardware GPU/encoder probing (`ash` Vulkan + `libloading` VA-API / NVENC).
 
 pub mod audio_watch;
+pub mod hotkeys;
 pub mod memory;
 pub mod pipewire_audio;
 pub mod pipewire_capture;
@@ -11,6 +12,7 @@ pub mod probe;
 pub mod window_ops;
 
 pub use audio_watch::start_audio_device_watcher;
+pub use hotkeys::{LinuxDisplaySession, LinuxGlobalHotkeys};
 pub use memory::{
     configure_glibc_arena_limit, reclaim_idle_process_memory, reclaim_os_heap_memory,
 };

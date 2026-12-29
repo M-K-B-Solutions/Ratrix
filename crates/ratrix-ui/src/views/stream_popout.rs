@@ -869,6 +869,15 @@ impl Render for StreamPopoutView {
                     resolve_keybind_dispatch(&this.keybindings, &ev.keystroke, ctx)
                 {
                     cx.stop_propagation();
+                    if action.is_global_eligible()
+                        && (this
+                            .rtc_state
+                            .global_hotkeys_status
+                            .owns_action_via_os_grab(&this.keybindings, action)
+                            || !crate::shell::accept_in_app_keybind_trigger_from_view(action, cx))
+                    {
+                        return;
+                    }
                     match action {
                         KeybindAction::ResetStreamZoom => {
                             this.reset_zoom(cx);
@@ -877,15 +886,19 @@ impl Render for StreamPopoutView {
                             window.toggle_fullscreen();
                         }
                         KeybindAction::ToggleMute if this.rtc_state.connection.is_active() => {
-                            this.rtc_bridge
-                                .send(RtcViewCommand::SetMicMuted(!this.rtc_state.mic_muted));
+                            this.rtc_bridge.send(RtcViewCommand::TriggerKeybindAction(
+                                KeybindAction::ToggleMute,
+                            ));
                         }
                         KeybindAction::ToggleDeafen if this.rtc_state.connection.is_active() => {
-                            this.rtc_bridge
-                                .send(RtcViewCommand::SetDeafened(!this.rtc_state.deafened));
+                            this.rtc_bridge.send(RtcViewCommand::TriggerKeybindAction(
+                                KeybindAction::ToggleDeafen,
+                            ));
                         }
                         KeybindAction::DisconnectCall if this.rtc_state.connection.is_active() => {
-                            this.rtc_bridge.send(RtcViewCommand::LeaveCall);
+                            this.rtc_bridge.send(RtcViewCommand::TriggerKeybindAction(
+                                KeybindAction::DisconnectCall,
+                            ));
                         }
                         _ => {}
                     }

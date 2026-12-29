@@ -890,21 +890,48 @@ impl RatrixShell {
         if !self.rtc_state.connection.is_active() {
             return;
         }
-        self.dispatch_rtc(RtcViewCommand::SetMicMuted(!self.rtc_state.mic_muted));
+        self.dispatch_rtc(RtcViewCommand::TriggerKeybindAction(
+            crate::keybindings::KeybindAction::ToggleMute,
+        ));
     }
 
     pub fn toggle_deafen_keybind(&mut self) {
         if !self.rtc_state.connection.is_active() {
             return;
         }
-        self.dispatch_rtc(RtcViewCommand::SetDeafened(!self.rtc_state.deafened));
+        self.dispatch_rtc(RtcViewCommand::TriggerKeybindAction(
+            crate::keybindings::KeybindAction::ToggleDeafen,
+        ));
     }
 
     pub fn disconnect_call_keybind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.rtc_state.connection.is_active() {
             return;
         }
-        self.disconnect_call(window, cx);
+        self.outgoing_ringing_room_id = None;
+        if cx.has_global::<ForegroundCoordinator>() {
+            cx.global_mut::<ForegroundCoordinator>()
+                .outgoing_ringing_room_id = None;
+        }
+        let _ = close_popout_window_internally(cx);
+        self.popped_out_stream_key = None;
+        self.set_stage_fullscreen(false, window, cx);
+        self.encoder_rack_open = false;
+        self.screenshare_audio_popover_open = false;
+        self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
+        self.screenshare_audio_warning.dismiss();
+        if cx.has_global::<ForegroundCoordinator>() {
+            cx.global_mut::<ForegroundCoordinator>()
+                .screenshare_audio_warning
+                .dismiss();
+        }
+        self.dispatch_rtc(RtcViewCommand::TriggerKeybindAction(
+            crate::keybindings::KeybindAction::DisconnectCall,
+        ));
+        self.sync_ringtone_state(cx);
+        self.sync_video_viewport_visibility(window, cx);
+        cx.notify();
     }
 
     pub fn toggle_screenshare_keybind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -912,10 +939,27 @@ impl RatrixShell {
             return;
         }
         if self.rtc_state.active_screenshare.is_some() {
-            self.stop_screenshare(window, cx);
+            self.screenshare_audio_popover_open = false;
+            self.screenshare_audio_warning.dismiss();
+            if cx.has_global::<ForegroundCoordinator>() {
+                cx.global_mut::<ForegroundCoordinator>()
+                    .screenshare_audio_warning
+                    .dismiss();
+            }
+            self.dispatch_rtc(RtcViewCommand::TriggerKeybindAction(
+                crate::keybindings::KeybindAction::ToggleScreenshare,
+            ));
+            self.sync_video_viewport_visibility(window, cx);
+            cx.notify();
         } else if self.encoder_rack_open {
+            self.dispatch_rtc(RtcViewCommand::TriggerKeybindAction(
+                crate::keybindings::KeybindAction::ToggleScreenshare,
+            ));
             self.close_encoder_rack(cx);
         } else {
+            self.dispatch_rtc(RtcViewCommand::TriggerKeybindAction(
+                crate::keybindings::KeybindAction::ToggleScreenshare,
+            ));
             self.open_encoder_rack(EncoderRackTab::Encoder, cx);
         }
     }

@@ -28,8 +28,9 @@ use ratrix_core::{
 use ratrix_media::{
     decode_soundboard_audio, sanitize_cue_sounds_volume, start_platform_audio_device_watcher,
     AudioDeviceDirection, AudioDeviceWatcherHandle, CallCue, CallCuePlaybackDecision,
-    CallCueSettings, CallCueTracker, DecodedSoundClip, GlobalPttSession, HardwareCapabilities,
-    PttEvent, StaticHardwareProbe, SyntheticCaptureConfig, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
+    CallCueSettings, CallCueTracker, DecodedSoundClip, GlobalHotkeyEvent, GlobalHotkeySpec,
+    GlobalHotkeysSession, GlobalPttSession, HardwareCapabilities, PttEvent, StaticHardwareProbe,
+    SyntheticCaptureConfig, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
 };
 use ratrix_rtc::{
     create_rtc_bridge, probe_livekit_runtime_encoders, run_rtc_actor, sender_audio_key,
@@ -42,6 +43,7 @@ use ratrix_rtc::{
 use ratrix_ui::{
     create_rtc_view_bridge, create_ui_video_slot,
     rtc_bridge::{UiAudioStreamKind, UiCallCuePreview},
+    GlobalHotkeyDeduplicator, GlobalHotkeysStatus, HotkeyTriggerSource, KeybindAction,
     RtcViewBridge, RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiCallConnectionState,
     UiMicMeter, UiPttConfig, UiRtcState, UiVideoFrameSender, UiVoiceInputMode,
 };
@@ -53,9 +55,11 @@ use tokio::{
 use crate::prefs::{persist_os_gpu_preference_on_save, save_rtc_prefs, PersistedRtcPrefs};
 
 use audio_and_ptt::{
-    abort_all_video_forwarders, abort_local_preview_forwarder, refresh_audio_devices,
-    start_idle_mic_test, stop_host_ptt, stop_idle_mic_test, stop_video_forwarder,
-    sync_audio_selection_voice_profile, sync_host_ptt_session, AudioDeviceWatchState,
+    abort_all_video_forwarders, abort_local_preview_forwarder, build_desired_global_hotkey_specs,
+    refresh_audio_devices, start_idle_mic_test, stop_host_global_hotkeys, stop_host_ptt,
+    stop_idle_mic_test, stop_video_forwarder, sync_audio_selection_voice_profile,
+    sync_host_global_hotkeys_session, sync_host_ptt_session, sync_ptt_config_from_global_status,
+    unifies_ptt_in_global_hotkeys_session, AudioDeviceWatchState,
 };
 use capture_host::{
     apply_selection_from_config, clear_discovered_targets, clear_portal_restore_token,
@@ -72,7 +76,9 @@ use video_preview::{convert_local_preview_frame_shared_with_pool, LocalPreviewBu
 
 #[cfg(test)]
 use audio_and_ptt::{
-    default_device_name, sync_host_ptt_session_with, HostPttBackend, HostPttSessionHandle,
+    default_device_name, sync_host_global_hotkeys_session_with, sync_host_ptt_session_with,
+    HostGlobalHotkeysBackend, HostGlobalHotkeysSessionHandle, HostGlobalHotkeysStart,
+    HostPttBackend, HostPttSessionHandle,
 };
 #[cfg(test)]
 use capture_host::{reconcile_caps_and_prefs, RuntimeEncoderProbeFn};
@@ -81,7 +87,6 @@ use soundboard::SoundboardOutputBackend;
 #[cfg(test)]
 use video_preview::{convert_local_preview_frame_with_pool, LOCAL_PREVIEW_POOL_MAX_BUFFERS};
 
-use bridge_convert::merge_core_rtc_state;
 pub use bridge_convert::{
     from_call_telemetry, from_graphics_prefs, from_hardware_caps, from_screenshare_audio_filter,
     from_voice_input_mode, from_voice_profile, to_encoder_backend, to_screenshare_audio_filter,
@@ -91,6 +96,7 @@ pub use bridge_convert::{
 pub use bridge_convert::{
     from_encoder_backend, from_participant_state, from_video_codec, to_video_codec,
 };
+use bridge_convert::{from_global_hotkey_backend_status, merge_core_rtc_state};
 pub use video_preview::convert_raw_video_frame;
 #[allow(unused_imports)]
 pub use video_preview::{compute_preview_dimensions, convert_local_preview_frame};
@@ -361,6 +367,9 @@ async fn run_rtc_host_loop(
     }
 
     let mut ptt_session: Option<GlobalPttSession> = None;
+    let mut global_hotkeys_session: Option<GlobalHotkeysSession> = None;
+    let mut last_global_hotkey_specs: Vec<GlobalHotkeySpec> = Vec::new();
+    let mut hotkey_dedup = GlobalHotkeyDeduplicator::default();
     let mut video_forwarders: HashMap<(String, String), (UiVideoFrameSender, JoinHandle<()>)> =
         HashMap::new();
     let local_preview_enabled = Arc::new(AtomicBool::new(true));
@@ -407,6 +416,32 @@ async fn run_rtc_host_loop(
             }
         };
     let audio_device_watch_rx = audio_device_watcher.as_ref().map(|w| w.receiver());
+
+    // Activate any persisted opt-in global hotkeys on startup (strict zero-overhead fast path
+    // when `prefs.keybindings.global_enabled` is empty: spawns zero threads/connections/sessions).
+    {
+        let desired_specs = build_desired_global_hotkey_specs(
+            &prefs.keybindings,
+            prefs.voice_input_mode,
+            false,
+            &ui_state.ptt_config.preferred_trigger,
+            unifies_ptt_in_global_hotkeys_session(),
+        );
+        if sync_host_global_hotkeys_session(
+            desired_specs,
+            &mut last_global_hotkey_specs,
+            &mut ui_state.global_hotkeys_status,
+            &mut ui_state.ptt_config,
+            &mut global_hotkeys_session,
+            false,
+        )
+        .await
+        {
+            let _ = endpoints
+                .evt_tx
+                .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+        }
+    }
 
     // The first-run dual-GPU prompt lists encoders immediately, so reconcile up front for it.
     if ratrix_ui::rtc_bridge::should_show_dual_gpu_modal(
@@ -503,12 +538,32 @@ async fn run_rtc_host_loop(
                         }
                         matrix_backend.set_local_call_room(Some(room_id.clone()));
                         rtc_bridge.send(RtcCommand::JoinCall { room_id });
-                        sync_host_ptt_session(
-                            prefs.voice_input_mode,
-                            true,
-                            &mut ui_state.ptt_config,
-                            &mut ptt_session,
-                        ).await;
+                        if !unifies_ptt_in_global_hotkeys_session() {
+                            sync_host_ptt_session(
+                                prefs.voice_input_mode,
+                                true,
+                                &mut ui_state.ptt_config,
+                                &mut ptt_session,
+                            )
+                            .await;
+                        } else {
+                            let desired_specs = build_desired_global_hotkey_specs(
+                                &prefs.keybindings,
+                                prefs.voice_input_mode,
+                                true,
+                                &ui_state.ptt_config.preferred_trigger,
+                                true,
+                            );
+                            let _ = sync_host_global_hotkeys_session(
+                                desired_specs,
+                                &mut last_global_hotkey_specs,
+                                &mut ui_state.global_hotkeys_status,
+                                &mut ui_state.ptt_config,
+                                &mut global_hotkeys_session,
+                                false,
+                            )
+                            .await;
+                        }
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::ForceJoinCall { room_id } => {
@@ -548,12 +603,32 @@ async fn run_rtc_host_loop(
                         }
                         matrix_backend.set_local_call_room(Some(room_id.clone()));
                         rtc_bridge.send(RtcCommand::ForceJoinCall { room_id });
-                        sync_host_ptt_session(
-                            prefs.voice_input_mode,
-                            true,
-                            &mut ui_state.ptt_config,
-                            &mut ptt_session,
-                        ).await;
+                        if !unifies_ptt_in_global_hotkeys_session() {
+                            sync_host_ptt_session(
+                                prefs.voice_input_mode,
+                                true,
+                                &mut ui_state.ptt_config,
+                                &mut ptt_session,
+                            )
+                            .await;
+                        } else {
+                            let desired_specs = build_desired_global_hotkey_specs(
+                                &prefs.keybindings,
+                                prefs.voice_input_mode,
+                                true,
+                                &ui_state.ptt_config.preferred_trigger,
+                                true,
+                            );
+                            let _ = sync_host_global_hotkeys_session(
+                                desired_specs,
+                                &mut last_global_hotkey_specs,
+                                &mut ui_state.global_hotkeys_status,
+                                &mut ui_state.ptt_config,
+                                &mut global_hotkeys_session,
+                                false,
+                            )
+                            .await;
+                        }
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::CancelTakeoverPrompt => {
@@ -593,7 +668,26 @@ async fn run_rtc_host_loop(
                         );
                         rtc_bridge.send(RtcCommand::LeaveCall);
                         if !last_call_mic_meter.testing_idle_mic {
-                            stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                            if !unifies_ptt_in_global_hotkeys_session() {
+                                stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                            } else {
+                                let desired_specs = build_desired_global_hotkey_specs(
+                                    &prefs.keybindings,
+                                    prefs.voice_input_mode,
+                                    idle_mic_task.is_some(),
+                                    &ui_state.ptt_config.preferred_trigger,
+                                    true,
+                                );
+                                let _ = sync_host_global_hotkeys_session(
+                                    desired_specs,
+                                    &mut last_global_hotkey_specs,
+                                    &mut ui_state.global_hotkeys_status,
+                                    &mut ui_state.ptt_config,
+                                    &mut global_hotkeys_session,
+                                    false,
+                                )
+                                .await;
+                            }
                         }
                     }
                     RtcViewCommand::SetMicMuted(muted) => {
@@ -646,12 +740,34 @@ async fn run_rtc_host_loop(
                         );
                         ui_state.voice_input_mode = mode;
                         rtc_bridge.send(RtcCommand::SetVoiceInputMode(core_mode));
-                        sync_host_ptt_session(
-                            core_mode,
-                            ui_state.connection.is_active() || idle_mic_task.is_some(),
-                            &mut ui_state.ptt_config,
-                            &mut ptt_session,
-                        ).await;
+                        let ptt_should_run =
+                            ui_state.connection.is_active() || idle_mic_task.is_some();
+                        if !unifies_ptt_in_global_hotkeys_session() {
+                            sync_host_ptt_session(
+                                core_mode,
+                                ptt_should_run,
+                                &mut ui_state.ptt_config,
+                                &mut ptt_session,
+                            )
+                            .await;
+                        } else {
+                            let desired_specs = build_desired_global_hotkey_specs(
+                                &prefs.keybindings,
+                                core_mode,
+                                ptt_should_run,
+                                &ui_state.ptt_config.preferred_trigger,
+                                true,
+                            );
+                            let _ = sync_host_global_hotkeys_session(
+                                desired_specs,
+                                &mut last_global_hotkey_specs,
+                                &mut ui_state.global_hotkeys_status,
+                                &mut ui_state.ptt_config,
+                                &mut global_hotkeys_session,
+                                false,
+                            )
+                            .await;
+                        }
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::SetPttShortcut(trigger) => {
@@ -671,19 +787,41 @@ async fn run_rtc_host_loop(
                             ui_state.ptt_config.preferred_trigger = trimmed;
                         }
                         // Force re-bind if PTT session is currently active or user wants to verify binding now.
-                        stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
-                        sync_host_ptt_session(
-                            prefs.voice_input_mode,
-                            ui_state.connection.is_active() || idle_mic_task.is_some(),
-                            &mut ui_state.ptt_config,
-                            &mut ptt_session,
-                        ).await;
+                        let ptt_should_run =
+                            ui_state.connection.is_active() || idle_mic_task.is_some();
+                        if !unifies_ptt_in_global_hotkeys_session() {
+                            stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                            sync_host_ptt_session(
+                                prefs.voice_input_mode,
+                                ptt_should_run,
+                                &mut ui_state.ptt_config,
+                                &mut ptt_session,
+                            )
+                            .await;
+                        } else {
+                            let desired_specs = build_desired_global_hotkey_specs(
+                                &prefs.keybindings,
+                                prefs.voice_input_mode,
+                                ptt_should_run,
+                                &ui_state.ptt_config.preferred_trigger,
+                                true,
+                            );
+                            let _ = sync_host_global_hotkeys_session(
+                                desired_specs,
+                                &mut last_global_hotkey_specs,
+                                &mut ui_state.global_hotkeys_status,
+                                &mut ui_state.ptt_config,
+                                &mut global_hotkeys_session,
+                                true,
+                            )
+                            .await;
+                        }
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::SetKeybindings(mut keybindings) => {
                         keybindings.merge_missing_defaults();
                         let ptt_trigger = keybindings
-                            .get(ratrix_ui::KeybindAction::PushToTalk)
+                            .get(KeybindAction::PushToTalk)
                             .map(ratrix_ui::KeyChord::to_ptt_trigger_string);
                         let ptt_changed = prefs.ptt_preferred_trigger != ptt_trigger;
                         prefs.keybindings = keybindings;
@@ -696,18 +834,135 @@ async fn run_rtc_host_loop(
                         if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
                             tracing::warn!(%err, "Failed persisting keybindings");
                         }
-                        if ptt_changed {
+                        let ptt_should_run =
+                            ui_state.connection.is_active() || idle_mic_task.is_some();
+                        let mut status_changed = false;
+                        if ptt_changed && !unifies_ptt_in_global_hotkeys_session() {
                             stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
                             sync_host_ptt_session(
                                 prefs.voice_input_mode,
-                                ui_state.connection.is_active() || idle_mic_task.is_some(),
+                                ptt_should_run,
                                 &mut ui_state.ptt_config,
                                 &mut ptt_session,
                             )
                             .await;
+                            status_changed = true;
+                        }
+                        let desired_specs = build_desired_global_hotkey_specs(
+                            &prefs.keybindings,
+                            prefs.voice_input_mode,
+                            ptt_should_run,
+                            &ui_state.ptt_config.preferred_trigger,
+                            unifies_ptt_in_global_hotkeys_session(),
+                        );
+                        status_changed |= sync_host_global_hotkeys_session(
+                            desired_specs,
+                            &mut last_global_hotkey_specs,
+                            &mut ui_state.global_hotkeys_status,
+                            &mut ui_state.ptt_config,
+                            &mut global_hotkeys_session,
+                            false,
+                        )
+                        .await;
+                        if status_changed {
                             let _ = endpoints
                                 .evt_tx
                                 .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                        }
+                    }
+                    RtcViewCommand::TriggerKeybindAction(action) => {
+                        if hotkey_dedup.should_accept(action, HotkeyTriggerSource::InApp) {
+                            match action {
+                                KeybindAction::ToggleMute if ui_state.connection.is_active() => {
+                                    rtc_bridge.send(RtcCommand::SetMicMuted(!ui_state.mic_muted));
+                                }
+                                KeybindAction::ToggleDeafen if ui_state.connection.is_active() => {
+                                    let next = !ui_state.deafened;
+                                    soundboard_slot.set_deafened(next);
+                                    rtc_bridge.send(RtcCommand::SetDeafened(next));
+                                }
+                                KeybindAction::DisconnectCall
+                                    if ui_state.connection.is_active() =>
+                                {
+                                    if volume_prefs_dirty {
+                                        flush_volume_prefs_blocking(&store_dir, &prefs).await;
+                                        volume_prefs_dirty = false;
+                                        volume_prefs_flush_deadline = None;
+                                    }
+                                    let leave_cue = cue_tracker.on_local_disconnected(
+                                        ui_state.deafened,
+                                        &cue_settings_from_prefs(&prefs),
+                                    );
+                                    clear_portal_restore_token(&selection);
+                                    clear_synthetic_capture(&selection);
+                                    clear_discovered_targets(&selection);
+                                    soundboard_slot.reset().await;
+                                    soundboard_lru.clear();
+                                    if let Some(decision) = leave_cue {
+                                        one_shot_cues
+                                            .enqueue(
+                                                vec![decision.cue.as_decoded_clip()],
+                                                decision.gain,
+                                            )
+                                            .await;
+                                    }
+                                    abort_all_video_forwarders(&mut video_forwarders);
+                                    abort_local_preview_forwarder(
+                                        &mut local_preview_forwarder,
+                                        Some(&endpoints.evt_tx),
+                                    );
+                                    rtc_bridge.send(RtcCommand::LeaveCall);
+                                    if !last_call_mic_meter.testing_idle_mic {
+                                        if !unifies_ptt_in_global_hotkeys_session() {
+                                            stop_host_ptt(
+                                                &mut ptt_session,
+                                                &mut ui_state.ptt_config,
+                                            )
+                                            .await;
+                                        } else {
+                                            let desired_specs = build_desired_global_hotkey_specs(
+                                                &prefs.keybindings,
+                                                prefs.voice_input_mode,
+                                                idle_mic_task.is_some(),
+                                                &ui_state.ptt_config.preferred_trigger,
+                                                true,
+                                            );
+                                            let _ = sync_host_global_hotkeys_session(
+                                                desired_specs,
+                                                &mut last_global_hotkey_specs,
+                                                &mut ui_state.global_hotkeys_status,
+                                                &mut ui_state.ptt_config,
+                                                &mut global_hotkeys_session,
+                                                false,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                KeybindAction::ToggleScreenshare
+                                    if ui_state.connection.is_active()
+                                        && ui_state.active_screenshare.is_some() =>
+                                {
+                                    clear_portal_restore_token(&selection);
+                                    clear_synthetic_capture(&selection);
+                                    abort_local_preview_forwarder(
+                                        &mut local_preview_forwarder,
+                                        Some(&endpoints.evt_tx),
+                                    );
+                                    rtc_bridge.send(RtcCommand::StopScreenshare);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    RtcViewCommand::ConfigureGlobalHotkeysInPortal => {
+                        if let Some(ref sess) = global_hotkeys_session {
+                            if let Err(err) = sess.open_portal_configuration().await {
+                                tracing::info!(
+                                    %err,
+                                    "Wayland GlobalShortcuts portal configuration request did not open"
+                                );
+                            }
                         }
                     }
                     RtcViewCommand::SetPttPressed(pressed) => {
@@ -736,12 +991,39 @@ async fn run_rtc_host_loop(
                                 Ok((stop_tx, task)) => {
                                     idle_mic_stop_tx = Some(stop_tx);
                                     idle_mic_task = Some(task);
-                                    sync_host_ptt_session(
-                                        prefs.voice_input_mode,
-                                        true,
-                                        &mut ui_state.ptt_config,
-                                        &mut ptt_session,
-                                    ).await;
+                                    if !unifies_ptt_in_global_hotkeys_session() {
+                                        sync_host_ptt_session(
+                                            prefs.voice_input_mode,
+                                            true,
+                                            &mut ui_state.ptt_config,
+                                            &mut ptt_session,
+                                        )
+                                        .await;
+                                    } else {
+                                        let desired_specs = build_desired_global_hotkey_specs(
+                                            &prefs.keybindings,
+                                            prefs.voice_input_mode,
+                                            true,
+                                            &ui_state.ptt_config.preferred_trigger,
+                                            true,
+                                        );
+                                        if sync_host_global_hotkeys_session(
+                                            desired_specs,
+                                            &mut last_global_hotkey_specs,
+                                            &mut ui_state.global_hotkeys_status,
+                                            &mut ui_state.ptt_config,
+                                            &mut global_hotkeys_session,
+                                            false,
+                                        )
+                                        .await
+                                        {
+                                            let _ = endpoints.evt_tx.try_send(
+                                                RtcViewEvent::StateChanged(Arc::new(
+                                                    ui_state.clone(),
+                                                )),
+                                            );
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred {
@@ -755,7 +1037,26 @@ async fn run_rtc_host_loop(
                             ui_state.mic_test_loopback = false;
                             stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
                             if !ui_state.connection.is_active() {
-                                stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                                if !unifies_ptt_in_global_hotkeys_session() {
+                                    stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                                } else {
+                                    let desired_specs = build_desired_global_hotkey_specs(
+                                        &prefs.keybindings,
+                                        prefs.voice_input_mode,
+                                        false,
+                                        &ui_state.ptt_config.preferred_trigger,
+                                        true,
+                                    );
+                                    let _ = sync_host_global_hotkeys_session(
+                                        desired_specs,
+                                        &mut last_global_hotkey_specs,
+                                        &mut ui_state.global_hotkeys_status,
+                                        &mut ui_state.ptt_config,
+                                        &mut global_hotkeys_session,
+                                        false,
+                                    )
+                                    .await;
+                                }
                             }
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
@@ -980,7 +1281,26 @@ async fn run_rtc_host_loop(
                         if soundboard_slot.update_output_device(None).await {
                             spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
                         }
-                        stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                        if !unifies_ptt_in_global_hotkeys_session() {
+                            stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                        } else {
+                            let desired_specs = build_desired_global_hotkey_specs(
+                                &prefs.keybindings,
+                                prefs.voice_input_mode,
+                                false,
+                                &ui_state.ptt_config.preferred_trigger,
+                                true,
+                            );
+                            let _ = sync_host_global_hotkeys_session(
+                                desired_specs,
+                                &mut last_global_hotkey_specs,
+                                &mut ui_state.global_hotkeys_status,
+                                &mut ui_state.ptt_config,
+                                &mut global_hotkeys_session,
+                                false,
+                            )
+                            .await;
+                        }
 
                         if idle_mic_task.is_some() {
                             stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
@@ -1337,6 +1657,13 @@ async fn run_rtc_host_loop(
                         }
                         stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
                         stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                        stop_host_global_hotkeys(
+                            &mut global_hotkeys_session,
+                            &mut last_global_hotkey_specs,
+                            &mut ui_state.global_hotkeys_status,
+                            &mut ui_state.ptt_config,
+                        )
+                        .await;
                         abort_all_video_forwarders(&mut video_forwarders);
                         abort_local_preview_forwarder(&mut local_preview_forwarder, None);
                         rtc_bridge.send(RtcCommand::Shutdown);
@@ -1372,13 +1699,32 @@ async fn run_rtc_host_loop(
                             matches!(ui_state.connection, UiCallConnectionState::Connected);
                         let cue_settings = cue_settings_from_prefs(&prefs);
                         if is_connected && !was_connected {
-                            sync_host_ptt_session(
-                                prefs.voice_input_mode,
-                                true,
-                                &mut ui_state.ptt_config,
-                                &mut ptt_session,
-                            )
-                            .await;
+                            if !unifies_ptt_in_global_hotkeys_session() {
+                                sync_host_ptt_session(
+                                    prefs.voice_input_mode,
+                                    true,
+                                    &mut ui_state.ptt_config,
+                                    &mut ptt_session,
+                                )
+                                .await;
+                            } else {
+                                let desired_specs = build_desired_global_hotkey_specs(
+                                    &prefs.keybindings,
+                                    prefs.voice_input_mode,
+                                    true,
+                                    &ui_state.ptt_config.preferred_trigger,
+                                    true,
+                                );
+                                let _ = sync_host_global_hotkeys_session(
+                                    desired_specs,
+                                    &mut last_global_hotkey_specs,
+                                    &mut ui_state.global_hotkeys_status,
+                                    &mut ui_state.ptt_config,
+                                    &mut global_hotkeys_session,
+                                    false,
+                                )
+                                .await;
+                            }
                             if let Some(decision) = cue_tracker.on_local_connected(
                                 Instant::now(),
                                 ui_state.deafened,
@@ -1433,7 +1779,26 @@ async fn run_rtc_host_loop(
                                 Some(&endpoints.evt_tx),
                             );
                             if idle_mic_task.is_none() {
-                                stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                                if !unifies_ptt_in_global_hotkeys_session() {
+                                    stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                                } else {
+                                    let desired_specs = build_desired_global_hotkey_specs(
+                                        &prefs.keybindings,
+                                        prefs.voice_input_mode,
+                                        false,
+                                        &ui_state.ptt_config.preferred_trigger,
+                                        true,
+                                    );
+                                    let _ = sync_host_global_hotkeys_session(
+                                        desired_specs,
+                                        &mut last_global_hotkey_specs,
+                                        &mut ui_state.global_hotkeys_status,
+                                        &mut ui_state.ptt_config,
+                                        &mut global_hotkeys_session,
+                                        false,
+                                    )
+                                    .await;
+                                }
                             }
                         } else if ui_state.active_screenshare.is_none()
                             && local_preview_forwarder.is_some()
@@ -1767,6 +2132,152 @@ async fn run_rtc_host_loop(
                         PttEvent::BindingChanged { trigger_description, .. } => {
                             ui_state.ptt_config.bound_trigger = Some(trigger_description);
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                        }
+                    }
+                }
+            }
+            hotkey_ev = recv_opt_flume(global_hotkeys_session.as_ref().map(|s| s.events())) => {
+                if let Some(ev) = hotkey_ev {
+                    match ev {
+                        GlobalHotkeyEvent::Activated { shortcut_id, .. } => {
+                            if let Some(action) = KeybindAction::from_global_shortcut_id(&shortcut_id) {
+                                match action {
+                                    KeybindAction::PushToTalk => {
+                                        lock_unpoisoned(&idle_voice_gate).set_ptt_pressed(true, now_ms());
+                                        rtc_bridge.send(RtcCommand::SetPttPressed(true));
+                                    }
+                                    KeybindAction::ToggleMute
+                                    | KeybindAction::ToggleDeafen
+                                    | KeybindAction::DisconnectCall
+                                    | KeybindAction::ToggleScreenshare
+                                        if hotkey_dedup.should_accept(action, HotkeyTriggerSource::Global) =>
+                                    {
+                                        match action {
+                                            KeybindAction::ToggleMute if ui_state.connection.is_active() => {
+                                                rtc_bridge.send(RtcCommand::SetMicMuted(!ui_state.mic_muted));
+                                            }
+                                            KeybindAction::ToggleDeafen if ui_state.connection.is_active() => {
+                                                let next = !ui_state.deafened;
+                                                soundboard_slot.set_deafened(next);
+                                                rtc_bridge.send(RtcCommand::SetDeafened(next));
+                                            }
+                                            KeybindAction::DisconnectCall if ui_state.connection.is_active() => {
+                                                if volume_prefs_dirty {
+                                                    flush_volume_prefs_blocking(&store_dir, &prefs).await;
+                                                    volume_prefs_dirty = false;
+                                                    volume_prefs_flush_deadline = None;
+                                                }
+                                                let leave_cue = cue_tracker.on_local_disconnected(
+                                                    ui_state.deafened,
+                                                    &cue_settings_from_prefs(&prefs),
+                                                );
+                                                clear_portal_restore_token(&selection);
+                                                clear_synthetic_capture(&selection);
+                                                clear_discovered_targets(&selection);
+                                                soundboard_slot.reset().await;
+                                                soundboard_lru.clear();
+                                                if let Some(decision) = leave_cue {
+                                                    one_shot_cues
+                                                        .enqueue(vec![decision.cue.as_decoded_clip()], decision.gain)
+                                                        .await;
+                                                }
+                                                abort_all_video_forwarders(&mut video_forwarders);
+                                                abort_local_preview_forwarder(
+                                                    &mut local_preview_forwarder,
+                                                    Some(&endpoints.evt_tx),
+                                                );
+                                                rtc_bridge.send(RtcCommand::LeaveCall);
+                                                if !last_call_mic_meter.testing_idle_mic {
+                                                    if !unifies_ptt_in_global_hotkeys_session() {
+                                                        stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                                                    } else {
+                                                        let desired_specs = build_desired_global_hotkey_specs(
+                                                            &prefs.keybindings,
+                                                            prefs.voice_input_mode,
+                                                            idle_mic_task.is_some(),
+                                                            &ui_state.ptt_config.preferred_trigger,
+                                                            true,
+                                                        );
+                                                        let _ = sync_host_global_hotkeys_session(
+                                                            desired_specs,
+                                                            &mut last_global_hotkey_specs,
+                                                            &mut ui_state.global_hotkeys_status,
+                                                            &mut ui_state.ptt_config,
+                                                            &mut global_hotkeys_session,
+                                                            false,
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                            }
+                                            KeybindAction::ToggleScreenshare
+                                                if ui_state.connection.is_active()
+                                                    && ui_state.active_screenshare.is_some() =>
+                                            {
+                                                clear_portal_restore_token(&selection);
+                                                clear_synthetic_capture(&selection);
+                                                abort_local_preview_forwarder(
+                                                    &mut local_preview_forwarder,
+                                                    Some(&endpoints.evt_tx),
+                                                );
+                                                rtc_bridge.send(RtcCommand::StopScreenshare);
+                                            }
+                                            _ => {}
+                                        }
+                                        let _ = endpoints.evt_tx.try_send(
+                                            RtcViewEvent::GlobalHotkeyTriggered { action },
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        GlobalHotkeyEvent::Deactivated { shortcut_id, .. } => {
+                            if KeybindAction::from_global_shortcut_id(&shortcut_id)
+                                == Some(KeybindAction::PushToTalk)
+                            {
+                                lock_unpoisoned(&idle_voice_gate).set_ptt_pressed(false, now_ms());
+                                rtc_bridge.send(RtcCommand::SetPttPressed(false));
+                            }
+                        }
+                        GlobalHotkeyEvent::BindingsChanged { bound_triggers } => {
+                            let mapped: BTreeMap<KeybindAction, String> = bound_triggers
+                                .iter()
+                                .filter_map(|(id, trig)| {
+                                    KeybindAction::from_global_shortcut_id(id)
+                                        .map(|a| (a, trig.clone()))
+                                })
+                                .collect();
+                            if let Some(ptt_trig) = mapped.get(&KeybindAction::PushToTalk) {
+                                ui_state.ptt_config.bound_trigger = Some(ptt_trig.clone());
+                            }
+                            if let GlobalHotkeysStatus::PortalConfigured {
+                                bound_triggers: ref mut existing,
+                                ..
+                            } = ui_state.global_hotkeys_status
+                            {
+                                *existing = mapped;
+                            }
+                            let _ = endpoints
+                                .evt_tx
+                                .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                        }
+                        GlobalHotkeyEvent::StatusChanged(backend_status) => {
+                            let next_status = from_global_hotkey_backend_status(&backend_status);
+                            ui_state.global_hotkeys_status = next_status;
+                            if unifies_ptt_in_global_hotkeys_session() {
+                                let ptt_reg = last_global_hotkey_specs
+                                    .iter()
+                                    .any(|s| s.id == "ratrix-ptt");
+                                sync_ptt_config_from_global_status(
+                                    &ui_state.global_hotkeys_status,
+                                    ptt_reg,
+                                    &mut ui_state.ptt_config,
+                                );
+                            }
+                            let _ = endpoints
+                                .evt_tx
+                                .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
                     }
                 }

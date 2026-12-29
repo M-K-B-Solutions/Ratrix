@@ -9,7 +9,7 @@ use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, Sh
 use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
-    keybindings::{KeybindAction, KeybindGroup},
+    keybindings::{GlobalHotkeysStatusTone, KeybindAction, KeybindGroup},
     shell::RatrixShell,
     style::{
         mono_cta_button, mono_ghost_button, mono_hairline_h, mono_rgb, mono_section_overline,
@@ -24,6 +24,8 @@ pub(super) fn render_keybindings_tab(
     let recording_action = shell.keybind_recorder.recording_action;
     let pending_conflict = shell.keybind_recorder.pending_conflict.clone();
     let status_notice = shell.keybind_recorder.status_notice.clone();
+    let global_status = &shell.rtc_state().global_hotkeys_status;
+    let global_status_view = global_status.project();
 
     let groups: Vec<AnyElement> = KeybindGroup::ALL
         .into_iter()
@@ -34,12 +36,18 @@ pub(super) fn render_keybindings_tab(
                     let is_recording = recording_action == Some(action);
                     let bound_chord = shell.keybindings.get(action);
                     let is_bound = bound_chord.is_some();
+                    let is_global_eligible = action.is_global_eligible();
+                    let is_global_enabled = shell.keybindings.is_global_enabled(action);
+                    let is_global_conflicted = global_status.is_action_conflicted(action);
+                    let portal_trigger =
+                        global_status.portal_trigger_for(action).map(str::to_owned);
                     let badge_text = if is_recording {
                         "[PRESS KEYS...]".to_owned()
                     } else {
                         shell.keybindings.badge_for(action)
                     };
                     let row_id = SharedString::from(format!("settings-kb-row-{action:?}"));
+                    let global_id = SharedString::from(format!("settings-kb-global-{action:?}"));
                     let record_id = SharedString::from(format!("settings-kb-rec-{action:?}"));
                     let clear_id = SharedString::from(format!("settings-kb-clr-{action:?}"));
 
@@ -62,11 +70,38 @@ pub(super) fn render_keybindings_tab(
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(mono_rgb(palette::PURE_WHITE))
-                                        .child(action.label()),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(spacing::SPACE_2))
+                                        .child(
+                                            div()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_XS))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                                .child(action.label()),
+                                        )
+                                        .when_some(portal_trigger, |hdr, trig| {
+                                            hdr.child(
+                                                div()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .text_color(semantic_rgb(semantic::OK_FG))
+                                                    .child(SharedString::from(format!(
+                                                        "PORTAL: {trig}"
+                                                    ))),
+                                            )
+                                        })
+                                        .when(is_global_conflicted, |hdr| {
+                                            hdr.child(
+                                                div()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(semantic_rgb(semantic::WARN_FG))
+                                                    .child("[CONFLICT]"),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -82,6 +117,32 @@ pub(super) fn render_keybindings_tab(
                                 .items_center()
                                 .gap(px(spacing::SPACE_2))
                                 .flex_shrink_0()
+                                .when(is_global_eligible, |controls| {
+                                    controls.child(
+                                        mono_toggle_button(
+                                            global_id,
+                                            if is_global_enabled {
+                                                "[GLOBAL: ON]"
+                                            } else {
+                                                "[GLOBAL]"
+                                            },
+                                            is_global_enabled,
+                                        )
+                                        .when(is_global_conflicted, |btn| {
+                                            btn.bg(semantic_rgb(semantic::WARN_BG))
+                                                .border_color(semantic_rgb(semantic::WARN_BORDER))
+                                                .text_color(semantic_rgb(semantic::WARN_FG))
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_keybind_global_scope(action, cx);
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .px(px(spacing::SPACE_2))
@@ -208,6 +269,75 @@ pub(super) fn render_keybindings_tab(
                         })),
                 ),
         )
+        .child({
+            let (row_bg, row_border, badge_fg) = match global_status_view.tone {
+                GlobalHotkeysStatusTone::Neutral => (
+                    mono_rgb(palette::BG_BASE),
+                    mono_rgb(palette::BORDER_SUBTLE),
+                    mono_rgb(palette::TEXT_SECONDARY),
+                ),
+                GlobalHotkeysStatusTone::Ok => (
+                    semantic_rgb(semantic::OK_BG),
+                    semantic_rgb(semantic::OK_BORDER),
+                    semantic_rgb(semantic::OK_FG),
+                ),
+                GlobalHotkeysStatusTone::Warn => (
+                    semantic_rgb(semantic::WARN_BG),
+                    semantic_rgb(semantic::WARN_BORDER),
+                    semantic_rgb(semantic::WARN_FG),
+                ),
+            };
+            div()
+                .id("settings-keybinds-global-status-row")
+                .w_full()
+                .p(px(spacing::SPACE_2))
+                .bg(row_bg)
+                .border_1()
+                .border_color(row_border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(badge_fg)
+                                .child(SharedString::from(global_status_view.badge)),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(global_status_view.summary)),
+                        ),
+                )
+                .when(global_status_view.show_configure_portal_button, |row| {
+                    row.child(
+                        mono_cta_button(
+                            "settings-keybinds-configure-portal",
+                            "[CONFIGURE IN SYSTEM PORTAL]",
+                            true,
+                        )
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.configure_global_hotkeys_in_portal();
+                        })),
+                    )
+                })
+        })
         .when_some(pending_conflict, |col, conflict| {
             let msg = format!(
                 "Conflict: {} is already bound to {}. Reassign to {} (clears {})?",

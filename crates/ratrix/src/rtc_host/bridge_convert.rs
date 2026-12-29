@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 
 use ratrix_media::{
-    sanitize_cue_sounds_volume, EncoderBackend, EncoderCapability, GpuClass, GpuInfo, GpuVendor,
-    HardwareCapabilities, ScreenshareAudioFilter, ScreenshareAudioFilterMode, VideoCodec,
+    sanitize_cue_sounds_volume, EncoderBackend, EncoderCapability, GlobalHotkeyBackendStatus,
+    GlobalHotkeyChord, GlobalHotkeyModifiers, GpuClass, GpuInfo, GpuVendor, HardwareCapabilities,
+    ScreenshareAudioFilter, ScreenshareAudioFilterMode, VideoCodec,
 };
 use ratrix_rtc::{
     validate_mic_input_gain, CallConnectionState, CallE2eeStatus, CallTelemetry, FrameRatePreset,
@@ -13,12 +14,12 @@ use ratrix_rtc::{
     VoiceInputMode, VoiceProfile,
 };
 use ratrix_ui::{
-    UiAudioDeviceInfo, UiCallConnectionState, UiCallE2eeStatus, UiCallTakeoverPrompt,
-    UiCallTelemetry, UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset, UiGpuClass,
-    UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities, UiParticipantAudio,
-    UiParticipantState, UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState,
-    UiScreenshareAudioFilter, UiScreenshareAudioFilterMode, UiScreenshareConfig, UiVideoCodec,
-    UiVoiceInputMode, UiVoiceProfile,
+    GlobalHotkeysStatus, KeyChord, KeybindAction, UiAudioDeviceInfo, UiCallConnectionState,
+    UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry, UiEncoderBackend, UiEncoderCapability,
+    UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities,
+    UiParticipantAudio, UiParticipantState, UiResolutionPreset, UiResolvedScreensharePlan,
+    UiRtcState, UiScreenshareAudioFilter, UiScreenshareAudioFilterMode, UiScreenshareConfig,
+    UiVideoCodec, UiVoiceInputMode, UiVoiceProfile,
 };
 
 use crate::prefs::PersistedRtcPrefs;
@@ -88,6 +89,71 @@ pub(super) fn merge_core_rtc_state(
                 message: p.message.clone(),
             });
     ui.last_error = core.last_error.clone();
+}
+
+pub(super) fn to_media_hotkey_chord(chord: &KeyChord) -> Option<GlobalHotkeyChord> {
+    GlobalHotkeyChord::new(
+        GlobalHotkeyModifiers {
+            control: chord.modifiers.control,
+            alt: chord.modifiers.alt,
+            shift: chord.modifiers.shift,
+            platform: chord.modifiers.platform,
+        },
+        &chord.key,
+    )
+}
+
+pub(super) fn from_global_hotkey_backend_status(
+    status: &GlobalHotkeyBackendStatus,
+) -> GlobalHotkeysStatus {
+    match status {
+        GlobalHotkeyBackendStatus::Inactive => GlobalHotkeysStatus::Inactive,
+        GlobalHotkeyBackendStatus::Active {
+            backend,
+            registered_ids,
+        } => GlobalHotkeysStatus::Active {
+            backend: backend.clone(),
+            registered_count: registered_ids.len(),
+        },
+        GlobalHotkeyBackendStatus::PortalConfigured {
+            registered_ids,
+            can_configure_in_portal,
+            bound_triggers,
+        } => {
+            let mapped_triggers = bound_triggers
+                .iter()
+                .filter_map(|(id, trigger)| {
+                    KeybindAction::from_global_shortcut_id(id)
+                        .map(|action| (action, trigger.clone()))
+                })
+                .collect();
+            GlobalHotkeysStatus::PortalConfigured {
+                registered_count: registered_ids.len(),
+                can_configure_in_portal: *can_configure_in_portal,
+                bound_triggers: mapped_triggers,
+            }
+        }
+        GlobalHotkeyBackendStatus::Unsupported { reason } => GlobalHotkeysStatus::Unsupported {
+            reason: reason.clone(),
+        },
+        GlobalHotkeyBackendStatus::Conflict {
+            backend,
+            conflict_ids,
+            registered_ids,
+            detail,
+        } => {
+            let actions = conflict_ids
+                .iter()
+                .filter_map(|id| KeybindAction::from_global_shortcut_id(id))
+                .collect();
+            GlobalHotkeysStatus::Conflict {
+                actions,
+                backend: backend.clone(),
+                registered_count: registered_ids.len(),
+                detail: (!detail.trim().is_empty()).then(|| detail.clone()),
+            }
+        }
+    }
 }
 
 pub fn from_graphics_prefs(

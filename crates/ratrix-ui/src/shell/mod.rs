@@ -137,6 +137,13 @@ actions!(
 /// Matches `assets/linux/dev.ratrix.Ratrix.desktop`.
 pub const MAIN_WINDOW_APP_ID: &str = "dev.ratrix.Ratrix";
 
+pub(crate) fn accept_in_app_keybind_trigger_from_view(
+    action: KeybindAction,
+    cx: &mut gpui::App,
+) -> bool {
+    coordinator::accept_in_app_keybind_trigger(action, cx)
+}
+
 struct WindowLifecycleState {
     tray_available: bool,
     main_window_hidden: bool,

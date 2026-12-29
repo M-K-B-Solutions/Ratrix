@@ -13,8 +13,10 @@ use std::{
 
 use ratrix_media::{
     is_dummy_or_null_sink, normalize_audio_devices, AudioChannels, AudioDeviceChangeEvent,
-    AudioDeviceChangeKind, AudioDeviceDirection, AudioDeviceInfo, GlobalPttBackend,
-    GlobalPttSession, HardwareCapabilities, MediaError, PlatformGlobalPtt, PttShortcutSpec,
+    AudioDeviceChangeKind, AudioDeviceDirection, AudioDeviceInfo, GlobalHotkeyBackendStatus,
+    GlobalHotkeySpec, GlobalHotkeysBackend, GlobalHotkeysSession, GlobalHotkeysStartOutcome,
+    GlobalPttBackend, GlobalPttSession, HardwareCapabilities, MediaError, PlatformGlobalHotkeys,
+    PlatformGlobalPtt, PttShortcutSpec,
 };
 use ratrix_rtc::{
     enumerate_cpal_audio_devices, AudioDeviceSelection, CpalAudioDevice, LocalAudioDevice,
@@ -22,11 +24,17 @@ use ratrix_rtc::{
 };
 use ratrix_ui::{
     rtc_bridge::{UiAudioDeviceDirection, UiAudioDeviceNotice},
-    RtcViewEvent, UiMicMeter, UiPttConfig, UiRtcState, UiVideoFrameSender,
+    GlobalHotkeysStatus, KeyChord, KeybindAction, KeybindingsConfig, RtcViewEvent, UiMicMeter,
+    UiPttConfig, UiRtcState, UiVideoFrameSender,
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 
-use super::{bridge_convert::from_hardware_caps, lock_unpoisoned, now_ms};
+use super::{
+    bridge_convert::{
+        from_global_hotkey_backend_status, from_hardware_caps, to_media_hotkey_chord,
+    },
+    lock_unpoisoned, now_ms,
+};
 
 const IDLE_MIC_METER_THROTTLE_MS: u64 = 50;
 
@@ -129,6 +137,281 @@ async fn stop_host_ptt_with<S: HostPttSessionHandle>(
         sess.stop_async().await;
     }
     ptt_config.backend_status = "STANDBY".to_owned();
+}
+
+/// Whether the current OS unifies Push-to-Talk (`ratrix-ptt`) inside the single shared global
+/// hotkeys session (`true` on Linux Wayland/X11; `false` on Windows where Raw Input handles PTT
+/// key-up without swallowing game keys while `RegisterHotKey` handles discrete action hotkeys).
+#[inline]
+pub(super) const fn unifies_ptt_in_global_hotkeys_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        true
+    }
+    #[cfg(target_os = "windows")]
+    {
+        false
+    }
+}
+
+/// Builds the ordered list of OS global hotkey specifications for enabled actions.
+/// Returns an empty `Vec` when no global hotkeys (and no active unified PTT) are enabled,
+/// guaranteeing the zero-idle-overhead fast path.
+pub(super) fn build_desired_global_hotkey_specs(
+    keybindings: &KeybindingsConfig,
+    voice_input_mode: VoiceInputMode,
+    ptt_should_run: bool,
+    ptt_preferred_trigger: &str,
+    include_ptt_in_unified_session: bool,
+) -> Vec<GlobalHotkeySpec> {
+    let mut specs = Vec::new();
+    for action in [
+        KeybindAction::ToggleMute,
+        KeybindAction::ToggleDeafen,
+        KeybindAction::DisconnectCall,
+        KeybindAction::ToggleScreenshare,
+    ] {
+        if !keybindings.is_global_enabled(action) {
+            continue;
+        }
+        let Some(id) = action.global_shortcut_id() else {
+            continue;
+        };
+        let chord = keybindings.get(action).and_then(to_media_hotkey_chord);
+        specs.push(GlobalHotkeySpec {
+            id: id.to_owned(),
+            description: action.global_shortcut_description().to_owned(),
+            chord,
+            is_hold: false,
+        });
+    }
+
+    if include_ptt_in_unified_session {
+        let ptt_mode_active =
+            ptt_should_run && matches!(voice_input_mode, VoiceInputMode::PushToTalk { .. });
+        if ptt_mode_active || keybindings.is_global_enabled(KeybindAction::PushToTalk) {
+            let ptt_chord = keybindings
+                .get(KeybindAction::PushToTalk)
+                .cloned()
+                .or_else(|| KeyChord::parse_trigger_string(ptt_preferred_trigger))
+                .and_then(|c| to_media_hotkey_chord(&c));
+            specs.push(GlobalHotkeySpec {
+                id: "ratrix-ptt".to_owned(),
+                description: KeybindAction::PushToTalk
+                    .global_shortcut_description()
+                    .to_owned(),
+                chord: ptt_chord,
+                is_hold: true,
+            });
+        }
+    }
+
+    specs
+}
+
+pub(super) trait HostGlobalHotkeysSessionHandle: Send + 'static {
+    fn status(&self) -> &GlobalHotkeyBackendStatus;
+    fn reconfigure_async(
+        &mut self,
+        specs: Vec<GlobalHotkeySpec>,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<Option<GlobalHotkeyBackendStatus>, MediaError>> + Send + '_>,
+    >;
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+impl HostGlobalHotkeysSessionHandle for GlobalHotkeysSession {
+    fn status(&self) -> &GlobalHotkeyBackendStatus {
+        GlobalHotkeysSession::status(self)
+    }
+
+    fn reconfigure_async(
+        &mut self,
+        specs: Vec<GlobalHotkeySpec>,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<Option<GlobalHotkeyBackendStatus>, MediaError>> + Send + '_>,
+    > {
+        Box::pin(async move { self.reconfigure(specs).await })
+    }
+
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = self.stop().await;
+        })
+    }
+}
+
+pub(super) enum HostGlobalHotkeysStart<S> {
+    Inactive,
+    Started(S),
+    Unsupported { reason: String },
+}
+
+pub(super) trait HostGlobalHotkeysBackend: Send + Sync {
+    type Session: HostGlobalHotkeysSessionHandle;
+
+    fn start(
+        &self,
+        specs: Vec<GlobalHotkeySpec>,
+    ) -> impl Future<Output = HostGlobalHotkeysStart<Self::Session>> + Send;
+}
+
+impl HostGlobalHotkeysBackend for PlatformGlobalHotkeys {
+    type Session = GlobalHotkeysSession;
+
+    async fn start(&self, specs: Vec<GlobalHotkeySpec>) -> HostGlobalHotkeysStart<Self::Session> {
+        match GlobalHotkeysBackend::start(self, specs).await {
+            GlobalHotkeysStartOutcome::Inactive => HostGlobalHotkeysStart::Inactive,
+            GlobalHotkeysStartOutcome::Started(sess) => HostGlobalHotkeysStart::Started(sess),
+            GlobalHotkeysStartOutcome::Unsupported { reason } => {
+                HostGlobalHotkeysStart::Unsupported { reason }
+            }
+        }
+    }
+}
+
+pub(super) fn sync_ptt_config_from_global_status(
+    status: &GlobalHotkeysStatus,
+    ptt_registered: bool,
+    ptt_config: &mut UiPttConfig,
+) {
+    if !ptt_registered {
+        ptt_config.backend_status = "STANDBY".to_owned();
+        return;
+    }
+    match status {
+        GlobalHotkeysStatus::Inactive => {
+            ptt_config.backend_status = "STANDBY".to_owned();
+        }
+        GlobalHotkeysStatus::Active { .. } => {
+            ptt_config.backend_status = "ACTIVE".to_owned();
+        }
+        GlobalHotkeysStatus::PortalConfigured { bound_triggers, .. } => {
+            ptt_config.backend_status = "ACTIVE".to_owned();
+            if let Some(trig) = bound_triggers.get(&KeybindAction::PushToTalk) {
+                ptt_config.bound_trigger = Some(trig.clone());
+            }
+        }
+        GlobalHotkeysStatus::Unsupported { reason } => {
+            ptt_config.backend_status = format!("UNAVAILABLE ({reason})");
+        }
+        GlobalHotkeysStatus::Conflict { actions, .. } => {
+            if actions.contains(&KeybindAction::PushToTalk) {
+                ptt_config.backend_status = "CONFLICT".to_owned();
+            } else {
+                ptt_config.backend_status = "ACTIVE".to_owned();
+            }
+        }
+    }
+}
+
+pub(super) async fn sync_host_global_hotkeys_session(
+    desired_specs: Vec<GlobalHotkeySpec>,
+    last_specs: &mut Vec<GlobalHotkeySpec>,
+    status_out: &mut GlobalHotkeysStatus,
+    ptt_config: &mut UiPttConfig,
+    session: &mut Option<GlobalHotkeysSession>,
+    force_restart: bool,
+) -> bool {
+    sync_host_global_hotkeys_session_with(
+        &PlatformGlobalHotkeys,
+        desired_specs,
+        last_specs,
+        status_out,
+        ptt_config,
+        session,
+        unifies_ptt_in_global_hotkeys_session(),
+        force_restart,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn sync_host_global_hotkeys_session_with<B: HostGlobalHotkeysBackend>(
+    backend: &B,
+    desired_specs: Vec<GlobalHotkeySpec>,
+    last_specs: &mut Vec<GlobalHotkeySpec>,
+    status_out: &mut GlobalHotkeysStatus,
+    ptt_config: &mut UiPttConfig,
+    session: &mut Option<B::Session>,
+    sync_ptt_status: bool,
+    force_restart: bool,
+) -> bool {
+    let ptt_requested = desired_specs.iter().any(|s| s.id == "ratrix-ptt");
+
+    if desired_specs.is_empty() {
+        let had_session = session.is_some();
+        let was_active = *status_out != GlobalHotkeysStatus::Inactive;
+        if let Some(mut sess) = session.take() {
+            sess.stop_async().await;
+        }
+        last_specs.clear();
+        *status_out = GlobalHotkeysStatus::Inactive;
+        if sync_ptt_status {
+            sync_ptt_config_from_global_status(status_out, false, ptt_config);
+        }
+        return had_session || was_active;
+    }
+
+    if !force_restart && *last_specs == desired_specs {
+        return false;
+    }
+
+    // Attempt zero-respawn live reconfigure if a session is already running.
+    if !force_restart {
+        if let Some(sess) = session.as_mut() {
+            if let Ok(Some(next_backend_status)) =
+                sess.reconfigure_async(desired_specs.clone()).await
+            {
+                let next_status = from_global_hotkey_backend_status(&next_backend_status);
+                *last_specs = desired_specs;
+                *status_out = next_status;
+                if sync_ptt_status {
+                    sync_ptt_config_from_global_status(status_out, ptt_requested, ptt_config);
+                }
+                return true;
+            }
+        }
+    }
+
+    if let Some(mut sess) = session.take() {
+        sess.stop_async().await;
+    }
+
+    *last_specs = desired_specs.clone();
+    match backend.start(desired_specs).await {
+        HostGlobalHotkeysStart::Inactive => {
+            *status_out = GlobalHotkeysStatus::Inactive;
+        }
+        HostGlobalHotkeysStart::Started(sess) => {
+            *status_out = from_global_hotkey_backend_status(sess.status());
+            *session = Some(sess);
+        }
+        HostGlobalHotkeysStart::Unsupported { reason } => {
+            *status_out = GlobalHotkeysStatus::Unsupported { reason };
+        }
+    }
+
+    if sync_ptt_status {
+        sync_ptt_config_from_global_status(status_out, ptt_requested, ptt_config);
+    }
+    true
+}
+
+pub(super) async fn stop_host_global_hotkeys(
+    session: &mut Option<GlobalHotkeysSession>,
+    last_specs: &mut Vec<GlobalHotkeySpec>,
+    status_out: &mut GlobalHotkeysStatus,
+    ptt_config: &mut UiPttConfig,
+) {
+    if let Some(mut sess) = session.take() {
+        sess.stop_async().await;
+    }
+    last_specs.clear();
+    *status_out = GlobalHotkeysStatus::Inactive;
+    if unifies_ptt_in_global_hotkeys_session() {
+        ptt_config.backend_status = "STANDBY".to_owned();
+    }
 }
 
 /// Combines the platform probe with `cpal`'s enumeration into the selectable device list.

@@ -74,6 +74,7 @@ fn default_mic_input_gain() -> f32 {
 fn empty_keybindings_for_upgrade() -> KeybindingsConfig {
     KeybindingsConfig {
         bindings: BTreeMap::new(),
+        global_enabled: BTreeSet::new(),
     }
 }
 
@@ -1557,5 +1558,71 @@ mod tests {
         save_rtc_prefs(dir.path(), &merged).expect("save merged");
         let reloaded = load_rtc_prefs(dir.path());
         assert_eq!(reloaded.keybindings, merged.keybindings);
+    }
+
+    #[test]
+    fn global_hotkey_flags_backward_compatible_upgrade_sanitization_and_roundtrip() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. Legacy M3A `rtc_prefs.json` with `keybindings.bindings` but no `global_enabled`
+        //    upgrades cleanly with ALL newly added global actions defaulting to OFF.
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            r#"{
+                "keybindings": {
+                    "bindings": {
+                        "toggle_mute": {
+                            "modifiers": { "control": true, "alt": false, "shift": true, "platform": false },
+                            "key": "m"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("write m3a prefs");
+        let upgraded = load_rtc_prefs(dir.path());
+        assert!(!upgraded.keybindings.has_any_global_enabled());
+        assert!(!upgraded
+            .keybindings
+            .is_global_enabled(KeybindAction::ToggleMute));
+        assert!(!upgraded
+            .keybindings
+            .is_global_enabled(KeybindAction::ToggleDeafen));
+        assert!(!upgraded
+            .keybindings
+            .is_global_enabled(KeybindAction::DisconnectCall));
+        assert!(!upgraded
+            .keybindings
+            .is_global_enabled(KeybindAction::ToggleScreenshare));
+
+        // 2. Sanitization drops non-global-eligible actions while preserving valid opt-ins.
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            r#"{
+                "keybindings": {
+                    "global_enabled": ["toggle_mute", "disconnect_call", "quick_switcher"]
+                }
+            }"#,
+        )
+        .expect("write global_enabled prefs");
+        let loaded = load_rtc_prefs(dir.path());
+        assert!(loaded
+            .keybindings
+            .is_global_enabled(KeybindAction::ToggleMute));
+        assert!(loaded
+            .keybindings
+            .is_global_enabled(KeybindAction::DisconnectCall));
+        assert!(!loaded
+            .keybindings
+            .global_enabled
+            .contains(&KeybindAction::QuickSwitcher));
+
+        // 3. Round-trip save/load preserves opt-in global flags.
+        save_rtc_prefs(dir.path(), &loaded).expect("save global_enabled");
+        let reloaded = load_rtc_prefs(dir.path());
+        assert_eq!(
+            reloaded.keybindings.global_enabled,
+            loaded.keybindings.global_enabled
+        );
     }
 }
