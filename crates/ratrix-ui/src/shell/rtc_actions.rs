@@ -1577,6 +1577,58 @@ impl RatrixShell {
         self.report_main_viewport_state(cx);
     }
 
+    pub fn handle_stream_zoom_scroll(&mut self, ev: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        if self.remote_stream_context_menu.is_some()
+            || self.local_preview.context_menu_pos.is_some()
+        {
+            return;
+        }
+        self.video_viewport.update(cx, |vp, cx| {
+            vp.handle_scroll_wheel(ev, cx);
+        });
+    }
+
+    #[inline]
+    pub fn is_stream_zoom_dragging(&self, cx: &App) -> bool {
+        self.video_viewport.read(cx).is_zoom_dragging()
+    }
+
+    pub fn start_stream_zoom_drag(
+        &mut self,
+        pointer_x: f32,
+        pointer_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.video_viewport.update(cx, |vp, cx| {
+            vp.start_zoom_drag(pointer_x, pointer_y, cx);
+        });
+    }
+
+    pub fn update_stream_zoom_drag(
+        &mut self,
+        pointer_x: f32,
+        pointer_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.video_viewport.update(cx, |vp, cx| {
+            vp.update_zoom_drag(pointer_x, pointer_y, cx);
+        });
+    }
+
+    pub fn finish_stream_zoom_drag(&mut self, cx: &mut Context<Self>) {
+        if self.video_viewport.read(cx).is_zoom_dragging() {
+            self.video_viewport.update(cx, |vp, cx| {
+                vp.finish_zoom_drag(cx);
+            });
+        }
+    }
+
+    /// Resets the active Call Stage stream zoom to `100%` and pan to `(0, 0)`.
+    /// Exposed directly for mouse controls, HUD `[RESET]`, and M3 keybindings.
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) -> bool {
+        self.video_viewport.update(cx, |vp, cx| vp.reset_zoom(cx))
+    }
+
     pub fn set_call_stage_expanded(
         &mut self,
         expanded: bool,

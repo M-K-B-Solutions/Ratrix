@@ -1170,6 +1170,14 @@ impl RatrixShell {
             },
         ));
 
+        // Stream zoom HUD/cursor notifications (emitted ONLY on zoom/HUD changes, never per video frame).
+        subscriptions.push(cx.subscribe(
+            &video_viewport,
+            |_this, _, _event: &crate::views::stream_zoom::StreamZoomEvent, cx| {
+                cx.notify();
+            },
+        ));
+
         // Re-attach any active remote video stream ONLY when the Call Stage is actually visible
         // and the stream is not currently popped out (prevents double-decode on main-window reopen).
         let available_video_streams: Vec<(String, String)> =

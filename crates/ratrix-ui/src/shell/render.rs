@@ -319,6 +319,13 @@ impl Render for RatrixShell {
                         cx,
                     );
                 }
+                if this.is_stream_zoom_dragging(cx) {
+                    this.update_stream_zoom_drag(
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        cx,
+                    );
+                }
                 if this.window_lifecycle.active_resize_drag.is_some() {
                     this.update_active_resize_drag(
                         f32::from(ev.position.x),
@@ -331,6 +338,7 @@ impl Render for RatrixShell {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.finish_lightbox_drag(cx);
+                    this.finish_stream_zoom_drag(cx);
                     this.finish_active_resize_drag(cx);
                 }),
             )
@@ -338,6 +346,7 @@ impl Render for RatrixShell {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.finish_lightbox_drag(cx);
+                    this.finish_stream_zoom_drag(cx);
                     this.finish_active_resize_drag(cx);
                 }),
             )

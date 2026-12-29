@@ -7,8 +7,9 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, SharedString, Task, Window,
+    div, prelude::*, px, App, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent, SharedString, Task,
+    Window,
 };
 use ratrix_theme::{palette, spacing, typography};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -19,6 +20,7 @@ use crate::{
     views::{
         call_stage::clamp_context_menu_position,
         participant_mixer::render_participant_stream_control_row,
+        stream_zoom::{render_stream_zoom_hud, StreamZoomEvent},
         video_viewport::{VideoViewport, ViewportBoundsReporter},
     },
 };
@@ -349,6 +351,9 @@ impl StreamPopoutView {
         video_viewport.update(cx, |vp, cx| {
             vp.attach_stream(attach_key, frames, Some(window), cx);
         });
+        let zoom_sub = cx.subscribe(&video_viewport, |_this, _, _ev: &StreamZoomEvent, cx| {
+            cx.notify();
+        });
         Self {
             stream_key,
             display_name,
@@ -364,7 +369,7 @@ impl StreamPopoutView {
             chrome: PopoutChromeState::default(),
             chrome_idle_task: None,
             focus_handle: cx.focus_handle(),
-            _subscriptions: Vec::new(),
+            _subscriptions: vec![zoom_sub],
         }
     }
 
@@ -443,8 +448,23 @@ impl StreamPopoutView {
     pub fn open_context_menu(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         self.chrome.reset();
         self.chrome_idle_task = None;
+        self.finish_zoom_drag(cx);
         self.context_menu_pos = Some((x, y));
         cx.notify();
+    }
+
+    /// Resets the pop-out stream zoom to `100%` and pan to `(0, 0)`.
+    /// Exposed directly for mouse controls, HUD `[RESET]`, and M3 keybindings.
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) -> bool {
+        self.video_viewport.update(cx, |vp, cx| vp.reset_zoom(cx))
+    }
+
+    fn finish_zoom_drag(&mut self, cx: &mut Context<Self>) {
+        if self.video_viewport.read(cx).is_zoom_dragging() {
+            self.video_viewport.update(cx, |vp, cx| {
+                vp.finish_zoom_drag(cx);
+            });
+        }
     }
 
     pub fn close_context_menu(&mut self, cx: &mut Context<Self>) -> bool {
@@ -642,6 +662,9 @@ impl StreamPopoutView {
                         this.close_context_menu(cx);
                     }),
                 )
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .child(
                     div()
                         .id("popout-ctx-menu")
@@ -730,6 +753,11 @@ impl Render for StreamPopoutView {
         let show_hover_dock = self
             .chrome
             .is_dock_visible(window_hovered, self.context_menu_pos.is_some());
+        let (zoom_hud_state, is_zoomed, is_zoom_dragging) = {
+            let vp = self.video_viewport.read(cx);
+            (vp.zoom_hud_state(), vp.is_zoomed(), vp.is_zoom_dragging())
+        };
+        let zoom_viewport_for_reset = self.video_viewport.clone();
 
         div()
             .id("stream-popout-root")
@@ -739,7 +767,27 @@ impl Render for StreamPopoutView {
             .size_full()
             .bg(mono_rgb(palette::BG_VOID))
             .overflow_hidden()
-            .on_mouse_move(cx.listener(|this, _ev: &MouseMoveEvent, window, cx| {
+            .when(is_zoom_dragging, |root| {
+                root.cursor(CursorStyle::ClosedHand)
+            })
+            .when(is_zoomed && !is_zoom_dragging, |root| {
+                root.cursor(CursorStyle::OpenHand)
+            })
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                if this.context_menu_pos.is_some() {
+                    return;
+                }
+                cx.stop_propagation();
+                this.video_viewport.update(cx, |vp, cx| {
+                    vp.handle_scroll_wheel(ev, cx);
+                });
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.video_viewport.read(cx).is_zoom_dragging() {
+                    this.video_viewport.update(cx, |vp, cx| {
+                        vp.update_zoom_drag(f32::from(ev.position.x), f32::from(ev.position.y), cx);
+                    });
+                }
                 let action = this.chrome.on_mouse_move(
                     Instant::now(),
                     window.is_window_hovered(),
@@ -747,6 +795,51 @@ impl Render for StreamPopoutView {
                 );
                 this.apply_chrome_action(action, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    if this.context_menu_pos.is_some() {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.reset_zoom(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if this.context_menu_pos.is_some() {
+                        return;
+                    }
+                    if ev.click_count >= 2 {
+                        if this.video_viewport.read(cx).is_zoomed() {
+                            cx.stop_propagation();
+                            this.reset_zoom(cx);
+                        }
+                    } else if this.video_viewport.read(cx).is_zoomed() {
+                        cx.stop_propagation();
+                        this.video_viewport.update(cx, |vp, cx| {
+                            vp.start_zoom_drag(
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                cx,
+                            );
+                        });
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_zoom_drag(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_zoom_drag(cx);
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" && this.close_context_menu(cx) {
                     cx.stop_propagation();
@@ -765,6 +858,19 @@ impl Render for StreamPopoutView {
                 }),
             )
             .child(self.video_viewport.clone())
+            .when_some(zoom_hud_state, |root, hud| {
+                let vp_reset = zoom_viewport_for_reset.clone();
+                root.child(render_stream_zoom_hud(
+                    "popout-stream",
+                    hud,
+                    spacing::SPACE_2,
+                    move |_, cx| {
+                        vp_reset.update(cx, |vp, cx| {
+                            vp.reset_zoom(cx);
+                        });
+                    },
+                ))
+            })
             .when(show_hover_dock, |root| {
                 root.child(
                     div()
@@ -915,5 +1021,60 @@ mod tests {
         assert!(st.on_render_window_hover(false));
         assert!(!st.is_hovering_dock_btn());
         assert!(!st.is_dock_visible(true, false));
+    }
+
+    #[test]
+    fn call_stage_and_popout_share_zoom_controller_hud_and_non_overlapping_offsets() {
+        use crate::views::{
+            call_stage::call_stage_zoom_hud_bottom_offset,
+            stream_zoom::{StreamZoomHudState, StreamZoomState},
+            video_viewport::VideoViewport,
+        };
+        use ratrix_theme::spacing;
+
+        // Both CallStage (RatrixShell::video_viewport) and StreamPopoutView::video_viewport
+        // own VideoViewport which embeds the exact same StreamZoomState controller.
+        let stage_vp = VideoViewport::new();
+        let popout_vp = VideoViewport::new();
+        assert_eq!(stage_vp.zoom_state(), popout_vp.zoom_state());
+        assert_eq!(stage_vp.zoom_hud_state(), None);
+        assert_eq!(popout_vp.zoom_hud_state(), None);
+
+        // Shared HUD formatting parity across both surfaces.
+        let mut stage_zoom = StreamZoomState::default();
+        let mut popout_zoom = StreamZoomState::default();
+        assert!(stage_zoom.zoom_at_steps(4.0, 500.0, 400.0, (1920, 1080), 1000.0, 800.0));
+        assert!(popout_zoom.zoom_at_steps(4.0, 500.0, 400.0, (1920, 1080), 1000.0, 800.0));
+        assert_eq!(stage_zoom.hud_state(), popout_zoom.hud_state());
+        assert_eq!(
+            stage_zoom
+                .hud_state()
+                .map(|h| (h.label(), h.show_reset_button())),
+            Some(("180%".to_owned(), true))
+        );
+        let stage_gen = stage_zoom.reset_zoom().unwrap();
+        let popout_gen = popout_zoom.reset_zoom().unwrap();
+        assert_eq!(stage_zoom.hud_state(), Some(StreamZoomHudState::ResetFlash));
+        assert_eq!(
+            popout_zoom.hud_state(),
+            Some(StreamZoomHudState::ResetFlash)
+        );
+        assert_eq!(stage_zoom.hud_state().unwrap().label(), "100%");
+        assert!(!stage_zoom.hud_state().unwrap().show_reset_button());
+        assert!(stage_zoom.expire_reset_flash(stage_gen));
+        assert!(popout_zoom.expire_reset_flash(popout_gen));
+        assert_eq!(stage_zoom.hud_state(), None);
+        assert_eq!(popout_zoom.hud_state(), None);
+
+        // CallStage offsets HUD above fullscreen bottom chrome when visible, and sits at SPACE_2 otherwise.
+        assert_eq!(
+            call_stage_zoom_hud_bottom_offset(false, false),
+            spacing::SPACE_2
+        );
+        assert_eq!(
+            call_stage_zoom_hud_bottom_offset(true, false),
+            spacing::SPACE_2
+        );
+        assert!(call_stage_zoom_hud_bottom_offset(true, true) > 44.0);
     }
 }

@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
-    SharedString, Window,
+    div, prelude::*, px, AnyElement, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent,
+    ScrollEvent, SharedString, Window,
 };
 use ratrix_core::{mxid_localpart, AppState, LayoutMode, RoomItem};
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
@@ -37,8 +37,23 @@ use crate::{
             render_participant_stream_control_row,
         },
         stream_popout::should_show_popout_placeholder,
+        stream_zoom::render_stream_zoom_hud,
     },
 };
+
+/// Bottom inset for the Call Stage Zoom HUD pill so it never overlaps the floating bottom
+/// Call Control Strip while fullscreen chrome is visible.
+#[inline]
+pub const fn call_stage_zoom_hud_bottom_offset(
+    in_fullscreen: bool,
+    fs_chrome_visible: bool,
+) -> f32 {
+    if in_fullscreen && fs_chrome_visible {
+        60.0
+    } else {
+        spacing::SPACE_2
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteStreamContextMenuState {
@@ -1875,6 +1890,14 @@ pub fn render_call_stage(
                 );
             }
         }
+        let (zoom_hud_state, is_zoomed, is_zoom_dragging) = {
+            let vp = shell.video_viewport.read(cx);
+            (vp.zoom_hud_state(), vp.is_zoomed(), vp.is_zoom_dragging())
+        };
+        let zoom_hud_bottom =
+            call_stage_zoom_hud_bottom_offset(in_stage_fullscreen, fs_chrome_visible);
+        let zoom_viewport_for_reset = shell.video_viewport.clone();
+
         div()
             .id("stage-video-canvas")
             .relative()
@@ -1883,16 +1906,57 @@ pub fn render_call_stage(
             .w_full()
             .overflow_hidden()
             .bg(mono_rgb(palette::BG_VOID))
+            .when(is_zoom_dragging, |canvas| {
+                canvas.cursor(CursorStyle::ClosedHand)
+            })
+            .when(is_zoomed && !is_zoom_dragging, |canvas| {
+                canvas.cursor(CursorStyle::OpenHand)
+            })
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                this.handle_stream_zoom_scroll(ev, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.reset_zoom(cx);
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     if ev.click_count >= 2 {
                         cx.stop_propagation();
-                        this.toggle_stage_fullscreen(window, cx);
+                        if this.video_viewport.read(cx).is_zoomed() {
+                            this.reset_zoom(cx);
+                        } else {
+                            this.toggle_stage_fullscreen(window, cx);
+                        }
+                    } else if this.video_viewport.read(cx).is_zoomed() {
+                        cx.stop_propagation();
+                        this.start_stream_zoom_drag(
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            cx,
+                        );
                     }
                 }),
             )
             .child(shell.video_viewport.clone())
+            .when_some(zoom_hud_state, |canvas, hud| {
+                let vp_reset = zoom_viewport_for_reset.clone();
+                canvas.child(render_stream_zoom_hud(
+                    "stage-stream",
+                    hud,
+                    zoom_hud_bottom,
+                    move |_, cx| {
+                        vp_reset.update(cx, |vp, cx| {
+                            vp.reset_zoom(cx);
+                        });
+                    },
+                ))
+            })
             .when(is_local_preview, |canvas| {
                 canvas
                     .on_mouse_down(

@@ -10,5 +10,6 @@ pub mod participant_mixer;
 pub mod search_and_pins;
 pub mod soundboard_panel;
 pub mod stream_popout;
+pub mod stream_zoom;
 pub mod thread_drawer;
 pub mod video_viewport;

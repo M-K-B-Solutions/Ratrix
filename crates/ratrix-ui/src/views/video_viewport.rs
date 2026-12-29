@@ -19,14 +19,18 @@
 //! - Retires previous `RenderImage`s deterministically inside `paint()` via `cx.drop_image(...)`
 //!   instead of scheduling 60 Hz `window.on_next_frame(...)` redraws.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use gpui::{
     fill, px, relative, App, Bounds, ContentMask, Context, Corners, Element, ElementId, Entity,
-    GlobalElementId, IntoElement, LayoutId, Pixels, Render, RenderImage, Style, Window,
+    EventEmitter, GlobalElementId, IntoElement, LayoutId, Pixels, Render, RenderImage, ScrollEvent,
+    Style, Window,
 };
 use image::{Frame, RgbaImage};
 use ratrix_theme::palette;
@@ -39,6 +43,10 @@ use crate::{
     rtc_bridge::{is_local_preview_stream_key, UiPixelFormat, UiVideoFrame, UiVideoFrameReceiver},
     style::mono_rgb,
     viewport_report::quantize_viewport_dim,
+    views::stream_zoom::{
+        compute_zoomed_display_rect, scroll_event_zoom_steps, StreamZoomEvent, StreamZoomHudState,
+        StreamZoomState, STREAM_MIN_ZOOM, STREAM_ZOOM_RESET_FLASH_DURATION,
+    },
 };
 
 #[inline]
@@ -489,13 +497,19 @@ pub struct VideoViewport {
     bounds_reporter: Option<ViewportBoundsReporter>,
     /// Packed `(quantized_w << 32) | quantized_h` last reported for the current stream generation.
     last_reported_quantized_dims: std::sync::atomic::AtomicU64,
+    zoom: StreamZoomState,
+    zoom_flash_task: Option<gpui::Task<()>>,
+    last_canvas_bounds: Cell<RectF>,
 }
+
+impl EventEmitter<StreamZoomEvent> for VideoViewport {}
 
 impl Drop for VideoViewport {
     fn drop(&mut self) {
         if let Some(gate) = self.paint_gate.take() {
             gate.close();
         }
+        self.zoom_flash_task = None;
         self.active_receiver = None;
         self.slots.clear(|_| {});
     }
@@ -521,6 +535,14 @@ impl VideoViewport {
             decode_task: None,
             bounds_reporter: None,
             last_reported_quantized_dims: std::sync::atomic::AtomicU64::new(0),
+            zoom: StreamZoomState::default(),
+            zoom_flash_task: None,
+            last_canvas_bounds: Cell::new(RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            }),
         }
     }
 
@@ -565,6 +587,128 @@ impl VideoViewport {
     #[inline]
     pub fn has_retained_images(&self) -> bool {
         self.slots.has_retained_images()
+    }
+
+    #[inline]
+    pub fn zoom_state(&self) -> StreamZoomState {
+        self.zoom
+    }
+
+    #[inline]
+    pub fn zoom_hud_state(&self) -> Option<StreamZoomHudState> {
+        self.zoom.hud_state()
+    }
+
+    #[inline]
+    pub fn is_zoomed(&self) -> bool {
+        self.zoom.is_zoomed()
+    }
+
+    #[inline]
+    pub fn is_zoom_dragging(&self) -> bool {
+        self.zoom.is_dragging()
+    }
+
+    /// Applies cursor-anchored scroll-wheel zoom (`100%–400%`, `20%` steps) relative to the
+    /// painted video canvas bounds.
+    pub fn handle_scroll_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) -> bool {
+        let Some(dims) = self.content_dimensions() else {
+            return false;
+        };
+        let canvas = self.last_canvas_bounds.get();
+        if canvas.w <= 0.0 || canvas.h <= 0.0 {
+            return false;
+        }
+        let steps = scroll_event_zoom_steps(ev);
+        let cursor_x = f32::from(ev.position.x) - canvas.x;
+        let cursor_y = f32::from(ev.position.y) - canvas.y;
+        let changed = self
+            .zoom
+            .zoom_at_steps(steps, cursor_x, cursor_y, dims, canvas.w, canvas.h);
+        if changed {
+            self.zoom_flash_task = None;
+            cx.emit(StreamZoomEvent::HudChanged);
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Starts a left-button pan drag when zoomed (`zoom > 1.0`).
+    pub fn start_zoom_drag(
+        &mut self,
+        pointer_x: f32,
+        pointer_y: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.zoom.start_drag(pointer_x, pointer_y) {
+            cx.emit(StreamZoomEvent::HudChanged);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates pan offsets during an active drag, clamped strictly to the rendered video frame.
+    pub fn update_zoom_drag(
+        &mut self,
+        pointer_x: f32,
+        pointer_y: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(dims) = self.content_dimensions() else {
+            return false;
+        };
+        let canvas = self.last_canvas_bounds.get();
+        if self
+            .zoom
+            .update_drag(pointer_x, pointer_y, dims, canvas.w, canvas.h)
+        {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends any active pan drag.
+    pub fn finish_zoom_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.zoom.finish_drag() {
+            cx.emit(StreamZoomEvent::HudChanged);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resets zoom to `100%` and pan to `(0, 0)`, flashing `100%` for `~1 s` via a single
+    /// generation-guarded one-shot timer (no-op with zero timer when already at `100%`).
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(gen) = self.zoom.reset_zoom() else {
+            return false;
+        };
+        let bg = cx.background_executor().clone();
+        self.zoom_flash_task = Some(cx.spawn(async move |this, cx| {
+            bg.timer(STREAM_ZOOM_RESET_FLASH_DURATION).await;
+            let _ = this.update(cx, |vp, cx| {
+                if vp.zoom.expire_reset_flash(gen) {
+                    vp.zoom_flash_task = None;
+                    cx.emit(StreamZoomEvent::HudChanged);
+                    cx.notify();
+                }
+            });
+        }));
+        cx.emit(StreamZoomEvent::HudChanged);
+        cx.notify();
+        true
+    }
+
+    fn reset_zoom_for_stream_change(&mut self, cx: &mut Context<Self>) {
+        self.zoom_flash_task = None;
+        if self.zoom.on_stream_reset() {
+            cx.emit(StreamZoomEvent::HudChanged);
+        }
     }
 
     /// Attaches a remote video frame stream, spawning an off-thread SIMD decode loop on
@@ -683,6 +827,13 @@ impl VideoViewport {
             |img| cx.drop_image(img, None),
         );
         if presented {
+            if self
+                .zoom
+                .on_frame_dimensions(converted.content_width, converted.content_height)
+            {
+                self.zoom_flash_task = None;
+                cx.emit(StreamZoomEvent::HudChanged);
+            }
             if let Some(raw) = raw_frame {
                 if self
                     .active_stream_key
@@ -724,6 +875,10 @@ impl VideoViewport {
         }
         self.bg_decode_task = None;
         self.decode_task = None;
+        self.zoom_flash_task = None;
+        if self.zoom.reset_silent() {
+            cx.emit(StreamZoomEvent::HudChanged);
+        }
         self.reset_reported_bounds();
         self.slots.clear(|img| {
             cx.drop_image(img, window.as_deref_mut());
@@ -744,6 +899,7 @@ impl VideoViewport {
         self.last_raw_frame = None;
         self.suspended_stream_key = None;
         self.suspended_raw_frame = None;
+        self.reset_zoom_for_stream_change(cx);
         self.reset_reported_bounds();
         self.slots.clear(|img| {
             cx.drop_image(img, window.as_deref_mut());
@@ -785,6 +941,7 @@ impl VideoViewport {
             self.suspended_stream_key = None;
             self.suspended_raw_frame = None;
         }
+        self.reset_zoom_for_stream_change(cx);
         cx.notify();
         true
     }
@@ -914,12 +1071,23 @@ impl Element for VideoViewportCanvas {
             }
         }
 
-        let (frame_info, has_retired, paint_gate) = {
+        let container = RectF {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            w: f32::from(bounds.size.width),
+            h: f32::from(bounds.size.height),
+        };
+        let (frame_info, has_retired, paint_gate, zoom, pan_x, pan_y) = {
             let vp = self.viewport.read(cx);
+            vp.last_canvas_bounds.set(container);
+            let (pan_x, pan_y) = vp.zoom.pan();
             (
                 vp.front_for_paint(),
                 vp.slots.retired.is_some(),
                 vp.paint_gate.clone(),
+                vp.zoom.zoom(),
+                pan_x,
+                pan_y,
             )
         };
 
@@ -935,13 +1103,12 @@ impl Element for VideoViewportCanvas {
             return;
         };
 
-        let container = RectF {
-            x: f32::from(bounds.origin.x),
-            y: f32::from(bounds.origin.y),
-            w: f32::from(bounds.size.width),
-            h: f32::from(bounds.size.height),
+        let is_zoomed = zoom > STREAM_MIN_ZOOM + 0.0001;
+        let display_rect = if is_zoomed {
+            compute_zoomed_display_rect(container, cw, ch, zoom, pan_x, pan_y)
+        } else {
+            compute_display_rect(container, cw, ch)
         };
-        let display_rect = compute_display_rect(container, cw, ch);
         let paint_rect = compute_padded_paint_rect(display_rect, cw, ch, pw, ph);
 
         let display_bounds = Bounds::new(
@@ -952,7 +1119,12 @@ impl Element for VideoViewportCanvas {
             gpui::point(px(paint_rect.x), px(paint_rect.y)),
             gpui::size(px(paint_rect.w), px(paint_rect.h)),
         );
-        let clip_bounds = display_bounds.intersect(&window.content_mask().bounds);
+        let visible_bounds = if is_zoomed {
+            display_bounds.intersect(&bounds)
+        } else {
+            display_bounds
+        };
+        let clip_bounds = visible_bounds.intersect(&window.content_mask().bounds);
 
         painted.store(true, Ordering::Release);
         if let Some(gate) = paint_gate {
@@ -1536,5 +1708,44 @@ mod tests {
         assert_eq!(converted.content_height, h);
         assert_eq!(converted.padded_width, MIN_ATLAS_EDGE_PX);
         assert_eq!(converted.padded_height, MIN_ATLAS_EDGE_PX);
+    }
+
+    #[test]
+    fn video_viewport_zoom_auto_resets_on_aspect_ratio_change_and_stream_switch() {
+        let mut vp = VideoViewport::new();
+        vp.last_canvas_bounds.set(RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 1000.0,
+            h: 800.0,
+        });
+        assert!(!vp.zoom.on_frame_dimensions(1920, 1080));
+        assert!(vp
+            .zoom
+            .zoom_at_steps(4.0, 600.0, 350.0, (1920, 1080), 1000.0, 800.0));
+        assert_eq!(
+            vp.zoom_hud_state(),
+            Some(StreamZoomHudState::Zoomed { percent: 180 })
+        );
+        assert!(vp.is_zoomed());
+
+        // Same-aspect resolution change (1080p -> 720p) preserves zoom.
+        assert!(!vp.zoom.on_frame_dimensions(1280, 720));
+        assert_eq!(vp.zoom_state().zoom_percent(), 180);
+
+        // Aspect ratio change (16:9 -> 4:3) auto-resets zoom/pan silently.
+        assert!(vp.zoom.on_frame_dimensions(1024, 768));
+        assert!(!vp.is_zoomed());
+        assert_eq!(vp.zoom_hud_state(), None);
+
+        // Stream switch / end resets zoom and cancels any active 100% reset flash.
+        assert!(vp
+            .zoom
+            .zoom_at_steps(2.0, 500.0, 400.0, (1024, 768), 1000.0, 800.0));
+        let gen = vp.zoom.reset_zoom().expect("arms 100% flash");
+        assert_eq!(vp.zoom_hud_state(), Some(StreamZoomHudState::ResetFlash));
+        assert!(vp.zoom.on_stream_reset());
+        assert_eq!(vp.zoom_hud_state(), None);
+        assert!(!vp.zoom.expire_reset_flash(gen));
     }
 }
