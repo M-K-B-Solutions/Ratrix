@@ -8,10 +8,12 @@ use ratrix_theme::{palette, spacing, typography};
 use crate::{
     components::text_input::MonoTextInput,
     rtc_bridge::{
-        parse_bitrate_input_bps, recommended_bitrate_bps, RtcViewCommand, UiAudioAppEntry,
-        UiAudioStreamKind, UiEncoderBackend, UiFrameRatePreset, UiHardwareCapabilities,
-        UiResolutionPreset, UiScreenshareAudioFilter, UiScreenshareAudioFilterMode,
-        UiScreenshareConfig, UiVideoCodec,
+        build_ui_dual_share_audio_filter, parse_bitrate_input_bps, recommended_bitrate_bps,
+        resolve_ui_slot_audio_app_id, RtcViewCommand, UiAudioAppEntry, UiAudioStreamKind,
+        UiDualShareAudioPairing, UiDualShareFocusMode, UiDualShareLayout, UiDualShareSlot,
+        UiDualShareSlotStatus, UiEncoderBackend, UiFrameRatePreset, UiHardwareCapabilities,
+        UiPipCorner, UiPipScale, UiResolutionPreset, UiScreenshareAudioFilter,
+        UiScreenshareAudioFilterMode, UiScreenshareConfig, UiVideoCodec,
     },
     shell::RatrixShell,
     style::{
@@ -432,6 +434,74 @@ pub fn toggle_draft_system_audio(draft: &mut UiScreenshareConfig) -> bool {
     draft.include_system_audio
 }
 
+/// Toggles Single Source vs Dual App mode on a draft [`UiScreenshareConfig`].
+pub fn set_draft_dual_share_mode(draft: &mut UiScreenshareConfig, enabled: bool) {
+    draft.dual_share.enabled = enabled;
+    if !enabled {
+        draft.dual_share.focus_mode = UiDualShareFocusMode::Composite;
+        draft.dual_share.swapped = false;
+        draft.dual_share.slot_a_status = UiDualShareSlotStatus::Waiting;
+        draft.dual_share.slot_b_status = UiDualShareSlotStatus::Waiting;
+    }
+}
+
+/// Updates the Dual-App layout preset on a draft [`UiScreenshareConfig`] (exiting Solo override).
+pub fn set_draft_dual_share_layout(draft: &mut UiScreenshareConfig, layout: UiDualShareLayout) {
+    draft.dual_share.layout = layout;
+    draft.dual_share.focus_mode = UiDualShareFocusMode::Composite;
+}
+
+/// Assigns a discovered target ID + label to Slot A or Slot B in the draft Dual-App config.
+pub fn select_draft_dual_share_slot_target(
+    draft: &mut UiScreenshareConfig,
+    slot: UiDualShareSlot,
+    target_id: Option<String>,
+    label: Option<String>,
+) {
+    match slot {
+        UiDualShareSlot::SlotA => {
+            draft.dual_share.slot_a_target_id = target_id;
+            draft.dual_share.slot_a_label = label;
+        }
+        UiDualShareSlot::SlotB => {
+            draft.dual_share.slot_b_target_id = target_id;
+            draft.dual_share.slot_b_label = label;
+        }
+    }
+}
+
+/// Computes and applies a quick M4 per-app audio pairing (`App A` / `App B` / `Both` / `All Desktop`)
+/// onto both the draft config and `AudioFilterPickerState`, returning the sanitized M4 filter.
+pub fn apply_dual_share_audio_pairing(
+    draft: &mut UiScreenshareConfig,
+    picker: &mut AudioFilterPickerState,
+    pairing: UiDualShareAudioPairing,
+    audio_apps: &[UiAudioAppEntry],
+) -> UiScreenshareAudioFilter {
+    let app_a = resolve_ui_slot_audio_app_id(
+        draft.dual_share.slot_a_target_id.as_deref(),
+        draft.dual_share.slot_a_label.as_deref(),
+        audio_apps,
+    );
+    let app_b = resolve_ui_slot_audio_app_id(
+        draft.dual_share.slot_b_target_id.as_deref(),
+        draft.dual_share.slot_b_label.as_deref(),
+        audio_apps,
+    );
+    let filter = build_ui_dual_share_audio_filter(pairing, app_a.as_deref(), app_b.as_deref());
+    picker.sync_from_filter(&filter);
+    draft.audio_filter = filter.clone();
+    filter
+}
+
+/// Resets transient live Dual-App statuses/overrides when a screenshare stops or call ends.
+pub fn reset_dual_share_runtime_statuses(draft: &mut UiScreenshareConfig) {
+    draft.dual_share.focus_mode = UiDualShareFocusMode::Composite;
+    draft.dual_share.swapped = false;
+    draft.dual_share.slot_a_status = UiDualShareSlotStatus::Waiting;
+    draft.dual_share.slot_b_status = UiDualShareSlotStatus::Waiting;
+}
+
 /// Pure validation for a draft [`UiScreenshareConfig`] before dispatching `StartScreenshare` / `UpdateScreenshare`.
 pub fn validate_screenshare_draft(
     draft: &UiScreenshareConfig,
@@ -456,6 +526,8 @@ pub struct EncoderRackFormState {
     pub tab: EncoderRackTab,
     pub draft: UiScreenshareConfig,
     pub audio_filter_picker: AudioFilterPickerState,
+    /// When set in Dual-App mode, shows the capture target picker list for Slot A or Slot B.
+    pub active_dual_slot_picker: Option<UiDualShareSlot>,
     pub bitrate_input: Entity<MonoTextInput>,
     pub bitrate_custom: bool,
     pub validation_error: Option<String>,
@@ -501,6 +573,7 @@ impl EncoderRackFormState {
             tab: EncoderRackTab::Encoder,
             draft,
             audio_filter_picker,
+            active_dual_slot_picker: None,
             bitrate_input,
             bitrate_custom: false,
             validation_error: None,
@@ -853,6 +926,12 @@ fn render_encoder_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
     .collect();
 
     let app_audio_on = draft.include_system_audio;
+    let dual_enabled = draft.dual_share.enabled;
+    let active_dual_slot_picker = shell.encoder_rack_form.active_dual_slot_picker;
+    let is_live_dual = rtc
+        .active_screenshare
+        .as_ref()
+        .is_some_and(|s| s.config.dual_share.enabled);
     let fallback_notice = rtc
         .active_screenshare
         .as_ref()
@@ -894,6 +973,309 @@ fn render_encoder_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
             .into_any_element()
         })
         .collect();
+
+    let dual_section = dual_enabled.then(|| {
+        let cur_layout = draft.dual_share.layout;
+        let cur_pip_corner = cur_layout.pip_corner();
+        let slot_a_desc = draft
+            .dual_share
+            .slot_a_label
+            .as_deref()
+            .unwrap_or("Portal Picker / Auto");
+        let slot_b_desc = draft
+            .dual_share
+            .slot_b_label
+            .as_deref()
+            .unwrap_or("Portal Picker / Auto");
+
+        let slot_picker_chips: Vec<AnyElement> = active_dual_slot_picker
+            .map(|slot| {
+                let selected_id = match slot {
+                    UiDualShareSlot::SlotA => draft.dual_share.slot_a_target_id.as_deref(),
+                    UiDualShareSlot::SlotB => draft.dual_share.slot_b_target_id.as_deref(),
+                };
+                rtc.capture_targets
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tgt)| {
+                        let is_sel = selected_id == Some(tgt.id.as_str());
+                        let id_owned = tgt.id.clone();
+                        let name_owned = tgt.name.clone();
+                        let chip_label = match tgt.resolution_label.as_deref() {
+                            Some(res) => format!("{} · {} ({res})", tgt.kind_tag, tgt.name),
+                            None => format!("{} · {}", tgt.kind_tag, tgt.name),
+                        };
+                        mono_toggle_button(
+                            SharedString::from(format!("rack-dual-slot-tgt-{idx}")),
+                            chip_label,
+                            is_sel,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_dual_share_slot_target(
+                                slot,
+                                Some(id_owned.clone()),
+                                Some(name_owned.clone()),
+                                cx,
+                            );
+                        }))
+                        .into_any_element()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let layout_buttons = vec![
+            mono_toggle_button(
+                "rack-dual-layout-side",
+                UiDualShareLayout::SideBySide.rack_label(),
+                cur_layout == UiDualShareLayout::SideBySide,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.select_dual_share_layout(UiDualShareLayout::SideBySide, cx);
+            }))
+            .into_any_element(),
+            mono_toggle_button(
+                "rack-dual-layout-stack",
+                UiDualShareLayout::TopBottom.rack_label(),
+                cur_layout == UiDualShareLayout::TopBottom,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.select_dual_share_layout(UiDualShareLayout::TopBottom, cx);
+            }))
+            .into_any_element(),
+            mono_toggle_button(
+                "rack-dual-layout-focus",
+                UiDualShareLayout::FocusSide.rack_label(),
+                cur_layout == UiDualShareLayout::FocusSide,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.select_dual_share_layout(UiDualShareLayout::FocusSide, cx);
+            }))
+            .into_any_element(),
+            mono_toggle_button(
+                "rack-dual-layout-pip",
+                UiDualShareLayout::PictureInPicture {
+                    corner: cur_pip_corner,
+                    scale: UiPipScale::Medium,
+                }
+                .rack_label(),
+                cur_layout.is_pip(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_dual_share_layout(
+                    UiDualShareLayout::PictureInPicture {
+                        corner: cur_pip_corner,
+                        scale: UiPipScale::Medium,
+                    },
+                    cx,
+                );
+            }))
+            .into_any_element(),
+        ];
+
+        let pip_corner_buttons: Vec<AnyElement> = UiPipCorner::ALL
+            .into_iter()
+            .map(|corner| {
+                mono_toggle_button(
+                    SharedString::from(format!("rack-dual-pip-{}", corner.short_label())),
+                    SharedString::from(format!("[{}]", corner.short_label())),
+                    cur_pip_corner == corner,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_dual_share_layout(
+                        UiDualShareLayout::PictureInPicture {
+                            corner,
+                            scale: UiPipScale::Medium,
+                        },
+                        cx,
+                    );
+                }))
+                .into_any_element()
+            })
+            .collect();
+
+        div()
+            .p(px(spacing::SPACE_2))
+            .bg(mono_rgb(palette::BG_BASE))
+            .border_1()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap(px(spacing::SPACE_2))
+            // Slot A & Slot B pickers
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        mono_toggle_button(
+                            "rack-dual-pick-a",
+                            SharedString::from(format!("[PICK APP A] · {slot_a_desc}")),
+                            active_dual_slot_picker == Some(UiDualShareSlot::SlotA),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_live_dual && this.rtc_state().capture_targets.len() <= 1 {
+                                this.replace_dual_share_slot(
+                                    UiDualShareSlot::SlotA,
+                                    None,
+                                    None,
+                                    cx,
+                                );
+                            } else {
+                                this.encoder_rack_form.active_dual_slot_picker =
+                                    if this.encoder_rack_form.active_dual_slot_picker
+                                        == Some(UiDualShareSlot::SlotA)
+                                    {
+                                        None
+                                    } else {
+                                        Some(UiDualShareSlot::SlotA)
+                                    };
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        mono_toggle_button(
+                            "rack-dual-pick-b",
+                            SharedString::from(format!("[PICK APP B] · {slot_b_desc}")),
+                            active_dual_slot_picker == Some(UiDualShareSlot::SlotB),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_live_dual && this.rtc_state().capture_targets.len() <= 1 {
+                                this.replace_dual_share_slot(
+                                    UiDualShareSlot::SlotB,
+                                    None,
+                                    None,
+                                    cx,
+                                );
+                            } else {
+                                this.encoder_rack_form.active_dual_slot_picker =
+                                    if this.encoder_rack_form.active_dual_slot_picker
+                                        == Some(UiDualShareSlot::SlotB)
+                                    {
+                                        None
+                                    } else {
+                                        Some(UiDualShareSlot::SlotB)
+                                    };
+                                cx.notify();
+                            }
+                        })),
+                    ),
+            )
+            .when_some(active_dual_slot_picker, |box_el, slot| {
+                box_el.child(
+                    div()
+                        .pt(px(spacing::SPACE_1))
+                        .border_t_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(format!(
+                                    "Select target for {} (Wayland uses independent portal prompts on start/replace):",
+                                    slot.label()
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(spacing::SPACE_1))
+                                .children(slot_picker_chips),
+                        ),
+                )
+            })
+            // Layout selector + PiP corner selector
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_1))
+                    .child(mono_section_overline("Dual-App Composition Layout"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(spacing::SPACE_1))
+                            .children(layout_buttons)
+                            .when(cur_layout.is_pip(), |row| {
+                                row.child(
+                                    div()
+                                        .ml(px(spacing::SPACE_1))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(spacing::SPACE_1))
+                                        .children(pip_corner_buttons),
+                                )
+                            }),
+                    ),
+            )
+            // Quick M4 Per-App Audio Pairing
+            .when(app_audio_on, |box_el| {
+                box_el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("Share audio from:"),
+                        )
+                        .child(
+                            mono_ghost_button("rack-dual-aud-a", "[APP A]").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.apply_dual_share_audio_pairing(
+                                        UiDualShareAudioPairing::AppA,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                        .child(
+                            mono_ghost_button("rack-dual-aud-b", "[APP B]").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.apply_dual_share_audio_pairing(
+                                        UiDualShareAudioPairing::AppB,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                        .child(
+                            mono_ghost_button("rack-dual-aud-both", "[BOTH]").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.apply_dual_share_audio_pairing(
+                                        UiDualShareAudioPairing::Both,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                        .child(
+                            mono_ghost_button("rack-dual-aud-all", "[ALL DESKTOP]").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.apply_dual_share_audio_pairing(
+                                        UiDualShareAudioPairing::AllDesktop,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        ),
+                )
+            })
+    });
 
     div()
         .flex()
@@ -1008,7 +1390,7 @@ fn render_encoder_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                 ),
         )
         .child(mono_hairline_h())
-        // Row 3: Capture Source & Isolated App Audio Source
+        // Row 3: Capture Source & Isolated App Audio Source (Single Source vs Dual App)
         .child(
             div()
                 .flex()
@@ -1030,7 +1412,29 @@ fn render_encoder_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                             ),
                         ),
                 )
-                .when(!capture_target_chips.is_empty(), |col| {
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            mono_toggle_button(
+                                "rack-mode-single",
+                                "[SINGLE SOURCE]",
+                                !dual_enabled,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_dual_share_mode(false, cx);
+                            })),
+                        )
+                        .child(
+                            mono_toggle_button("rack-mode-dual", "[DUAL APP]", dual_enabled)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_dual_share_mode(true, cx);
+                                })),
+                        ),
+                )
+                .when(!dual_enabled && !capture_target_chips.is_empty(), |col| {
                     col.child(
                         div()
                             .flex()
@@ -1039,6 +1443,7 @@ fn render_encoder_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                             .children(capture_target_chips),
                     )
                 })
+                .children(dual_section)
                 .children(audio_filter_selector),
         )
         .child(mono_hairline_h())
@@ -1714,5 +2119,124 @@ mod tests {
             UiScreenshareAudioFilterMode::ExcludeApps
         );
         assert_eq!(restored_exclude.app_ids, vec!["discord"]);
+    }
+
+    #[test]
+    fn encoder_rack_dual_share_mode_slot_pickers_layout_and_m4_audio_pairing_transitions() {
+        let mut draft = default_screenshare_draft(None, None);
+        let mut picker = AudioFilterPickerState::default();
+        assert!(!draft.dual_share.enabled);
+
+        // Enable Dual-App mode & pick Slot A / Slot B targets.
+        set_draft_dual_share_mode(&mut draft, true);
+        assert!(draft.dual_share.enabled);
+        select_draft_dual_share_slot_target(
+            &mut draft,
+            UiDualShareSlot::SlotA,
+            Some("window:100:YouTube - Firefox".to_owned()),
+            Some("YouTube - Firefox".to_owned()),
+        );
+        select_draft_dual_share_slot_target(
+            &mut draft,
+            UiDualShareSlot::SlotB,
+            Some("window:200:Spotify".to_owned()),
+            Some("Spotify".to_owned()),
+        );
+        set_draft_dual_share_layout(
+            &mut draft,
+            UiDualShareLayout::PictureInPicture {
+                corner: UiPipCorner::TopLeft,
+                scale: UiPipScale::Medium,
+            },
+        );
+        assert_eq!(
+            draft.dual_share.layout,
+            UiDualShareLayout::PictureInPicture {
+                corner: UiPipCorner::TopLeft,
+                scale: UiPipScale::Medium,
+            }
+        );
+
+        let apps = vec![
+            UiAudioAppEntry {
+                app_id: "firefox".to_owned(),
+                display_name: "Firefox".to_owned(),
+                stream_count: 1,
+                binary_name: Some("firefox".to_owned()),
+            },
+            UiAudioAppEntry {
+                app_id: "spotify".to_owned(),
+                display_name: "Spotify".to_owned(),
+                stream_count: 1,
+                binary_name: Some("spotify".to_owned()),
+            },
+            UiAudioAppEntry {
+                app_id: "ratrix".to_owned(),
+                display_name: "Ratrix".to_owned(),
+                stream_count: 1,
+                binary_name: Some("ratrix".to_owned()),
+            },
+        ];
+
+        // Quick M4 audio pairing: App A -> IncludeApps(["firefox"]).
+        let f_a = apply_dual_share_audio_pairing(
+            &mut draft,
+            &mut picker,
+            UiDualShareAudioPairing::AppA,
+            &apps,
+        );
+        assert_eq!(f_a.mode, UiScreenshareAudioFilterMode::IncludeApps);
+        assert_eq!(f_a.app_ids, vec!["firefox"]);
+        assert_eq!(
+            build_update_audio_filter_command(&f_a),
+            RtcViewCommand::UpdateScreenshareAudioFilter(f_a.clone())
+        );
+
+        // Quick M4 audio pairing: App B -> IncludeApps(["spotify"]).
+        let f_b = apply_dual_share_audio_pairing(
+            &mut draft,
+            &mut picker,
+            UiDualShareAudioPairing::AppB,
+            &apps,
+        );
+        assert_eq!(f_b.mode, UiScreenshareAudioFilterMode::IncludeApps);
+        assert_eq!(f_b.app_ids, vec!["spotify"]);
+
+        // Quick M4 audio pairing: Both -> IncludeApps(["firefox", "spotify"]) (never Ratrix).
+        let f_both = apply_dual_share_audio_pairing(
+            &mut draft,
+            &mut picker,
+            UiDualShareAudioPairing::Both,
+            &apps,
+        );
+        assert_eq!(f_both.mode, UiScreenshareAudioFilterMode::IncludeApps);
+        assert_eq!(f_both.app_ids, vec!["firefox", "spotify"]);
+        assert!(!f_both.app_ids.iter().any(|id| id == "ratrix"));
+
+        // Quick M4 audio pairing: All Desktop -> ExcludeApps([]).
+        let f_all = apply_dual_share_audio_pairing(
+            &mut draft,
+            &mut picker,
+            UiDualShareAudioPairing::AllDesktop,
+            &apps,
+        );
+        assert_eq!(f_all.mode, UiScreenshareAudioFilterMode::ExcludeApps);
+        assert!(f_all.app_ids.is_empty());
+
+        // Reset on StopScreenshare clears transient focus/swap/slot statuses while keeping user's mode.
+        draft.dual_share.swapped = true;
+        draft.dual_share.focus_mode = UiDualShareFocusMode::SoloB;
+        draft.dual_share.slot_a_status = UiDualShareSlotStatus::PausedMinimized;
+        reset_dual_share_runtime_statuses(&mut draft);
+        assert!(!draft.dual_share.swapped);
+        assert_eq!(draft.dual_share.focus_mode, UiDualShareFocusMode::Composite);
+        assert_eq!(
+            draft.dual_share.slot_a_status,
+            UiDualShareSlotStatus::Waiting
+        );
+        assert_eq!(
+            draft.dual_share.slot_b_status,
+            UiDualShareSlotStatus::Waiting
+        );
     }
 }

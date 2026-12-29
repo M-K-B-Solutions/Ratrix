@@ -730,6 +730,7 @@ fn build_demo_rtc_state(scene: ShowcaseScene) -> UiRtcState {
             selected_audio_target_id: None,
             audio_filter: Default::default(),
             preserve_resolution: false,
+            dual_share: Default::default(),
         };
 
         rtc.connection = UiCallConnectionState::Connected;

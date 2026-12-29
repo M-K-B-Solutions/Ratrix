@@ -11,7 +11,8 @@ use std::{
 
 use ratrix_media::{
     enumerate_audio_apps, AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor,
-    AudioAppEntry, CaptureTargetDescriptor, CaptureTargetKind, CursorMode, EncoderBackend,
+    AudioAppEntry, CaptureTargetDescriptor, CaptureTargetKind, CursorMode, DualCompositorControl,
+    DualCompositorSession, DualShareFocusMode, DualShareLayout, DualShareSlot, EncoderBackend,
     FrameReceiver, HardwareCapabilities, MediaError, PixelFormat, PlatformAppAudioCapture,
     PlatformScreenCapture, RawAudioFrame, ScreenCaptureRequest, ScreenCaptureSession,
     ScreenCaptureSource, ScreenCaptureTarget, ScreenshareAudioCapturer, ScreenshareAudioConfig,
@@ -19,8 +20,9 @@ use ratrix_media::{
     DEFAULT_AUDIO_QUEUE_CAPACITY, DEFAULT_VIDEO_QUEUE_CAPACITY,
 };
 use ratrix_rtc::{
-    reconcile_hardware_with_runtime_encoders, CapturedScreenshareAudio, ResolvedScreensharePlan,
-    RtcCommand, RtcError, RtcUiBridge, ScreenshareCaptureProvider, ScreenshareCaptureStopper,
+    reconcile_hardware_with_runtime_encoders, CapturedScreenshareAudio, FrameRatePreset,
+    ResolutionPreset, ResolvedScreensharePlan, RtcCommand, RtcError, RtcUiBridge,
+    ScreenshareCaptureProvider, ScreenshareCaptureStopper,
 };
 use ratrix_ui::{
     RtcViewCommand, RtcViewEvent, UiAppAudioTarget, UiAudioAppEntry, UiCaptureTarget, UiRtcState,
@@ -105,6 +107,213 @@ impl ScreenshareCaptureStopper for PlatformScreenshareVideoStopper {
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "PlatformScreenshareVideoStopper finished"
             );
+        })
+    }
+}
+
+/// Computes the compositor canvas `(width, height)` for a Dual-App screenshare resolution preset.
+fn dual_compositor_canvas_dimensions(
+    resolution: ResolutionPreset,
+    slot_a_dims: Option<(u32, u32)>,
+    slot_b_dims: Option<(u32, u32)>,
+) -> (u32, u32) {
+    match resolution.max_bounds() {
+        Some((w, h)) => (w, h),
+        None => {
+            // Native: honor largest slot dimension bounded cleanly to 1440p (min 1280x720).
+            let max_w = slot_a_dims
+                .map(|(w, _)| w)
+                .unwrap_or(1920)
+                .max(slot_b_dims.map(|(w, _)| w).unwrap_or(1920))
+                .clamp(1280, 2560)
+                & !1;
+            let max_h = slot_a_dims
+                .map(|(_, h)| h)
+                .unwrap_or(1080)
+                .max(slot_b_dims.map(|(_, h)| h).unwrap_or(1080))
+                .clamp(720, 1440)
+                & !1;
+            (max_w.max(2), max_h.max(2))
+        }
+    }
+}
+
+/// Resolves an optional target ID string against discovered platform capture targets.
+fn resolve_target_from_selection(
+    selection: &StdMutex<CaptureSelectionState>,
+    target_id: Option<&str>,
+) -> (ScreenCaptureTarget, Option<String>) {
+    let guard = lock_unpoisoned(selection);
+    match target_id {
+        Some(sel_id) => {
+            if let Some(desc) = guard.capture_targets.iter().find(|t| t.id == sel_id) {
+                let target = match desc.kind {
+                    CaptureTargetKind::Monitor => ScreenCaptureTarget::MonitorId(desc.id.clone()),
+                    CaptureTargetKind::Window => ScreenCaptureTarget::WindowId(desc.id.clone()),
+                    CaptureTargetKind::PortalPicker => ScreenCaptureTarget::default(),
+                };
+                return (target, Some(desc.name.clone()));
+            }
+            if sel_id.starts_with("window:") || sel_id.starts_with("x11:window:") {
+                return (
+                    ScreenCaptureTarget::WindowId(sel_id.to_owned()),
+                    Some(sel_id.to_owned()),
+                );
+            }
+            if sel_id.starts_with("monitor:") || sel_id.starts_with("x11:monitor:") {
+                return (
+                    ScreenCaptureTarget::MonitorId(sel_id.to_owned()),
+                    Some(sel_id.to_owned()),
+                );
+            }
+            (ScreenCaptureTarget::default(), None)
+        }
+        None => (ScreenCaptureTarget::default(), None),
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn open_platform_dual_slot_capture(
+    screen_capture: &PlatformScreenCapture,
+    req: ScreenCaptureRequest,
+    wgc_pool: &ratrix_media::windows::WgcBufferPool,
+) -> Result<ScreenCaptureSession, MediaError> {
+    screen_capture
+        .start_capture_with_pool(req, Some(wgc_pool.clone()))
+        .await
+}
+
+#[cfg(target_os = "linux")]
+async fn open_platform_dual_slot_capture(
+    screen_capture: &PlatformScreenCapture,
+    req: ScreenCaptureRequest,
+    _wgc_pool: &(),
+) -> Result<ScreenCaptureSession, MediaError> {
+    screen_capture.start_capture(req).await
+}
+
+/// Stoppable & live-reconfigurable capture handle for Dual-App simultaneous screenshare.
+///
+/// Owns BOTH independent OS capture sessions (Slot A & Slot B) plus the single dedicated
+/// `ratrix-dual-comp` compositor thread, ensuring deterministic teardown of every node/thread/FD
+/// on `StopScreenshare` / `LeaveCall` and zero-restart live layout/slot replacement mid-stream.
+struct PlatformDualScreenshareVideoStopper {
+    compositor: Option<DualCompositorSession>,
+    control: Arc<DualCompositorControl>,
+    slot_a_session: Arc<tokio::sync::Mutex<Option<ScreenCaptureSession>>>,
+    slot_b_session: Arc<tokio::sync::Mutex<Option<ScreenCaptureSession>>>,
+    selection: Arc<StdMutex<CaptureSelectionState>>,
+    screen_capture: PlatformScreenCapture,
+    #[cfg(target_os = "windows")]
+    wgc_pool: ratrix_media::windows::WgcBufferPool,
+    #[cfg(target_os = "linux")]
+    wgc_pool: (),
+}
+
+impl ScreenshareCaptureStopper for PlatformDualScreenshareVideoStopper {
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            // 1. Stop compositor thread first so it drops slot receivers and output buffers cleanly.
+            if let Some(mut comp) = self.compositor.take() {
+                comp.stop_async().await;
+            }
+            // 2. Concurrently stop BOTH independent OS capture sessions (portal/PipeWire/X11/WGC).
+            let slot_a = self.slot_a_session.lock().await.take();
+            let slot_b = self.slot_b_session.lock().await.take();
+            let stop_a = async {
+                if let Some(mut s) = slot_a {
+                    if let Err(err) = s.stop().await {
+                        tracing::warn!(%err, "Dual-App Slot A capture stop failed");
+                    }
+                }
+            };
+            let stop_b = async {
+                if let Some(mut s) = slot_b {
+                    if let Err(err) = s.stop().await {
+                        tracing::warn!(%err, "Dual-App Slot B capture stop failed");
+                    }
+                }
+            };
+            tokio::join!(stop_a, stop_b);
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "PlatformDualScreenshareVideoStopper finished"
+            );
+        })
+    }
+
+    fn update_dual_share_state(
+        &self,
+        layout: DualShareLayout,
+        focus_mode: DualShareFocusMode,
+        swapped: bool,
+    ) {
+        self.control
+            .update_layout_state(layout, focus_mode, swapped);
+    }
+
+    fn update_dual_share_video_params(&self, resolution: ResolutionPreset, fps: FrameRatePreset) {
+        let (w, h) = dual_compositor_canvas_dimensions(resolution, None, None);
+        self.control.update_output_params(w, h, fps.as_u32());
+    }
+
+    fn replace_dual_share_slot(
+        &self,
+        slot: DualShareSlot,
+        target_id: Option<String>,
+        fps: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, RtcError>> + Send + '_>> {
+        Box::pin(async move {
+            let (target, label) =
+                resolve_target_from_selection(&self.selection, target_id.as_deref());
+            let req = ScreenCaptureRequest {
+                target,
+                cursor_mode: CursorMode::Embedded,
+                preferred_format: PixelFormat::Bgra,
+                target_fps: fps.clamp(1, 240),
+                restore_token: None,
+                persist_restore_token: false,
+                queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
+            };
+
+            let mut new_sess =
+                open_platform_dual_slot_capture(&self.screen_capture, req, &self.wgc_pool)
+                    .await
+                    .map_err(|err| {
+                        RtcError::Transport(format!(
+                            "dual-share {} replacement failed: {err}",
+                            slot.label()
+                        ))
+                    })?;
+
+            let Some(new_rx) = new_sess.take_receiver() else {
+                let _ = new_sess.stop().await;
+                return Err(RtcError::Transport(format!(
+                    "dual-share {} replacement missing video receiver",
+                    slot.label()
+                )));
+            };
+
+            // Hot-swap into the running compositor thread BEFORE tearing down the old slot session
+            // so the other slot, compositor, encoder, and WebRTC track never skip a beat.
+            self.control.replace_slot_receiver(slot, new_rx);
+
+            let slot_mutex = match slot {
+                DualShareSlot::SlotA => &self.slot_a_session,
+                DualShareSlot::SlotB => &self.slot_b_session,
+            };
+            let prev_sess = {
+                let mut guard = slot_mutex.lock().await;
+                guard.replace(new_sess)
+            };
+            if let Some(mut old) = prev_sess {
+                if let Err(err) = old.stop().await {
+                    tracing::warn!(?slot, %err, "Failed stopping replaced Dual-App slot session");
+                }
+            }
+            tracing::info!(?slot, label = ?label, "Replaced Dual-App capture slot live");
+            Ok(label)
         })
     }
 }
@@ -212,71 +421,180 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
         plan: &ResolvedScreensharePlan,
     ) -> Result<ratrix_rtc::CapturedScreenshareStreams, RtcError> {
         let synthetic_cfg = lock_unpoisoned(&self.selection).synthetic_capture.take();
-        let mut video_sess = if let Some(syn_cfg) = synthetic_cfg {
-            tracing::info!(
-                width = syn_cfg.width,
-                height = syn_cfg.height,
-                fps = syn_cfg.fps,
-                "Starting opt-in synthetic BGRA screenshare capture"
-            );
-            SyntheticScreenCapture::start(syn_cfg).map_err(|err| {
-                RtcError::Transport(format!("synthetic capture start failed: {err}"))
-            })?
-        } else {
-            let (target, restore_token) = self.resolve_video_target();
-            let had_restore_token = restore_token.is_some();
-            let video_req = ScreenCaptureRequest {
-                target: target.clone(),
+
+        let (vrx, video_stopper, dual_slot_status) = if plan.config.dual_share.enabled
+            && synthetic_cfg.is_none()
+        {
+            let dual = &plan.config.dual_share;
+            let fps = plan.config.fps.as_u32();
+            #[cfg(target_os = "windows")]
+            let wgc_pool = ratrix_media::windows::WgcBufferPool::new();
+            #[cfg(target_os = "linux")]
+            let wgc_pool = ();
+
+            let (target_a, _) =
+                resolve_target_from_selection(&self.selection, dual.slot_a_target_id.as_deref());
+            let req_a = ScreenCaptureRequest {
+                target: target_a,
                 cursor_mode: CursorMode::Embedded,
-                preferred_format: PixelFormat::Nv12,
-                target_fps: plan.config.fps.as_u32(),
-                restore_token,
-                persist_restore_token: true,
+                preferred_format: PixelFormat::Bgra,
+                target_fps: fps,
+                restore_token: None,
+                persist_restore_token: false,
                 queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
             };
+            let mut sess_a =
+                open_platform_dual_slot_capture(&self.screen_capture, req_a, &wgc_pool)
+                    .await
+                    .map_err(|err| {
+                        RtcError::Transport(format!("dual-share App A capture start failed: {err}"))
+                    })?;
 
-            let sess = match self.screen_capture.start_capture(video_req).await {
-                Ok(sess) => sess,
-                Err(err) if had_restore_token && !matches!(err, MediaError::Cancelled) => {
-                    tracing::warn!(
-                        %err,
-                        "Screen capture failed with cached portal restore_token; retrying with fresh picker"
-                    );
-                    clear_portal_restore_token(&self.selection);
-                    let retry_req = ScreenCaptureRequest {
-                        target,
-                        cursor_mode: CursorMode::Embedded,
-                        preferred_format: PixelFormat::Nv12,
-                        target_fps: plan.config.fps.as_u32(),
-                        restore_token: None,
-                        persist_restore_token: true,
-                        queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
-                    };
-                    self.screen_capture
-                        .start_capture(retry_req)
-                        .await
-                        .map_err(|e| {
-                            RtcError::Transport(format!("screen capture start failed: {e}"))
-                        })?
-                }
+            let (target_b, _) =
+                resolve_target_from_selection(&self.selection, dual.slot_b_target_id.as_deref());
+            let req_b = ScreenCaptureRequest {
+                target: target_b,
+                cursor_mode: CursorMode::Embedded,
+                preferred_format: PixelFormat::Bgra,
+                target_fps: fps,
+                restore_token: None,
+                persist_restore_token: false,
+                queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
+            };
+            let mut sess_b =
+                match open_platform_dual_slot_capture(&self.screen_capture, req_b, &wgc_pool).await
+                {
+                    Ok(sess) => sess,
+                    Err(err) => {
+                        let _ = sess_a.stop().await;
+                        return Err(RtcError::Transport(format!(
+                            "dual-share App B capture start failed: {err}"
+                        )));
+                    }
+                };
+
+            let slot_a_dims = sess_a.metadata().width.zip(sess_a.metadata().height);
+            let slot_b_dims = sess_b.metadata().width.zip(sess_b.metadata().height);
+            let (canvas_w, canvas_h) =
+                dual_compositor_canvas_dimensions(plan.config.resolution, slot_a_dims, slot_b_dims);
+
+            let (Some(rx_a), Some(rx_b)) = (sess_a.take_receiver(), sess_b.take_receiver()) else {
+                let _ = tokio::join!(sess_a.stop(), sess_b.stop());
+                return Err(RtcError::Transport(
+                    "dual-share capture sessions missing video receivers".to_owned(),
+                ));
+            };
+
+            let started = match DualCompositorSession::start(
+                rx_a,
+                rx_b,
+                dual.layout,
+                dual.focus_mode,
+                dual.swapped,
+                canvas_w,
+                canvas_h,
+                fps,
+                DEFAULT_VIDEO_QUEUE_CAPACITY,
+            ) {
+                Ok(started) => started,
                 Err(err) => {
+                    let _ = tokio::join!(sess_a.stop(), sess_b.stop());
                     return Err(RtcError::Transport(format!(
-                        "screen capture start failed: {err}"
+                        "dual-share compositor startup failed: {err}"
                     )));
                 }
             };
 
-            if let Some(tok) = sess.metadata().restore_token.clone() {
-                lock_unpoisoned(&self.selection).restore_token = Some(tok);
-            }
-            sess
-        };
+            let stopper = PlatformDualScreenshareVideoStopper {
+                compositor: Some(started.session),
+                control: started.control,
+                slot_a_session: Arc::new(tokio::sync::Mutex::new(Some(sess_a))),
+                slot_b_session: Arc::new(tokio::sync::Mutex::new(Some(sess_b))),
+                selection: Arc::clone(&self.selection),
+                screen_capture: self.screen_capture,
+                wgc_pool,
+            };
+            (
+                started.output_frames,
+                Box::new(stopper) as Box<dyn ScreenshareCaptureStopper>,
+                Some(started.slot_status_rx),
+            )
+        } else {
+            // Single-app direct capture path: ZERO compositor thread, ZERO extra buffer allocation.
+            let mut video_sess = if let Some(syn_cfg) = synthetic_cfg {
+                tracing::info!(
+                    width = syn_cfg.width,
+                    height = syn_cfg.height,
+                    fps = syn_cfg.fps,
+                    "Starting opt-in synthetic BGRA screenshare capture"
+                );
+                SyntheticScreenCapture::start(syn_cfg).map_err(|err| {
+                    RtcError::Transport(format!("synthetic capture start failed: {err}"))
+                })?
+            } else {
+                let (target, restore_token) = self.resolve_video_target();
+                let had_restore_token = restore_token.is_some();
+                let video_req = ScreenCaptureRequest {
+                    target: target.clone(),
+                    cursor_mode: CursorMode::Embedded,
+                    preferred_format: PixelFormat::Nv12,
+                    target_fps: plan.config.fps.as_u32(),
+                    restore_token,
+                    persist_restore_token: true,
+                    queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
+                };
 
-        let Some(vrx) = video_sess.take_receiver() else {
-            let _ = video_sess.stop().await;
-            return Err(RtcError::Transport(
-                "screen capture session missing video receiver".to_owned(),
-            ));
+                let sess = match self.screen_capture.start_capture(video_req).await {
+                    Ok(sess) => sess,
+                    Err(err) if had_restore_token && !matches!(err, MediaError::Cancelled) => {
+                        tracing::warn!(
+                            %err,
+                            "Screen capture failed with cached portal restore_token; retrying with fresh picker"
+                        );
+                        clear_portal_restore_token(&self.selection);
+                        let retry_req = ScreenCaptureRequest {
+                            target,
+                            cursor_mode: CursorMode::Embedded,
+                            preferred_format: PixelFormat::Nv12,
+                            target_fps: plan.config.fps.as_u32(),
+                            restore_token: None,
+                            persist_restore_token: true,
+                            queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
+                        };
+                        self.screen_capture
+                            .start_capture(retry_req)
+                            .await
+                            .map_err(|e| {
+                                RtcError::Transport(format!("screen capture start failed: {e}"))
+                            })?
+                    }
+                    Err(err) => {
+                        return Err(RtcError::Transport(format!(
+                            "screen capture start failed: {err}"
+                        )));
+                    }
+                };
+
+                if let Some(tok) = sess.metadata().restore_token.clone() {
+                    lock_unpoisoned(&self.selection).restore_token = Some(tok);
+                }
+                sess
+            };
+
+            let Some(vrx) = video_sess.take_receiver() else {
+                let _ = video_sess.stop().await;
+                return Err(RtcError::Transport(
+                    "screen capture session missing video receiver".to_owned(),
+                ));
+            };
+
+            (
+                vrx,
+                Box::new(PlatformScreenshareVideoStopper {
+                    video_session: Some(video_sess),
+                }) as Box<dyn ScreenshareCaptureStopper>,
+                None,
+            )
         };
 
         let (audio_rx, audio_stopper, audio_ended, audio_warning) = if plan
@@ -320,16 +638,13 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
             (None, None, None, None)
         };
 
-        Ok(ratrix_rtc::CapturedScreenshareStreams::new(
-            vrx,
-            audio_rx,
-            Some(Box::new(PlatformScreenshareVideoStopper {
-                video_session: Some(video_sess),
-            })),
+        Ok(
+            ratrix_rtc::CapturedScreenshareStreams::new(vrx, audio_rx, Some(video_stopper))
+                .with_audio_stopper(audio_stopper)
+                .with_audio_ended(audio_ended)
+                .with_audio_warning(audio_warning)
+                .with_dual_slot_status(dual_slot_status),
         )
-        .with_audio_stopper(audio_stopper)
-        .with_audio_ended(audio_ended)
-        .with_audio_warning(audio_warning))
     }
 
     async fn start_audio_capture(&self) -> Result<CapturedScreenshareAudio, RtcError> {

@@ -1,8 +1,8 @@
 //! Granular screenshare video presets, bitrate validation, and `HardwareProbe` encoder filtering.
 
 use ratrix_media::{
-    software_fallback_encoder, EncoderBackend, EncoderCapability, HardwareCapabilities,
-    ScreenshareAudioFilter, VideoCodec,
+    software_fallback_encoder, DualShareConfig, EncoderBackend, EncoderCapability,
+    HardwareCapabilities, ScreenshareAudioFilter, VideoCodec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -160,6 +160,10 @@ pub struct ScreenshareConfig {
     /// scaling resolution down under transient BWE ramp-up or bandwidth-limitation probes.
     #[serde(default)]
     pub preserve_resolution: bool,
+    /// Optional Dual-App simultaneous screenshare configuration (`enabled == false` keeps the
+    /// exact zero-overhead single-source direct capture path).
+    #[serde(default)]
+    pub dual_share: DualShareConfig,
 }
 
 impl Default for ScreenshareConfig {
@@ -176,6 +180,7 @@ impl Default for ScreenshareConfig {
             audio_source_id: None,
             audio_filter: ScreenshareAudioFilter::default(),
             preserve_resolution: false,
+            dual_share: DualShareConfig::default(),
         }
     }
 }
@@ -191,20 +196,26 @@ pub struct ResolvedScreensharePlan {
 /// Classification of how an in-flight `UpdateScreenshare` plan change must be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenshareUpdateKind {
-    /// Only resolution, FPS, and/or per-app audio filter changed (or no parameters changed):
-    /// update the live `ratrix-screen-encode` worker and/or live audio filter in place without
-    /// tearing down OS capture or republishing video.
+    /// Only resolution, FPS, and/or per-app audio filter / dual layout changed (or no parameters
+    /// changed): update the live `ratrix-screen-encode` worker, dual compositor, and/or live audio
+    /// filter in place without tearing down OS capture or republishing video.
     LiveResolutionOrFpsOnly,
-    /// Only the per-app `audio_filter` changed (resolution and FPS unchanged): update the active
-    /// audio capture filter in place without touching video capture, encoder, or track.
+    /// Only the per-app `audio_filter` changed (resolution, FPS, and dual layout unchanged):
+    /// update the active audio capture filter in place without touching video capture, encoder,
+    /// or track.
     LiveAudioFilterOnly,
-    /// Codec, encoder backend, bitrate, capture/audio source, `include_system_audio`, or
-    /// simulcast changed: requires full capture + LiveKit track restart/republish.
+    /// Only Dual-App compositor layout / focus mode / slot swap changed while Dual-App mode is
+    /// active: update the live `ratrix-dual-comp` thread atomically with ZERO capture teardown,
+    /// ZERO encoder restart, and ZERO WebRTC track renegotiation.
+    LiveDualLayoutOnly,
+    /// Codec, encoder backend, bitrate, capture/audio source, `include_system_audio`, dual-share
+    /// enabled toggle, dual-share capture slot targets, or simulcast changed: requires full
+    /// capture + LiveKit track restart/republish.
     RequiresRestart,
 }
 
-/// Determines whether transitioning from `current` to `next` can update the live encode worker
-/// and/or live audio filter in place or requires tearing down and republishing the screenshare.
+/// Determines whether transitioning from `current` to `next` can update the live encode worker,
+/// dual compositor, and/or live audio filter in place or requires tearing down and republishing.
 pub fn classify_screenshare_update(
     current: &ResolvedScreensharePlan,
     next: &ResolvedScreensharePlan,
@@ -219,6 +230,10 @@ pub fn classify_screenshare_update(
     let same_system_audio = cur.include_system_audio == nxt.include_system_audio;
     let same_simulcast = cur.simulcast == nxt.simulcast;
     let same_preserve_resolution = cur.preserve_resolution == nxt.preserve_resolution;
+    let same_dual_mode = cur.dual_share.enabled == nxt.dual_share.enabled;
+    let same_dual_targets = !cur.dual_share.enabled
+        || (cur.dual_share.slot_a_target_id == nxt.dual_share.slot_a_target_id
+            && cur.dual_share.slot_b_target_id == nxt.dual_share.slot_b_target_id);
 
     if same_codec
         && same_backend
@@ -228,10 +243,18 @@ pub fn classify_screenshare_update(
         && same_system_audio
         && same_simulcast
         && same_preserve_resolution
+        && same_dual_mode
+        && same_dual_targets
     {
         let same_video_dims = cur.resolution == nxt.resolution && cur.fps == nxt.fps;
         let same_audio_filter = cur.audio_filter.sanitized() == nxt.audio_filter.sanitized();
-        if same_video_dims && !same_audio_filter {
+        let same_dual_layout = !cur.dual_share.enabled
+            || (cur.dual_share.layout == nxt.dual_share.layout
+                && cur.dual_share.focus_mode == nxt.dual_share.focus_mode
+                && cur.dual_share.swapped == nxt.dual_share.swapped);
+        if same_video_dims && same_audio_filter && !same_dual_layout {
+            ScreenshareUpdateKind::LiveDualLayoutOnly
+        } else if same_video_dims && !same_audio_filter && same_dual_layout {
             ScreenshareUpdateKind::LiveAudioFilterOnly
         } else {
             ScreenshareUpdateKind::LiveResolutionOrFpsOnly
@@ -848,6 +871,7 @@ mod tests {
             audio_source_id: Some("system-loopback".to_owned()),
             audio_filter: ScreenshareAudioFilter::default(),
             preserve_resolution: false,
+            dual_share: Default::default(),
         };
         let base = validate_screenshare_config(&base_cfg, &caps).expect("base plan");
 
@@ -975,5 +999,90 @@ mod tests {
                 "{label} change must require screenshare restart/republish"
             );
         }
+    }
+
+    #[test]
+    fn classify_screenshare_update_dual_share_live_layout_vs_restart() {
+        use ratrix_media::{
+            DualShareConfig, DualShareFocusMode, DualShareLayout, PipCorner, PipScale,
+        };
+
+        let caps = sample_caps();
+        let base_dual_cfg = ScreenshareConfig {
+            codec: VideoCodec::H264,
+            resolution: ResolutionPreset::P1080,
+            fps: FrameRatePreset::Fps60,
+            max_bitrate_bps: 6_500_000,
+            preferred_backend: Some(EncoderBackend::Nvenc),
+            include_system_audio: true,
+            dual_share: DualShareConfig {
+                enabled: true,
+                layout: DualShareLayout::SideBySide,
+                focus_mode: DualShareFocusMode::Composite,
+                swapped: false,
+                slot_a_target_id: Some("window:1:Firefox".to_owned()),
+                slot_b_target_id: Some("window:2:VSCode".to_owned()),
+                slot_a_label: Some("Firefox".to_owned()),
+                slot_b_label: Some("VSCode".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let base_dual = validate_screenshare_config(&base_dual_cfg, &caps).unwrap();
+
+        // Layout, swap, and solo changes classify strictly as LiveDualLayoutOnly (zero restart).
+        for (name, mut next_dual) in [
+            ("top_bottom", base_dual_cfg.dual_share.clone()),
+            ("focus_side", base_dual_cfg.dual_share.clone()),
+            ("pip_tl", base_dual_cfg.dual_share.clone()),
+            ("swap", base_dual_cfg.dual_share.clone()),
+            ("solo_a", base_dual_cfg.dual_share.clone()),
+            ("solo_b", base_dual_cfg.dual_share.clone()),
+        ] {
+            match name {
+                "top_bottom" => next_dual.layout = DualShareLayout::TopBottom,
+                "focus_side" => next_dual.layout = DualShareLayout::FocusSide,
+                "pip_tl" => {
+                    next_dual.layout = DualShareLayout::PictureInPicture {
+                        corner: PipCorner::TopLeft,
+                        scale: PipScale::Medium,
+                    }
+                }
+                "swap" => next_dual.swapped = true,
+                "solo_a" => next_dual.focus_mode = DualShareFocusMode::SoloA,
+                "solo_b" => next_dual.focus_mode = DualShareFocusMode::SoloB,
+                _ => unreachable!(),
+            }
+            let next = validate_screenshare_config(
+                &ScreenshareConfig {
+                    dual_share: next_dual,
+                    ..base_dual_cfg.clone()
+                },
+                &caps,
+            )
+            .unwrap();
+            assert_eq!(
+                classify_screenshare_update(&base_dual, &next),
+                ScreenshareUpdateKind::LiveDualLayoutOnly,
+                "{name} must classify as LiveDualLayoutOnly"
+            );
+        }
+
+        // Toggling Single <-> Dual requires restart.
+        let single = validate_screenshare_config(
+            &ScreenshareConfig {
+                dual_share: DualShareConfig {
+                    enabled: false,
+                    ..base_dual_cfg.dual_share.clone()
+                },
+                ..base_dual_cfg.clone()
+            },
+            &caps,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_screenshare_update(&base_dual, &single),
+            ScreenshareUpdateKind::RequiresRestart
+        );
     }
 }

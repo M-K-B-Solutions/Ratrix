@@ -1019,6 +1019,134 @@ impl RatrixShell {
         cx.notify();
     }
 
+    pub fn set_dual_share_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        crate::views::encoder_rack::set_draft_dual_share_mode(
+            &mut self.encoder_rack_form.draft,
+            enabled,
+        );
+        if !enabled {
+            self.encoder_rack_form.active_dual_slot_picker = None;
+        }
+        cx.notify();
+    }
+
+    pub fn select_dual_share_layout(
+        &mut self,
+        layout: crate::rtc_bridge::UiDualShareLayout,
+        cx: &mut Context<Self>,
+    ) {
+        crate::views::encoder_rack::set_draft_dual_share_layout(
+            &mut self.encoder_rack_form.draft,
+            layout,
+        );
+        if let Some(cmd) =
+            crate::views::call_stage::build_dual_share_layout_command(&self.rtc_state, layout)
+        {
+            self.dispatch_rtc(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn swap_dual_share_slots(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = crate::views::call_stage::build_dual_share_swap_command(&self.rtc_state)
+        {
+            self.encoder_rack_form.draft.dual_share.swapped =
+                !self.encoder_rack_form.draft.dual_share.swapped;
+            self.dispatch_rtc(cmd);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_dual_share_solo(
+        &mut self,
+        target: crate::rtc_bridge::UiDualShareFocusMode,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) =
+            crate::views::call_stage::build_dual_share_solo_toggle_command(&self.rtc_state, target)
+        {
+            if let RtcViewCommand::SetDualShareSolo(next_mode) = cmd {
+                self.encoder_rack_form.draft.dual_share.focus_mode = next_mode;
+            }
+            self.dispatch_rtc(cmd);
+            cx.notify();
+        }
+    }
+
+    pub fn select_dual_share_slot_target(
+        &mut self,
+        slot: crate::rtc_bridge::UiDualShareSlot,
+        target_id: Option<String>,
+        label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        crate::views::encoder_rack::select_draft_dual_share_slot_target(
+            &mut self.encoder_rack_form.draft,
+            slot,
+            target_id.clone(),
+            label.clone(),
+        );
+        self.encoder_rack_form.active_dual_slot_picker = None;
+        if let Some(cmd) = crate::views::call_stage::build_dual_share_replace_slot_command(
+            &self.rtc_state,
+            slot,
+            target_id,
+            label,
+        ) {
+            self.dispatch_rtc(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn replace_dual_share_slot(
+        &mut self,
+        slot: crate::rtc_bridge::UiDualShareSlot,
+        target_id: Option<String>,
+        label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = crate::views::call_stage::build_dual_share_replace_slot_command(
+            &self.rtc_state,
+            slot,
+            target_id,
+            label,
+        ) {
+            self.dispatch_rtc(cmd);
+            cx.notify();
+        }
+    }
+
+    pub fn trigger_call_stage_replace_dual_slot(
+        &mut self,
+        slot: crate::rtc_bridge::UiDualShareSlot,
+        cx: &mut Context<Self>,
+    ) {
+        // On Wayland portal sessions (<= 1 generic portal target), immediately trigger the
+        // compositor portal picker for JUST this slot; on X11 / Windows with enumerated windows,
+        // open the Encoder Rack focused on this slot's target list.
+        if self.rtc_state.capture_targets.len() <= 1 {
+            self.replace_dual_share_slot(slot, None, None, cx);
+        } else {
+            self.encoder_rack_form.active_dual_slot_picker = Some(slot);
+            self.open_encoder_rack(EncoderRackTab::Encoder, cx);
+        }
+    }
+
+    pub fn apply_dual_share_audio_pairing(
+        &mut self,
+        pairing: crate::rtc_bridge::UiDualShareAudioPairing,
+        cx: &mut Context<Self>,
+    ) {
+        let next = crate::views::encoder_rack::apply_dual_share_audio_pairing(
+            &mut self.encoder_rack_form.draft,
+            &mut self.encoder_rack_form.audio_filter_picker,
+            pairing,
+            &self.rtc_state.audio_apps,
+        );
+        self.dispatch_rtc(crate::views::encoder_rack::build_update_audio_filter_command(&next));
+        cx.notify();
+    }
+
     pub fn handle_rtc_error(&mut self, scope: &str, message: &str, cx: &mut Context<Self>) {
         if self.screenshare_audio_warning.on_rtc_error(scope, message) {
             cx.notify();
@@ -1501,6 +1629,10 @@ impl RatrixShell {
     pub fn stop_screenshare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::info!("UI Stop Share triggered");
         self.screenshare_audio_popover_open = false;
+        self.encoder_rack_form.active_dual_slot_picker = None;
+        crate::views::encoder_rack::reset_dual_share_runtime_statuses(
+            &mut self.encoder_rack_form.draft,
+        );
         self.screenshare_audio_warning.dismiss();
         if cx.has_global::<ForegroundCoordinator>() {
             cx.global_mut::<ForegroundCoordinator>()
@@ -1825,6 +1957,10 @@ impl RatrixShell {
 
         if !is_sharing {
             self.screenshare_audio_popover_open = false;
+            self.encoder_rack_form.active_dual_slot_picker = None;
+            crate::views::encoder_rack::reset_dual_share_runtime_statuses(
+                &mut self.encoder_rack_form.draft,
+            );
             if was_sharing {
                 tracing::info!("UI screenshare state reset after Stop Share");
             }

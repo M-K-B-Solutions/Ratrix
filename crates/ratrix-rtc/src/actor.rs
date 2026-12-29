@@ -148,6 +148,36 @@ pub trait ScreenshareCaptureStopper: Send + Sync {
     /// Updates an active screenshare audio capture stream's per-app filter in place without
     /// restarting video or audio capture (no-op for video stoppers).
     fn update_audio_filter(&self, _filter: &ratrix_media::ScreenshareAudioFilter) {}
+
+    /// Updates the live Dual-App compositor layout, focus mode, and swap flag atomically without
+    /// restarting capture, encoder, or LiveKit tracks (no-op in single-app mode).
+    fn update_dual_share_state(
+        &self,
+        _layout: ratrix_media::DualShareLayout,
+        _focus_mode: ratrix_media::DualShareFocusMode,
+        _swapped: bool,
+    ) {
+    }
+
+    /// Updates the live Dual-App compositor output resolution/FPS in place without restarting
+    /// capture or tracks (no-op in single-app mode).
+    fn update_dual_share_video_params(
+        &self,
+        _resolution: crate::encoder::ResolutionPreset,
+        _fps: crate::encoder::FrameRatePreset,
+    ) {
+    }
+
+    /// Replaces a single Dual-App capture slot (`SlotA` or `SlotB`) live without tearing down the
+    /// other slot, compositor, encoder, or LiveKit track.
+    fn replace_dual_share_slot(
+        &self,
+        _slot: ratrix_media::DualShareSlot,
+        _target_id: Option<String>,
+        _fps: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, RtcError>> + Send + '_>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Scope emitted on `RtcEvent::ErrorOccurred` when screenshare audio fails to start or ends
@@ -185,6 +215,12 @@ pub struct CapturedScreenshareStreams {
     pub audio_stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
     pub audio_ended: Option<flume::Receiver<Option<String>>>,
     pub audio_warning: Option<String>,
+    pub dual_slot_status: Option<
+        flume::Receiver<(
+            ratrix_media::DualShareSlotStatus,
+            ratrix_media::DualShareSlotStatus,
+        )>,
+    >,
 }
 
 impl CapturedScreenshareStreams {
@@ -200,6 +236,7 @@ impl CapturedScreenshareStreams {
             audio_stopper: None,
             audio_ended: None,
             audio_warning: None,
+            dual_slot_status: None,
         }
     }
 
@@ -218,6 +255,19 @@ impl CapturedScreenshareStreams {
 
     pub fn with_audio_warning(mut self, warning: Option<String>) -> Self {
         self.audio_warning = warning;
+        self
+    }
+
+    pub fn with_dual_slot_status(
+        mut self,
+        dual_slot_status: Option<
+            flume::Receiver<(
+                ratrix_media::DualShareSlotStatus,
+                ratrix_media::DualShareSlotStatus,
+            )>,
+        >,
+    ) -> Self {
+        self.dual_slot_status = dual_slot_status;
         self
     }
 }
@@ -478,6 +528,12 @@ struct ActiveCallRuntime {
     screenshare_stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
     screenshare_audio_stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
     screenshare_audio_watch_task: Option<JoinHandle<()>>,
+    dual_slot_status_rx: Option<
+        flume::Receiver<(
+            ratrix_media::DualShareSlotStatus,
+            ratrix_media::DualShareSlotStatus,
+        )>,
+    >,
     local_screenshare_audio_published: bool,
     screenshare_generation: u64,
     screenshare_tee_task: Option<JoinHandle<()>>,
@@ -944,7 +1000,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                         ).await {
                                             Ok(start_out) => {
                                                 let mut any_changed = false;
-                                                if start_out.effective_plan != plan {
+                                                if start_out.effective_plan != *plan {
                                                     let plan_out = state.reduce_internal_event(
                                                         RtcInternalEvent::ScreensharePlanResolved {
                                                             plan: start_out.effective_plan,
@@ -991,6 +1047,9 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 }
                                 RtcEffect::UpdateScreenshareVideoParams { resolution, fps } => {
                                     if let Some(rt) = active.as_ref() {
+                                        if let Some(stopper) = rt.screenshare_stopper.as_ref() {
+                                            stopper.update_dual_share_video_params(resolution, fps);
+                                        }
                                         if let Some(session) = rt.session.as_ref() {
                                             session.update_screenshare_video_params(resolution, fps);
                                             tracing::info!(
@@ -1086,6 +1145,85 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                                 app_count = filter.app_ids.len(),
                                                 "Updated live screenshare audio filter in place without restarting video"
                                             );
+                                        }
+                                    }
+                                }
+                                RtcEffect::UpdateDualShareCompositor {
+                                    layout,
+                                    focus_mode,
+                                    swapped,
+                                } => {
+                                    if let Some(rt) = active.as_ref() {
+                                        if let Some(stopper) = rt.screenshare_stopper.as_ref() {
+                                            stopper.update_dual_share_state(
+                                                layout,
+                                                focus_mode,
+                                                swapped,
+                                            );
+                                            tracing::info!(
+                                                room_id = %rt.room_id,
+                                                ?layout,
+                                                ?focus_mode,
+                                                swapped,
+                                                "Updated live Dual-App compositor layout without restarting capture or track"
+                                            );
+                                        }
+                                    }
+                                }
+                                RtcEffect::ReplaceDualShareSlot {
+                                    slot,
+                                    target_id,
+                                    label,
+                                } => {
+                                    if let Some(rt) = active.as_ref() {
+                                        let active_fps = state
+                                            .active_screenshare
+                                            .as_ref()
+                                            .map(|p| p.config.fps.as_u32())
+                                            .unwrap_or(30);
+                                        if let Some(stopper) = rt.screenshare_stopper.as_ref() {
+                                            match stopper
+                                                .replace_dual_share_slot(
+                                                    slot,
+                                                    target_id.clone(),
+                                                    active_fps,
+                                                )
+                                                .await
+                                            {
+                                                Ok(resolved_label) => {
+                                                    let out = state.reduce_internal_event(
+                                                        RtcInternalEvent::DualShareSlotReplaced {
+                                                            slot,
+                                                            target_id,
+                                                            label: resolved_label.or(label),
+                                                        },
+                                                    );
+                                                    let _ = emit_state_and_errors(
+                                                        &endpoints.evt_tx,
+                                                        &state,
+                                                        out.state_changed,
+                                                        &out.edge_events,
+                                                    )
+                                                    .await;
+                                                }
+                                                Err(err) => {
+                                                    let msg = err.to_string();
+                                                    if !msg.to_ascii_lowercase().contains("cancel") {
+                                                        tracing::warn!(
+                                                            ?slot,
+                                                            %err,
+                                                            "Failed replacing Dual-App capture slot; keeping existing stream live"
+                                                        );
+                                                        let _ = endpoints
+                                                            .evt_tx
+                                                            .send_async(RtcEvent::ErrorOccurred {
+                                                                scope: "dual_screenshare".to_owned(),
+                                                                message: msg,
+                                                            })
+                                                            .await;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1380,6 +1518,20 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                             schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::ActiveCall);
                         }
                     }
+                }
+            }
+            dual_status_res = recv_opt_flume(active.as_ref().and_then(|rt| rt.dual_slot_status_rx.as_ref())) => {
+                if let Some((slot_a, slot_b)) = dual_status_res {
+                    let out = state.reduce_internal_event(
+                        RtcInternalEvent::DualShareSlotStatusUpdated { slot_a, slot_b },
+                    );
+                    let _ = emit_state_and_errors(
+                        &endpoints.evt_tx,
+                        &state,
+                        out.state_changed,
+                        &out.edge_events,
+                    )
+                    .await;
                 }
             }
             audio_ended_res = screenshare_audio_ended_rx.recv_async() => {
@@ -2031,6 +2183,7 @@ where
             screenshare_stopper: None,
             screenshare_audio_stopper: None,
             screenshare_audio_watch_task: None,
+            dual_slot_status_rx: None,
             local_screenshare_audio_published: false,
             screenshare_generation: 0,
             screenshare_tee_task: None,
@@ -4134,6 +4287,7 @@ async fn start_or_restart_screenshare<S: MatrixRtcSignalling, C: ScreenshareCapt
     let streams = provider.start_capture(plan).await?;
     rt.screenshare_stopper = streams.stopper;
     rt.screenshare_audio_stopper = streams.audio_stopper;
+    rt.dual_slot_status_rx = streams.dual_slot_status;
     let audio_warning = streams.audio_warning;
 
     let mut effective_plan = plan.clone();
@@ -4366,6 +4520,7 @@ async fn stop_screenshare_streams(
     if let Some(watch) = rt.screenshare_audio_watch_task.take() {
         watch.abort();
     }
+    rt.dual_slot_status_rx = None;
     let mut stopper = rt.screenshare_stopper.take();
     let mut audio_stopper = rt.screenshare_audio_stopper.take();
     let was_published = std::mem::take(&mut rt.local_screenshare_audio_published);
@@ -12728,6 +12883,7 @@ mod tests {
             screenshare_stopper: None,
             screenshare_audio_stopper: None,
             screenshare_audio_watch_task: None,
+            dual_slot_status_rx: None,
             local_screenshare_audio_published: false,
             screenshare_generation: 0,
             screenshare_tee_task: None,
@@ -15367,6 +15523,275 @@ mod tests {
             0,
             "audio capture must NOT be torn down on live filter update"
         );
+
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn dual_share_live_layout_swap_solo_replace_and_slot_status_without_restarting_video() {
+        use ratrix_media::{
+            DualShareConfig, DualShareFocusMode, DualShareLayout, DualShareSlot,
+            DualShareSlotStatus, PipCorner, PipScale,
+        };
+
+        type LayoutUpdates = Arc<StdMutex<Vec<(DualShareLayout, DualShareFocusMode, bool)>>>;
+        type SlotReplaces = Arc<StdMutex<Vec<(DualShareSlot, Option<String>)>>>;
+        type SlotStatusSenderSlot =
+            Arc<StdMutex<Option<flume::Sender<(DualShareSlotStatus, DualShareSlotStatus)>>>>;
+
+        struct DualTrackingStopper {
+            layout_updates: LayoutUpdates,
+            slot_replaces: SlotReplaces,
+            stops: Arc<AtomicUsize>,
+        }
+        impl ScreenshareCaptureStopper for DualTrackingStopper {
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let stops = Arc::clone(&self.stops);
+                Box::pin(async move {
+                    stops.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+            fn update_dual_share_state(
+                &self,
+                layout: DualShareLayout,
+                focus_mode: DualShareFocusMode,
+                swapped: bool,
+            ) {
+                self.layout_updates
+                    .lock()
+                    .unwrap()
+                    .push((layout, focus_mode, swapped));
+            }
+            fn replace_dual_share_slot(
+                &self,
+                slot: DualShareSlot,
+                target_id: Option<String>,
+                _fps: u32,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<String>, RtcError>> + Send + '_>>
+            {
+                let replaces = Arc::clone(&self.slot_replaces);
+                Box::pin(async move {
+                    replaces.lock().unwrap().push((slot, target_id.clone()));
+                    Ok(Some("Replaced App".to_owned()))
+                })
+            }
+        }
+
+        struct DualLiveProvider {
+            start_calls: Arc<AtomicUsize>,
+            layout_updates: LayoutUpdates,
+            slot_replaces: SlotReplaces,
+            stops: Arc<AtomicUsize>,
+            status_tx: SlotStatusSenderSlot,
+            video_txs: Arc<StdMutex<Vec<FrameSender<RawVideoFrame>>>>,
+        }
+        impl ScreenshareCaptureProvider for DualLiveProvider {
+            async fn start_capture(
+                &self,
+                _plan: &ResolvedScreensharePlan,
+            ) -> Result<CapturedScreenshareStreams, RtcError> {
+                self.start_calls.fetch_add(1, Ordering::SeqCst);
+                let (vtx, vrx) = frame_channel(4);
+                self.video_txs.lock().unwrap().push(vtx);
+                let (st_tx, st_rx) = flume::bounded(8);
+                *self.status_tx.lock().unwrap() = Some(st_tx);
+                Ok(CapturedScreenshareStreams::new(
+                    vrx,
+                    None,
+                    Some(Box::new(DualTrackingStopper {
+                        layout_updates: Arc::clone(&self.layout_updates),
+                        slot_replaces: Arc::clone(&self.slot_replaces),
+                        stops: Arc::clone(&self.stops),
+                    })),
+                )
+                .with_dual_slot_status(Some(st_rx)))
+            }
+        }
+
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let tr = Arc::new(MockTransport::default());
+        let start_calls = Arc::new(AtomicUsize::new(0));
+        let layout_updates = Arc::new(StdMutex::new(Vec::new()));
+        let slot_replaces = Arc::new(StdMutex::new(Vec::new()));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let status_tx = Arc::new(StdMutex::new(None));
+        let provider = Arc::new(DualLiveProvider {
+            start_calls: Arc::clone(&start_calls),
+            layout_updates: Arc::clone(&layout_updates),
+            slot_replaces: Arc::clone(&slot_replaces),
+            stops: Arc::clone(&stops),
+            status_tx: Arc::clone(&status_tx),
+            video_txs: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let caps = HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        };
+
+        let task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            Arc::clone(&sig),
+            Arc::new(MockJwt),
+            Arc::clone(&tr),
+            Arc::new(crate::traits::NullAudioDevice),
+            Arc::new(StaticHardwareProbe(caps)),
+            RtcActorOptions::with_screenshare(provider),
+        ));
+
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!dual:localhost:8008".to_owned(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtcEvent::StateChanged(st)) = bridge.evt_rx.recv_async().await {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("connected");
+
+        bridge.send(RtcCommand::StartScreenshare(ScreenshareConfig {
+            include_system_audio: false,
+            dual_share: DualShareConfig {
+                enabled: true,
+                layout: DualShareLayout::SideBySide,
+                focus_mode: DualShareFocusMode::Composite,
+                swapped: false,
+                slot_a_target_id: Some("window:1:Firefox".to_owned()),
+                slot_b_target_id: Some("window:2:Code".to_owned()),
+                slot_a_label: Some("Firefox".to_owned()),
+                slot_b_label: Some("Code".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtcEvent::StateChanged(st)) = bridge.evt_rx.recv_async().await {
+                    if st
+                        .active_screenshare
+                        .as_ref()
+                        .is_some_and(|s| s.config.dual_share.enabled)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("dual screenshare active");
+
+        // Live layout switch + swap + solo + slot replacement -> ZERO capture/video publish restart.
+        let pip = DualShareLayout::PictureInPicture {
+            corner: PipCorner::BottomLeft,
+            scale: PipScale::Medium,
+        };
+        bridge.send(RtcCommand::UpdateDualShareLayout(pip));
+        bridge.send(RtcCommand::SwapDualShareSlots);
+        bridge.send(RtcCommand::SetDualShareSolo(DualShareFocusMode::SoloB));
+        bridge.send(RtcCommand::ReplaceDualShareSlot {
+            slot: DualShareSlot::SlotB,
+            target_id: Some("window:3:Terminal".to_owned()),
+            label: Some("Terminal".to_owned()),
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if layout_updates.lock().unwrap().len() >= 3
+                    && !slot_replaces.lock().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all live dual updates delivered to stopper");
+
+        assert_eq!(
+            start_calls.load(Ordering::SeqCst),
+            1,
+            "live dual layout/swap/solo/replace MUST NOT restart capture"
+        );
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            0,
+            "live dual updates MUST NOT tear down capture"
+        );
+        assert_eq!(
+            layout_updates.lock().unwrap().as_slice(),
+            &[
+                (pip, DualShareFocusMode::Composite, false),
+                (pip, DualShareFocusMode::Composite, true),
+                (pip, DualShareFocusMode::SoloB, true),
+            ]
+        );
+        assert_eq!(
+            slot_replaces.lock().unwrap().as_slice(),
+            &[(DualShareSlot::SlotB, Some("window:3:Terminal".to_owned()))]
+        );
+
+        // Compositor slot status transition propagates cleanly into RtcState.
+        status_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send((
+                DualShareSlotStatus::Active,
+                DualShareSlotStatus::PausedMinimized,
+            ))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtcEvent::StateChanged(st)) = bridge.evt_rx.recv_async().await {
+                    if st
+                        .active_screenshare
+                        .as_ref()
+                        .is_some_and(|s| s.config.dual_share.slot_b_status.is_paused())
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("paused slot status propagated to RtcState");
+
+        // StopScreenshare tears down stopper exactly once and clears active_screenshare.
+        bridge.send(RtcCommand::StopScreenshare);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtcEvent::StateChanged(st)) = bridge.evt_rx.recv_async().await {
+                    if st.active_screenshare.is_none() {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("dual share stopped");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if stops.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dual stopper torn down once");
 
         bridge.send(RtcCommand::Shutdown);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;

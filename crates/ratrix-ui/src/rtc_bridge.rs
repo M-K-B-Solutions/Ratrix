@@ -901,6 +901,291 @@ impl UiScreenshareAudioFilter {
     }
 }
 
+/// Identifies one of the two capture slots in Dual-App screenshare mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiDualShareSlot {
+    SlotA,
+    SlotB,
+}
+
+impl UiDualShareSlot {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SlotA => "APP A",
+            Self::SlotB => "APP B",
+        }
+    }
+}
+
+/// Corner placement for Dual-App Picture-in-Picture inset.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiPipCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
+impl UiPipCorner {
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    #[inline]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "TL",
+            Self::TopRight => "TR",
+            Self::BottomLeft => "BL",
+            Self::BottomRight => "BR",
+        }
+    }
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::TopLeft => Self::TopRight,
+            Self::TopRight => Self::BottomRight,
+            Self::BottomRight => Self::BottomLeft,
+            Self::BottomLeft => Self::TopLeft,
+        }
+    }
+}
+
+/// Inset scale preset for Dual-App Picture-in-Picture.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiPipScale {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+/// Streamer-side Dual-App screenshare layout mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiDualShareLayout {
+    #[default]
+    SideBySide,
+    TopBottom,
+    FocusSide,
+    PictureInPicture {
+        corner: UiPipCorner,
+        scale: UiPipScale,
+    },
+}
+
+impl UiDualShareLayout {
+    #[inline]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::SideBySide => "50/50",
+            Self::TopBottom => "STACK",
+            Self::FocusSide => "70/30",
+            Self::PictureInPicture { .. } => "PiP",
+        }
+    }
+
+    #[inline]
+    pub const fn rack_label(self) -> &'static str {
+        match self {
+            Self::SideBySide => "[50/50 SIDE]",
+            Self::TopBottom => "[50/50 STACK]",
+            Self::FocusSide => "[70/30 FOCUS]",
+            Self::PictureInPicture { .. } => "[PIP]",
+        }
+    }
+
+    #[inline]
+    pub const fn is_pip(self) -> bool {
+        matches!(self, Self::PictureInPicture { .. })
+    }
+
+    #[inline]
+    pub const fn pip_corner(self) -> UiPipCorner {
+        match self {
+            Self::PictureInPicture { corner, .. } => corner,
+            _ => UiPipCorner::BottomRight,
+        }
+    }
+}
+
+/// Live focus mode override for Dual-App screenshare (`Composite`, `SoloA`, `SoloB`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiDualShareFocusMode {
+    #[default]
+    Composite,
+    SoloA,
+    SoloB,
+}
+
+/// Live capture health status of one Dual-App slot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiDualShareSlotStatus {
+    #[default]
+    Waiting,
+    Active,
+    PausedMinimized,
+}
+
+impl UiDualShareSlotStatus {
+    #[inline]
+    pub const fn is_paused(self) -> bool {
+        matches!(self, Self::PausedMinimized)
+    }
+}
+
+/// Quick M4 per-app audio pairing preset for Dual-App screenshare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiDualShareAudioPairing {
+    AppA,
+    AppB,
+    Both,
+    AllDesktop,
+}
+
+/// Pure UI mirror of Dual-App simultaneous screenshare configuration.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UiDualShareConfig {
+    pub enabled: bool,
+    pub layout: UiDualShareLayout,
+    pub focus_mode: UiDualShareFocusMode,
+    pub swapped: bool,
+    pub slot_a_target_id: Option<String>,
+    pub slot_b_target_id: Option<String>,
+    pub slot_a_label: Option<String>,
+    pub slot_b_label: Option<String>,
+    pub slot_a_status: UiDualShareSlotStatus,
+    pub slot_b_status: UiDualShareSlotStatus,
+}
+
+impl UiDualShareConfig {
+    #[inline]
+    pub const fn has_paused_slot(&self) -> bool {
+        self.enabled && (self.slot_a_status.is_paused() || self.slot_b_status.is_paused())
+    }
+}
+
+/// Resolves a UI Dual-App slot's target ID or window label to a matching audio app ID
+/// (never returning Ratrix or EasyEffects).
+pub fn resolve_ui_slot_audio_app_id(
+    target_id: Option<&str>,
+    slot_label: Option<&str>,
+    audio_apps: &[UiAudioAppEntry],
+) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    for raw in [slot_label, target_id].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_ascii_lowercase());
+            if let Some(rest) = trimmed.strip_prefix("window:") {
+                if let Some((_, title)) = rest.split_once(':') {
+                    if !title.trim().is_empty() {
+                        candidates.push(title.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+
+    for cand in &candidates {
+        for app in audio_apps {
+            let id_low = app.app_id.to_ascii_lowercase();
+            let disp_low = app.display_name.to_ascii_lowercase();
+            let bin_low = app
+                .binary_name
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if id_low == "ratrix" || id_low == "easyeffects" || id_low.contains("ratrix-") {
+                continue;
+            }
+            if cand == &id_low
+                || cand == &disp_low
+                || (!bin_low.is_empty() && cand == &bin_low)
+                || (!id_low.is_empty() && cand.contains(&id_low))
+                || (!disp_low.is_empty() && cand.contains(&disp_low))
+                || (!bin_low.is_empty() && cand.contains(&bin_low))
+                || (!cand.is_empty() && disp_low.contains(cand))
+            {
+                return Some(app.app_id.clone());
+            }
+        }
+    }
+
+    for raw in [slot_label, target_id].into_iter().flatten() {
+        let trimmed = raw.trim();
+        let low = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || low.starts_with("monitor:")
+            || low.starts_with("x11:monitor:")
+            || low == "xdg-portal-picker"
+            || low.contains("portal picker")
+        {
+            continue;
+        }
+        let tail = trimmed
+            .rsplit(" — ")
+            .next()
+            .and_then(|s| s.rsplit(" - ").next())
+            .unwrap_or(trimmed);
+        let canon = tail
+            .trim()
+            .to_ascii_lowercase()
+            .trim_end_matches(".exe")
+            .trim()
+            .to_owned();
+        if !canon.is_empty()
+            && canon != "ratrix"
+            && canon != "easyeffects"
+            && !canon.contains("ratrix-")
+        {
+            return Some(canon);
+        }
+    }
+
+    None
+}
+
+/// Builds a sanitized M4 [`UiScreenshareAudioFilter`] for Dual-App quick audio pairing
+/// (App A / App B / Both / All Desktop; Ratrix is strictly excluded).
+pub fn build_ui_dual_share_audio_filter(
+    pairing: UiDualShareAudioPairing,
+    slot_a_app_id: Option<&str>,
+    slot_b_app_id: Option<&str>,
+) -> UiScreenshareAudioFilter {
+    match pairing {
+        UiDualShareAudioPairing::AllDesktop => UiScreenshareAudioFilter {
+            mode: UiScreenshareAudioFilterMode::ExcludeApps,
+            app_ids: Vec::new(),
+        }
+        .sanitized(),
+        UiDualShareAudioPairing::AppA => UiScreenshareAudioFilter {
+            mode: UiScreenshareAudioFilterMode::IncludeApps,
+            app_ids: slot_a_app_id.into_iter().map(str::to_owned).collect(),
+        }
+        .sanitized(),
+        UiDualShareAudioPairing::AppB => UiScreenshareAudioFilter {
+            mode: UiScreenshareAudioFilterMode::IncludeApps,
+            app_ids: slot_b_app_id.into_iter().map(str::to_owned).collect(),
+        }
+        .sanitized(),
+        UiDualShareAudioPairing::Both => UiScreenshareAudioFilter {
+            mode: UiScreenshareAudioFilterMode::IncludeApps,
+            app_ids: [slot_a_app_id, slot_b_app_id]
+                .into_iter()
+                .flatten()
+                .map(str::to_owned)
+                .collect(),
+        }
+        .sanitized(),
+    }
+}
+
 /// User-selected screenshare encoder & capture parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiScreenshareConfig {
@@ -915,6 +1200,7 @@ pub struct UiScreenshareConfig {
     pub selected_audio_target_id: Option<String>,
     pub audio_filter: UiScreenshareAudioFilter,
     pub preserve_resolution: bool,
+    pub dual_share: UiDualShareConfig,
 }
 
 impl Default for UiScreenshareConfig {
@@ -934,6 +1220,7 @@ impl Default for UiScreenshareConfig {
             selected_audio_target_id: None,
             audio_filter: UiScreenshareAudioFilter::default(),
             preserve_resolution: false,
+            dual_share: UiDualShareConfig::default(),
         }
     }
 }
@@ -1839,6 +2126,18 @@ pub enum RtcViewCommand {
     /// Updates the per-app screenshare audio filter (`ExcludeApps` / `IncludeApps`) live mid-stream
     /// (and persists it for future shares) without restarting video capture or encoding.
     UpdateScreenshareAudioFilter(UiScreenshareAudioFilter),
+    /// Updates the live Dual-App compositor layout without restarting capture or encoding.
+    UpdateDualShareLayout(UiDualShareLayout),
+    /// Swaps Dual-App Slot A <-> Slot B live without restarting capture or encoding.
+    SwapDualShareSlots,
+    /// Switches Dual-App focus mode (`Composite`, `SoloA`, `SoloB`) live without restarting capture.
+    SetDualShareSolo(UiDualShareFocusMode),
+    /// Replaces a single Dual-App capture slot (`SlotA` or `SlotB`) live mid-stream.
+    ReplaceDualShareSlot {
+        slot: UiDualShareSlot,
+        target_id: Option<String>,
+        label: Option<String>,
+    },
     SetLocalScreensharePreviewEnabled(bool),
     /// Pauses or resumes ONLY remote screenshare video subscriptions while hidden in the tray.
     SetTrayVideoPaused(bool),

@@ -58,16 +58,18 @@ pub use perf_control::{
 };
 pub use perf_state::{PerfStateSinkFn, PerfStateSnapshot, PERF_STATE_SCHEMA_V};
 pub use rtc_bridge::{
-    create_rtc_view_bridge, create_ui_video_slot, is_software_renderer_name,
-    ActiveRendererProviderFn, RtcViewBridge, RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints,
-    UiActiveRendererInfo, UiAppAudioTarget, UiAudioAppEntry, UiAudioDeviceInfo,
-    UiCallConnectionState, UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry,
-    UiCaptureTarget, UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset, UiGpuClass,
+    build_ui_dual_share_audio_filter, create_rtc_view_bridge, create_ui_video_slot,
+    is_software_renderer_name, resolve_ui_slot_audio_app_id, ActiveRendererProviderFn,
+    RtcViewBridge, RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiActiveRendererInfo,
+    UiAppAudioTarget, UiAudioAppEntry, UiAudioDeviceInfo, UiCallConnectionState, UiCallE2eeStatus,
+    UiCallTakeoverPrompt, UiCallTelemetry, UiCaptureTarget, UiDualShareAudioPairing,
+    UiDualShareConfig, UiDualShareFocusMode, UiDualShareLayout, UiDualShareSlot,
+    UiDualShareSlotStatus, UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset, UiGpuClass,
     UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities, UiMicMeter,
-    UiParticipantAudio, UiParticipantState, UiPixelFormat, UiPttConfig, UiResolutionPreset,
-    UiResolvedScreensharePlan, UiRtcState, UiScreenshareAudioFilter, UiScreenshareAudioFilterMode,
-    UiScreenshareConfig, UiVideoCodec, UiVideoFrame, UiVideoFrameReceiver, UiVideoFrameSender,
-    UiVideoSlotClosed, UiVoiceInputMode, UiVoiceProfile,
+    UiParticipantAudio, UiParticipantState, UiPipCorner, UiPipScale, UiPixelFormat, UiPttConfig,
+    UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState, UiScreenshareAudioFilter,
+    UiScreenshareAudioFilterMode, UiScreenshareConfig, UiVideoCodec, UiVideoFrame,
+    UiVideoFrameReceiver, UiVideoFrameSender, UiVideoSlotClosed, UiVoiceInputMode, UiVoiceProfile,
 };
 pub use shell::{
     run_app, run_app_with_options, RatrixShell, ShellLaunchOptions, MAIN_WINDOW_APP_ID,

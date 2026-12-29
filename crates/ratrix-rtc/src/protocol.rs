@@ -3,7 +3,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use ratrix_media::{AudioLevel, FrameReceiver, RawVideoFrame, ScreenshareAudioFilter};
+use ratrix_media::{
+    AudioLevel, DualShareFocusMode, DualShareLayout, DualShareSlot, DualShareSlotStatus,
+    FrameReceiver, RawVideoFrame, ScreenshareAudioFilter,
+};
 
 use crate::{
     encoder::{FrameRatePreset, ResolutionPreset, ResolvedScreensharePlan, ScreenshareConfig},
@@ -113,6 +116,19 @@ pub enum RtcCommand {
     /// Updates the active screenshare per-app audio filter (`ExcludeApps` / `IncludeApps`)
     /// in place without tearing down or restarting video capture/encoding.
     UpdateScreenshareAudioFilter(ScreenshareAudioFilter),
+    /// Updates the active Dual-App compositor layout live with zero capture/encoder restart.
+    UpdateDualShareLayout(DualShareLayout),
+    /// Swaps Slot A <-> Slot B live in the Dual-App compositor with zero capture/encoder restart.
+    SwapDualShareSlots,
+    /// Switches Dual-App focus mode (`Composite`, `SoloA`, `SoloB`) live without capture teardown.
+    SetDualShareSolo(DualShareFocusMode),
+    /// Replaces a single Dual-App capture slot (`SlotA` or `SlotB`) live without tearing down the
+    /// other slot, compositor, encoder, or LiveKit video track.
+    ReplaceDualShareSlot {
+        slot: DualShareSlot,
+        target_id: Option<String>,
+        label: Option<String>,
+    },
     /// Toggles zero-copy/zero-overhead cloning of local screenshare frames for UI preview.
     SetLocalScreensharePreviewEnabled(bool),
     /// Pauses or resumes ONLY remote screenshare video subscriptions while hidden in the tray.
@@ -354,7 +370,7 @@ pub enum RtcEffect {
         deafened: bool,
     },
     StartOrUpdateScreenshare {
-        plan: ResolvedScreensharePlan,
+        plan: Box<ResolvedScreensharePlan>,
         restart: bool,
     },
     /// Updates the active screenshare encode worker's target resolution/FPS in place without
@@ -369,6 +385,18 @@ pub enum RtcEffect {
     },
     /// Updates the active screenshare audio capture filter in place without restarting video.
     UpdateScreenshareAudioFilter(ScreenshareAudioFilter),
+    /// Updates the active Dual-App compositor layout, focus mode, and swap flag atomically.
+    UpdateDualShareCompositor {
+        layout: DualShareLayout,
+        focus_mode: DualShareFocusMode,
+        swapped: bool,
+    },
+    /// Replaces one capture slot inside the active Dual-App compositor without restarting video.
+    ReplaceDualShareSlot {
+        slot: DualShareSlot,
+        target_id: Option<String>,
+        label: Option<String>,
+    },
     SetLocalScreensharePreviewEnabled(bool),
     SetTrayVideoPaused(bool),
     TrimForTray,
@@ -454,6 +482,15 @@ pub enum RtcInternalEvent {
     },
     ScreensharePlanResolved {
         plan: ResolvedScreensharePlan,
+    },
+    DualShareSlotStatusUpdated {
+        slot_a: DualShareSlotStatus,
+        slot_b: DualShareSlotStatus,
+    },
+    DualShareSlotReplaced {
+        slot: DualShareSlot,
+        target_id: Option<String>,
+        label: Option<String>,
     },
     RemoteParticipantSpeaking {
         participant_id: String,

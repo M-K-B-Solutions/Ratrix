@@ -56,7 +56,11 @@ use crate::{
     channel::{frame_channel, FrameSender},
     error::MediaError,
     frame::{FrameBufferRecycler, PixelFormat, RawVideoFrame},
-    linux::portal::open_screencast_portal,
+    linux::{
+        hotkeys::LinuxDisplaySession,
+        portal::open_screencast_portal,
+        x11_capture::{enumerate_x11_targets, is_x11_capture_target, start_x11_capture},
+    },
     screenshare_audio::{
         group_audio_app_entries, is_always_excluded_audio_source, is_generic_wrapper_binary,
         is_ratrix_own_audio_label, soft_limit_sample, AudioAppEntry, RawAudioAppStream,
@@ -252,19 +256,29 @@ pub struct LinuxScreenCapture;
 
 impl ScreenCaptureSource for LinuxScreenCapture {
     async fn list_targets(&self) -> Result<Vec<CaptureTargetDescriptor>, MediaError> {
-        Ok(vec![CaptureTargetDescriptor {
+        let mut targets = Vec::new();
+        if LinuxDisplaySession::detect() == LinuxDisplaySession::X11 {
+            if let Ok(x11_targets) = enumerate_x11_targets().await {
+                targets.extend(x11_targets);
+            }
+        }
+        targets.push(CaptureTargetDescriptor {
             id: "xdg-portal-picker".to_owned(),
             name: "Wayland Portal Picker (Monitor / Window)".to_owned(),
             kind: CaptureTargetKind::PortalPicker,
             width: None,
             height: None,
-        }])
+        });
+        Ok(targets)
     }
 
     async fn start_capture(
         &self,
         req: ScreenCaptureRequest,
     ) -> Result<ScreenCaptureSession, MediaError> {
+        if is_x11_capture_target(&req.target) {
+            return start_x11_capture(req).await;
+        }
         let lease = open_screencast_portal(&req).await?;
         let (frame_tx, frame_rx) = crate::channel::try_frame_channel(req.queue_capacity)?;
         let (ctrl_tx, ctrl_rx) = pw::channel::channel::<PwControl>();
@@ -493,6 +507,7 @@ fn run_video_loop(
         }
     });
 
+    let target_object = node_id.to_string();
     let stream = match StreamBox::new(
         &core,
         "ratrix-screen-capture",
@@ -500,6 +515,7 @@ fn run_video_loop(
             *pw::keys::MEDIA_TYPE => "Video",
             *pw::keys::MEDIA_CATEGORY => "Capture",
             *pw::keys::MEDIA_ROLE => "Screen",
+            *pw::keys::TARGET_OBJECT => target_object.as_str(),
         },
     ) {
         Ok(s) => s,

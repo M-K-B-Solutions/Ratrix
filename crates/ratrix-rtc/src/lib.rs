@@ -74,7 +74,11 @@ pub use protocol::{
     RtcRoomModerationEvent, RtcUiBridge, RtcWorkerEndpoints, RTC_COMMAND_CHANNEL_CAPACITY,
     RTC_EVENT_CHANNEL_CAPACITY, RTC_INTERNAL_EVENT_CAPACITY,
 };
-pub use ratrix_media::{AudioAppEntry, ScreenshareAudioFilter, ScreenshareAudioFilterMode};
+pub use ratrix_media::{
+    build_dual_share_audio_filter, resolve_slot_audio_app_id, AudioAppEntry, DualShareAudioPairing,
+    DualShareConfig, DualShareFocusMode, DualShareLayout, DualShareSlot, DualShareSlotStatus,
+    PipCorner, PipScale, ScreenshareAudioFilter, ScreenshareAudioFilterMode,
+};
 pub use signalling::{
     build_well_known_client_urls, derive_sfu_identity, detect_same_user_call_takeover,
     elect_active_focus, extract_jwt_subject, extract_safe_matrix_errcode,

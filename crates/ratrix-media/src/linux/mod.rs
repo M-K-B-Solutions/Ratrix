@@ -10,6 +10,7 @@ pub(crate) mod pipewire_voice_note;
 pub mod portal;
 pub mod probe;
 pub mod window_ops;
+pub mod x11_capture;
 
 pub use audio_watch::start_audio_device_watcher;
 pub use hotkeys::{LinuxDisplaySession, LinuxGlobalHotkeys};

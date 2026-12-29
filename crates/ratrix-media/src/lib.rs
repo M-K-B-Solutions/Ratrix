@@ -11,6 +11,7 @@ pub mod audio_watch;
 pub mod call_cues;
 mod capture_fps_gate;
 pub mod channel;
+pub mod dual_compositor;
 pub mod error;
 pub mod frame;
 pub mod hardware;
@@ -51,6 +52,14 @@ pub use channel::{
     frame_channel, try_frame_channel, ChannelClosed, FrameChannelMetrics, FrameReceiver,
     FrameSender, RecvTimeoutError, SendOutcome, TryRecvError, DEFAULT_AUDIO_QUEUE_CAPACITY,
     DEFAULT_VIDEO_QUEUE_CAPACITY,
+};
+pub use dual_compositor::{
+    aspect_fit_rect, build_dual_share_audio_filter, compute_dual_layout_plan,
+    resolve_slot_audio_app_id, CanvasRect, DualCompositorControl, DualCompositorSession,
+    DualFrameCompositor, DualLayoutGeometry, DualShareAudioPairing, DualShareConfig,
+    DualShareFocusMode, DualShareLayout, DualShareSlot, DualShareSlotStatus, PipCorner, PipScale,
+    SlotRenderPlan, StartedDualCompositor, DUAL_PIP_BORDER_PX, DUAL_PIP_MARGIN_PX,
+    DUAL_SLOT_STALL_THRESHOLD, DUAL_SPLIT_DIVIDER_PX,
 };
 pub use error::{MediaError, MediaValidationError};
 pub use frame::{

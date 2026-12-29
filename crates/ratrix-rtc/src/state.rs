@@ -409,7 +409,10 @@ impl RtcState {
                         self.local_screenshare_audio_active = false;
                         RtcReduceOutcome::with_effect(
                             true,
-                            RtcEffect::StartOrUpdateScreenshare { plan, restart },
+                            RtcEffect::StartOrUpdateScreenshare {
+                                plan: Box::new(plan),
+                                restart,
+                            },
                         )
                     }
                     Err(err) => self.fail_validation("screenshare", err.to_string()),
@@ -428,6 +431,8 @@ impl RtcState {
                                 let resolution = plan.config.resolution;
                                 let fps = plan.config.fps;
                                 let next_filter = plan.config.audio_filter.clone();
+                                let prev_dual = current_plan.config.dual_share.clone();
+                                let next_dual = plan.config.dual_share.clone();
                                 self.screenshare_audio_filter = next_filter.clone();
                                 self.active_screenshare = Some(plan);
                                 let mut effects = vec![RtcEffect::UpdateScreenshareVideoParams {
@@ -437,6 +442,17 @@ impl RtcState {
                                 if next_filter != prev_filter {
                                     effects
                                         .push(RtcEffect::UpdateScreenshareAudioFilter(next_filter));
+                                }
+                                if next_dual.enabled
+                                    && (next_dual.layout != prev_dual.layout
+                                        || next_dual.focus_mode != prev_dual.focus_mode
+                                        || next_dual.swapped != prev_dual.swapped)
+                                {
+                                    effects.push(RtcEffect::UpdateDualShareCompositor {
+                                        layout: next_dual.layout,
+                                        focus_mode: next_dual.focus_mode,
+                                        swapped: next_dual.swapped,
+                                    });
                                 }
                                 RtcReduceOutcome {
                                     state_changed: true,
@@ -453,6 +469,27 @@ impl RtcState {
                                     RtcEffect::UpdateScreenshareAudioFilter(next_filter),
                                 )
                             }
+                            ScreenshareUpdateKind::LiveDualLayoutOnly => {
+                                let layout = plan.config.dual_share.layout;
+                                let focus_mode = plan.config.dual_share.focus_mode;
+                                let swapped = plan.config.dual_share.swapped;
+                                // Preserve live slot health statuses already observed by compositor.
+                                if let Some(cur) = self.active_screenshare.as_ref() {
+                                    plan.config.dual_share.slot_a_status =
+                                        cur.config.dual_share.slot_a_status;
+                                    plan.config.dual_share.slot_b_status =
+                                        cur.config.dual_share.slot_b_status;
+                                }
+                                self.active_screenshare = Some(plan);
+                                RtcReduceOutcome::with_effect(
+                                    true,
+                                    RtcEffect::UpdateDualShareCompositor {
+                                        layout,
+                                        focus_mode,
+                                        swapped,
+                                    },
+                                )
+                            }
                             ScreenshareUpdateKind::RequiresRestart => {
                                 self.screenshare_audio_filter = plan.config.audio_filter.clone();
                                 self.active_screenshare = Some(plan.clone());
@@ -460,7 +497,7 @@ impl RtcState {
                                 RtcReduceOutcome::with_effect(
                                     true,
                                     RtcEffect::StartOrUpdateScreenshare {
-                                        plan,
+                                        plan: Box::new(plan),
                                         restart: true,
                                     },
                                 )
@@ -536,6 +573,95 @@ impl RtcState {
                 } else {
                     RtcReduceOutcome::changed()
                 }
+            }
+            RtcCommand::UpdateDualShareLayout(layout) => {
+                let Some(plan) = self.active_screenshare.as_mut() else {
+                    return RtcReduceOutcome::noop();
+                };
+                if !plan.config.dual_share.enabled {
+                    return RtcReduceOutcome::noop();
+                }
+                if plan.config.dual_share.layout == layout
+                    && plan.config.dual_share.focus_mode
+                        == ratrix_media::DualShareFocusMode::Composite
+                {
+                    return RtcReduceOutcome::noop();
+                }
+                plan.config.dual_share.layout = layout;
+                // Selecting a split/PiP layout exits Solo override cleanly.
+                plan.config.dual_share.focus_mode = ratrix_media::DualShareFocusMode::Composite;
+                let focus_mode = plan.config.dual_share.focus_mode;
+                let swapped = plan.config.dual_share.swapped;
+                RtcReduceOutcome::with_effect(
+                    true,
+                    RtcEffect::UpdateDualShareCompositor {
+                        layout,
+                        focus_mode,
+                        swapped,
+                    },
+                )
+            }
+            RtcCommand::SwapDualShareSlots => {
+                let Some(plan) = self.active_screenshare.as_mut() else {
+                    return RtcReduceOutcome::noop();
+                };
+                if !plan.config.dual_share.enabled {
+                    return RtcReduceOutcome::noop();
+                }
+                plan.config.dual_share.swapped = !plan.config.dual_share.swapped;
+                let layout = plan.config.dual_share.layout;
+                let focus_mode = plan.config.dual_share.focus_mode;
+                let swapped = plan.config.dual_share.swapped;
+                RtcReduceOutcome::with_effect(
+                    true,
+                    RtcEffect::UpdateDualShareCompositor {
+                        layout,
+                        focus_mode,
+                        swapped,
+                    },
+                )
+            }
+            RtcCommand::SetDualShareSolo(focus_mode) => {
+                let Some(plan) = self.active_screenshare.as_mut() else {
+                    return RtcReduceOutcome::noop();
+                };
+                if !plan.config.dual_share.enabled {
+                    return RtcReduceOutcome::noop();
+                }
+                if plan.config.dual_share.focus_mode == focus_mode {
+                    return RtcReduceOutcome::noop();
+                }
+                plan.config.dual_share.focus_mode = focus_mode;
+                let layout = plan.config.dual_share.layout;
+                let swapped = plan.config.dual_share.swapped;
+                RtcReduceOutcome::with_effect(
+                    true,
+                    RtcEffect::UpdateDualShareCompositor {
+                        layout,
+                        focus_mode,
+                        swapped,
+                    },
+                )
+            }
+            RtcCommand::ReplaceDualShareSlot {
+                slot,
+                target_id,
+                label,
+            } => {
+                let Some(plan) = self.active_screenshare.as_ref() else {
+                    return RtcReduceOutcome::noop();
+                };
+                if !plan.config.dual_share.enabled {
+                    return RtcReduceOutcome::noop();
+                }
+                RtcReduceOutcome::with_effect(
+                    false,
+                    RtcEffect::ReplaceDualShareSlot {
+                        slot,
+                        target_id,
+                        label,
+                    },
+                )
             }
             RtcCommand::SetLocalScreensharePreviewEnabled(enabled) => {
                 RtcReduceOutcome::with_effect(
@@ -989,6 +1115,51 @@ impl RtcState {
                 } else {
                     RtcReduceOutcome::noop()
                 }
+            }
+            RtcInternalEvent::DualShareSlotStatusUpdated { slot_a, slot_b } => {
+                let Some(plan) = self.active_screenshare.as_mut() else {
+                    return RtcReduceOutcome::noop();
+                };
+                if !plan.config.dual_share.enabled
+                    || (plan.config.dual_share.slot_a_status == slot_a
+                        && plan.config.dual_share.slot_b_status == slot_b)
+                {
+                    return RtcReduceOutcome::noop();
+                }
+                plan.config.dual_share.slot_a_status = slot_a;
+                plan.config.dual_share.slot_b_status = slot_b;
+                RtcReduceOutcome::changed()
+            }
+            RtcInternalEvent::DualShareSlotReplaced {
+                slot,
+                target_id,
+                label,
+            } => {
+                let Some(plan) = self.active_screenshare.as_mut() else {
+                    return RtcReduceOutcome::noop();
+                };
+                if !plan.config.dual_share.enabled {
+                    return RtcReduceOutcome::noop();
+                }
+                match slot {
+                    ratrix_media::DualShareSlot::SlotA => {
+                        plan.config.dual_share.slot_a_target_id = target_id;
+                        if label.is_some() {
+                            plan.config.dual_share.slot_a_label = label;
+                        }
+                        plan.config.dual_share.slot_a_status =
+                            ratrix_media::DualShareSlotStatus::Waiting;
+                    }
+                    ratrix_media::DualShareSlot::SlotB => {
+                        plan.config.dual_share.slot_b_target_id = target_id;
+                        if label.is_some() {
+                            plan.config.dual_share.slot_b_label = label;
+                        }
+                        plan.config.dual_share.slot_b_status =
+                            ratrix_media::DualShareSlotStatus::Waiting;
+                    }
+                }
+                RtcReduceOutcome::changed()
             }
             RtcInternalEvent::RemoteParticipantSpeaking {
                 participant_id,
@@ -2722,5 +2893,136 @@ mod tests {
             )]
         );
         assert!(state.local_screenshare_audio_active);
+    }
+
+    #[test]
+    fn dual_share_live_layout_swap_solo_and_reset_on_stop_or_leave() {
+        use ratrix_media::{
+            DualShareConfig, DualShareFocusMode, DualShareLayout, DualShareSlot,
+            DualShareSlotStatus, PipCorner, PipScale,
+        };
+
+        let mut state = connected_state(HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![ratrix_media::software_fallback_encoder()],
+            ..Default::default()
+        });
+
+        let base_cfg = ScreenshareConfig {
+            include_system_audio: true,
+            dual_share: DualShareConfig {
+                enabled: true,
+                layout: DualShareLayout::SideBySide,
+                focus_mode: DualShareFocusMode::Composite,
+                swapped: false,
+                slot_a_target_id: Some("window:1:AppA".to_owned()),
+                slot_b_target_id: Some("window:2:AppB".to_owned()),
+                slot_a_label: Some("AppA".to_owned()),
+                slot_b_label: Some("AppB".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let start = state.reduce_command(RtcCommand::StartScreenshare(base_cfg.clone()));
+        assert!(start.state_changed);
+
+        // 1. Live layout switch emits ONLY UpdateDualShareCompositor (zero restart).
+        let pip = DualShareLayout::PictureInPicture {
+            corner: PipCorner::TopRight,
+            scale: PipScale::Medium,
+        };
+        let out_layout = state.reduce_command(RtcCommand::UpdateDualShareLayout(pip));
+        assert!(out_layout.state_changed);
+        assert_eq!(
+            out_layout.effects,
+            vec![RtcEffect::UpdateDualShareCompositor {
+                layout: pip,
+                focus_mode: DualShareFocusMode::Composite,
+                swapped: false,
+            }]
+        );
+
+        // 2. Live swap emits ONLY UpdateDualShareCompositor with swapped=true.
+        let out_swap = state.reduce_command(RtcCommand::SwapDualShareSlots);
+        assert!(out_swap.state_changed);
+        assert_eq!(
+            out_swap.effects,
+            vec![RtcEffect::UpdateDualShareCompositor {
+                layout: pip,
+                focus_mode: DualShareFocusMode::Composite,
+                swapped: true,
+            }]
+        );
+
+        // 3. Live solo emits ONLY UpdateDualShareCompositor with SoloA.
+        let out_solo =
+            state.reduce_command(RtcCommand::SetDualShareSolo(DualShareFocusMode::SoloA));
+        assert!(out_solo.state_changed);
+        assert_eq!(
+            out_solo.effects,
+            vec![RtcEffect::UpdateDualShareCompositor {
+                layout: pip,
+                focus_mode: DualShareFocusMode::SoloA,
+                swapped: true,
+            }]
+        );
+
+        // 4. UpdateScreenshare with LiveDualLayoutOnly emits ONLY UpdateDualShareCompositor.
+        let mut next_cfg = state.active_screenshare.as_ref().unwrap().config.clone();
+        next_cfg.dual_share.layout = DualShareLayout::FocusSide;
+        next_cfg.dual_share.focus_mode = DualShareFocusMode::Composite;
+        let out_update = state.reduce_command(RtcCommand::UpdateScreenshare(next_cfg));
+        assert!(out_update.state_changed);
+        assert_eq!(
+            out_update.effects,
+            vec![RtcEffect::UpdateDualShareCompositor {
+                layout: DualShareLayout::FocusSide,
+                focus_mode: DualShareFocusMode::Composite,
+                swapped: true,
+            }]
+        );
+
+        // 5. Slot pause/replace internal events update active state cleanly.
+        let out_status =
+            state.reduce_internal_event(RtcInternalEvent::DualShareSlotStatusUpdated {
+                slot_a: DualShareSlotStatus::Active,
+                slot_b: DualShareSlotStatus::PausedMinimized,
+            });
+        assert!(out_status.state_changed);
+        assert_eq!(
+            state
+                .active_screenshare
+                .as_ref()
+                .unwrap()
+                .config
+                .dual_share
+                .slot_b_status,
+            DualShareSlotStatus::PausedMinimized
+        );
+
+        let out_replace = state.reduce_command(RtcCommand::ReplaceDualShareSlot {
+            slot: DualShareSlot::SlotB,
+            target_id: Some("window:3:AppC".to_owned()),
+            label: Some("AppC".to_owned()),
+        });
+        assert_eq!(
+            out_replace.effects,
+            vec![RtcEffect::ReplaceDualShareSlot {
+                slot: DualShareSlot::SlotB,
+                target_id: Some("window:3:AppC".to_owned()),
+                label: Some("AppC".to_owned()),
+            }]
+        );
+
+        // 6. StopScreenshare and LeaveCall cleanly clear active dual-share state.
+        let stop = state.reduce_command(RtcCommand::StopScreenshare);
+        assert!(stop.state_changed);
+        assert!(state.active_screenshare.is_none());
+
+        state.reduce_command(RtcCommand::StartScreenshare(base_cfg));
+        assert!(state.active_screenshare.is_some());
+        let leave = state.reduce_command(RtcCommand::LeaveCall);
+        assert!(leave.state_changed);
+        assert!(state.active_screenshare.is_none());
     }
 }

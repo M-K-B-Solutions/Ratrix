@@ -40,13 +40,16 @@ use crate::{
 const WGC_BUFFER_POOL_MAX_BUFFERS: usize = 4;
 
 /// Recycled `Vec<u8>` buffer pool avoiding per-frame full-BGRA heap alloc/free churn on WGC.
+///
+/// Can be shared across dual concurrent WGC sessions (`SlotA` + `SlotB`) and drops all retained
+/// buffers immediately when the last referencing session and in-flight frame are dropped.
 #[derive(Clone, Default)]
-struct WgcBufferPool {
+pub struct WgcBufferPool {
     buffers: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl WgcBufferPool {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
@@ -88,6 +91,8 @@ type WgcCaptureControl = CaptureControl<WgcHandler, Box<dyn std::error::Error + 
 struct WgcFlags {
     frame_tx: FrameSender<RawVideoFrame>,
     stop_flag: Arc<AtomicBool>,
+    /// Optional shared [`WgcBufferPool`] (reused across dual-app capture sessions).
+    buffer_pool: Option<WgcBufferPool>,
     /// Software FPS gate for builds without `MinimumUpdateInterval` (Win10 / Win11 <= 23H2).
     fps_gate: Option<CaptureFpsGate>,
 }
@@ -109,7 +114,7 @@ impl WgcHandler {
         Self {
             frame_tx: Some(flags.frame_tx),
             stop_flag: flags.stop_flag,
-            buffer_pool: WgcBufferPool::new(),
+            buffer_pool: flags.buffer_pool.unwrap_or_default(),
             fps_gate: flags.fps_gate,
         }
     }
@@ -285,6 +290,36 @@ impl Drop for WgcController {
     }
 }
 
+impl WindowsScreenCapture {
+    /// Starts an independent WGC capture session reusing an optional shared [`WgcBufferPool`]
+    /// (used by Dual-App screenshare so Slot A & Slot B share bounded BGRA buffers while keeping
+    /// independent DWM capture lifetimes).
+    pub async fn start_capture_with_pool(
+        &self,
+        req: ScreenCaptureRequest,
+        buffer_pool: Option<WgcBufferPool>,
+    ) -> Result<ScreenCaptureSession, MediaError> {
+        let (frame_tx, frame_rx) = try_frame_channel(req.queue_capacity)?;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag_clone = Arc::clone(&stop_flag);
+
+        let (control, metadata) = tokio::task::spawn_blocking(move || {
+            start_wgc_on_item(req, frame_tx, stop_flag_clone, buffer_pool)
+        })
+        .await
+        .map_err(|err| MediaError::Backend(format!("WGC startup join error: {err}")))??;
+
+        Ok(ScreenCaptureSession::new(
+            frame_rx,
+            metadata,
+            Box::new(WgcController {
+                stop_flag,
+                control: Mutex::new(Some(control)),
+            }),
+        ))
+    }
+}
+
 impl ScreenCaptureSource for WindowsScreenCapture {
     async fn list_targets(&self) -> Result<Vec<CaptureTargetDescriptor>, MediaError> {
         tokio::task::spawn_blocking(enumerate_wgc_targets)
@@ -296,23 +331,7 @@ impl ScreenCaptureSource for WindowsScreenCapture {
         &self,
         req: ScreenCaptureRequest,
     ) -> Result<ScreenCaptureSession, MediaError> {
-        let (frame_tx, frame_rx) = try_frame_channel(req.queue_capacity)?;
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_flag_clone = Arc::clone(&stop_flag);
-
-        let (control, metadata) =
-            tokio::task::spawn_blocking(move || start_wgc_on_item(req, frame_tx, stop_flag_clone))
-                .await
-                .map_err(|err| MediaError::Backend(format!("WGC startup join error: {err}")))??;
-
-        Ok(ScreenCaptureSession::new(
-            frame_rx,
-            metadata,
-            Box::new(WgcController {
-                stop_flag,
-                control: Mutex::new(Some(control)),
-            }),
-        ))
+        self.start_capture_with_pool(req, None).await
     }
 }
 
@@ -455,6 +474,7 @@ fn start_wgc_on_item(
     req: ScreenCaptureRequest,
     frame_tx: FrameSender<RawVideoFrame>,
     stop_flag: Arc<AtomicBool>,
+    buffer_pool: Option<WgcBufferPool>,
 ) -> Result<(WgcCaptureControl, ScreenCaptureMetadata), MediaError> {
     let caps = WgcCapabilities::probe();
     let (cursor, border, min_interval) =
@@ -480,6 +500,7 @@ fn start_wgc_on_item(
     let flags = WgcFlags {
         frame_tx,
         stop_flag,
+        buffer_pool,
         fps_gate,
     };
 
@@ -758,6 +779,7 @@ mod tests {
         let handler = WgcHandler::from_flags(WgcFlags {
             frame_tx: tx,
             stop_flag: Arc::new(AtomicBool::new(false)),
+            buffer_pool: None,
             fps_gate,
         });
         (handler, rx)

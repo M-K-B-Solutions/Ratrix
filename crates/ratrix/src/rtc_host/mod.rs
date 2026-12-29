@@ -1428,6 +1428,30 @@ async fn run_rtc_host_loop(
                             .evt_tx
                             .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
+                    RtcViewCommand::UpdateDualShareLayout(layout) => {
+                        rtc_bridge.send(RtcCommand::UpdateDualShareLayout(
+                            bridge_convert::to_dual_share_layout(layout),
+                        ));
+                    }
+                    RtcViewCommand::SwapDualShareSlots => {
+                        rtc_bridge.send(RtcCommand::SwapDualShareSlots);
+                    }
+                    RtcViewCommand::SetDualShareSolo(focus_mode) => {
+                        rtc_bridge.send(RtcCommand::SetDualShareSolo(
+                            bridge_convert::to_dual_share_focus_mode(focus_mode),
+                        ));
+                    }
+                    RtcViewCommand::ReplaceDualShareSlot {
+                        slot,
+                        target_id,
+                        label,
+                    } => {
+                        rtc_bridge.send(RtcCommand::ReplaceDualShareSlot {
+                            slot: bridge_convert::to_dual_share_slot(slot),
+                            target_id,
+                            label,
+                        });
+                    }
                     RtcViewCommand::SetLocalScreensharePreviewEnabled(enabled) => {
                         local_preview_enabled.store(enabled, Ordering::Release);
                         if !enabled {

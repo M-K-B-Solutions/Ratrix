@@ -19,5 +19,5 @@ pub use probe::{
 };
 pub use ptt::WindowsGlobalPtt;
 pub use wasapi_capture::WindowsAppAudioCapture;
-pub use wgc::WindowsScreenCapture;
+pub use wgc::{WgcBufferPool, WindowsScreenCapture};
 pub use window_ops::set_win32_window_always_on_top;

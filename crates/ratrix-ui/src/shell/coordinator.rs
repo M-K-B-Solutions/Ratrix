@@ -837,6 +837,7 @@ pub fn build_perf_screenshare_config(
         selected_audio_target_id: None,
         audio_filter: rtc.screenshare_audio_filter.clone(),
         preserve_resolution: synthetic,
+        dual_share: Default::default(),
     }
 }
 

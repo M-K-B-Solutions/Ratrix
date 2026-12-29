@@ -735,6 +735,7 @@ pub fn audio_device_toast_copy(
 
 /// Outcome of clicking a button on the bottom-right audio device toast.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AudioDeviceToastEffect {
     DismissOnly,
     Dispatch(RtcViewCommand),

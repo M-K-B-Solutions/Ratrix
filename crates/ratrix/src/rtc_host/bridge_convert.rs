@@ -4,9 +4,11 @@
 use std::collections::BTreeMap;
 
 use ratrix_media::{
-    sanitize_cue_sounds_volume, EncoderBackend, EncoderCapability, GlobalHotkeyBackendStatus,
-    GlobalHotkeyChord, GlobalHotkeyModifiers, GpuClass, GpuInfo, GpuVendor, HardwareCapabilities,
-    ScreenshareAudioFilter, ScreenshareAudioFilterMode, VideoCodec,
+    sanitize_cue_sounds_volume, DualShareConfig, DualShareFocusMode, DualShareLayout,
+    DualShareSlot, DualShareSlotStatus, EncoderBackend, EncoderCapability,
+    GlobalHotkeyBackendStatus, GlobalHotkeyChord, GlobalHotkeyModifiers, GpuClass, GpuInfo,
+    GpuVendor, HardwareCapabilities, PipCorner, PipScale, ScreenshareAudioFilter,
+    ScreenshareAudioFilterMode, VideoCodec,
 };
 use ratrix_rtc::{
     validate_mic_input_gain, CallConnectionState, CallE2eeStatus, CallTelemetry, FrameRatePreset,
@@ -15,11 +17,13 @@ use ratrix_rtc::{
 };
 use ratrix_ui::{
     GlobalHotkeysStatus, KeyChord, KeybindAction, UiAudioDeviceInfo, UiCallConnectionState,
-    UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry, UiEncoderBackend, UiEncoderCapability,
-    UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities,
-    UiParticipantAudio, UiParticipantState, UiResolutionPreset, UiResolvedScreensharePlan,
-    UiRtcState, UiScreenshareAudioFilter, UiScreenshareAudioFilterMode, UiScreenshareConfig,
-    UiVideoCodec, UiVoiceInputMode, UiVoiceProfile,
+    UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry, UiDualShareConfig,
+    UiDualShareFocusMode, UiDualShareLayout, UiDualShareSlot, UiDualShareSlotStatus,
+    UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor,
+    UiGraphicsPrefs, UiHardwareCapabilities, UiParticipantAudio, UiParticipantState, UiPipCorner,
+    UiPipScale, UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState,
+    UiScreenshareAudioFilter, UiScreenshareAudioFilterMode, UiScreenshareConfig, UiVideoCodec,
+    UiVoiceInputMode, UiVoiceProfile,
 };
 
 use crate::prefs::PersistedRtcPrefs;
@@ -354,6 +358,121 @@ pub fn to_screenshare_audio_filter(f: &UiScreenshareAudioFilter) -> ScreenshareA
     .sanitized()
 }
 
+pub fn to_dual_share_slot(slot: UiDualShareSlot) -> DualShareSlot {
+    match slot {
+        UiDualShareSlot::SlotA => DualShareSlot::SlotA,
+        UiDualShareSlot::SlotB => DualShareSlot::SlotB,
+    }
+}
+
+pub fn to_dual_share_layout(layout: UiDualShareLayout) -> DualShareLayout {
+    match layout {
+        UiDualShareLayout::SideBySide => DualShareLayout::SideBySide,
+        UiDualShareLayout::TopBottom => DualShareLayout::TopBottom,
+        UiDualShareLayout::FocusSide => DualShareLayout::FocusSide,
+        UiDualShareLayout::PictureInPicture { corner, scale } => {
+            DualShareLayout::PictureInPicture {
+                corner: match corner {
+                    UiPipCorner::TopLeft => PipCorner::TopLeft,
+                    UiPipCorner::TopRight => PipCorner::TopRight,
+                    UiPipCorner::BottomLeft => PipCorner::BottomLeft,
+                    UiPipCorner::BottomRight => PipCorner::BottomRight,
+                },
+                scale: match scale {
+                    UiPipScale::Small => PipScale::Small,
+                    UiPipScale::Medium => PipScale::Medium,
+                    UiPipScale::Large => PipScale::Large,
+                },
+            }
+        }
+    }
+}
+
+pub fn from_dual_share_layout(layout: DualShareLayout) -> UiDualShareLayout {
+    match layout {
+        DualShareLayout::SideBySide => UiDualShareLayout::SideBySide,
+        DualShareLayout::TopBottom => UiDualShareLayout::TopBottom,
+        DualShareLayout::FocusSide => UiDualShareLayout::FocusSide,
+        DualShareLayout::PictureInPicture { corner, scale } => {
+            UiDualShareLayout::PictureInPicture {
+                corner: match corner {
+                    PipCorner::TopLeft => UiPipCorner::TopLeft,
+                    PipCorner::TopRight => UiPipCorner::TopRight,
+                    PipCorner::BottomLeft => UiPipCorner::BottomLeft,
+                    PipCorner::BottomRight => UiPipCorner::BottomRight,
+                },
+                scale: match scale {
+                    PipScale::Small => UiPipScale::Small,
+                    PipScale::Medium => UiPipScale::Medium,
+                    PipScale::Large => UiPipScale::Large,
+                },
+            }
+        }
+    }
+}
+
+pub fn to_dual_share_focus_mode(mode: UiDualShareFocusMode) -> DualShareFocusMode {
+    match mode {
+        UiDualShareFocusMode::Composite => DualShareFocusMode::Composite,
+        UiDualShareFocusMode::SoloA => DualShareFocusMode::SoloA,
+        UiDualShareFocusMode::SoloB => DualShareFocusMode::SoloB,
+    }
+}
+
+pub fn from_dual_share_focus_mode(mode: DualShareFocusMode) -> UiDualShareFocusMode {
+    match mode {
+        DualShareFocusMode::Composite => UiDualShareFocusMode::Composite,
+        DualShareFocusMode::SoloA => UiDualShareFocusMode::SoloA,
+        DualShareFocusMode::SoloB => UiDualShareFocusMode::SoloB,
+    }
+}
+
+pub fn from_dual_share_slot_status(status: DualShareSlotStatus) -> UiDualShareSlotStatus {
+    match status {
+        DualShareSlotStatus::Waiting => UiDualShareSlotStatus::Waiting,
+        DualShareSlotStatus::Active => UiDualShareSlotStatus::Active,
+        DualShareSlotStatus::PausedMinimized => UiDualShareSlotStatus::PausedMinimized,
+    }
+}
+
+pub fn to_dual_share_slot_status(status: UiDualShareSlotStatus) -> DualShareSlotStatus {
+    match status {
+        UiDualShareSlotStatus::Waiting => DualShareSlotStatus::Waiting,
+        UiDualShareSlotStatus::Active => DualShareSlotStatus::Active,
+        UiDualShareSlotStatus::PausedMinimized => DualShareSlotStatus::PausedMinimized,
+    }
+}
+
+pub fn to_dual_share_config(cfg: &UiDualShareConfig) -> DualShareConfig {
+    DualShareConfig {
+        enabled: cfg.enabled,
+        layout: to_dual_share_layout(cfg.layout),
+        focus_mode: to_dual_share_focus_mode(cfg.focus_mode),
+        swapped: cfg.swapped,
+        slot_a_target_id: cfg.slot_a_target_id.clone(),
+        slot_b_target_id: cfg.slot_b_target_id.clone(),
+        slot_a_label: cfg.slot_a_label.clone(),
+        slot_b_label: cfg.slot_b_label.clone(),
+        slot_a_status: to_dual_share_slot_status(cfg.slot_a_status),
+        slot_b_status: to_dual_share_slot_status(cfg.slot_b_status),
+    }
+}
+
+pub fn from_dual_share_config(cfg: &DualShareConfig) -> UiDualShareConfig {
+    UiDualShareConfig {
+        enabled: cfg.enabled,
+        layout: from_dual_share_layout(cfg.layout),
+        focus_mode: from_dual_share_focus_mode(cfg.focus_mode),
+        swapped: cfg.swapped,
+        slot_a_target_id: cfg.slot_a_target_id.clone(),
+        slot_b_target_id: cfg.slot_b_target_id.clone(),
+        slot_a_label: cfg.slot_a_label.clone(),
+        slot_b_label: cfg.slot_b_label.clone(),
+        slot_a_status: from_dual_share_slot_status(cfg.slot_a_status),
+        slot_b_status: from_dual_share_slot_status(cfg.slot_b_status),
+    }
+}
+
 pub fn to_screenshare_config(cfg: &UiScreenshareConfig) -> ScreenshareConfig {
     ScreenshareConfig {
         codec: to_video_codec(cfg.codec),
@@ -376,6 +495,7 @@ pub fn to_screenshare_config(cfg: &UiScreenshareConfig) -> ScreenshareConfig {
         audio_source_id: cfg.selected_audio_target_id.clone(),
         audio_filter: to_screenshare_audio_filter(&cfg.audio_filter),
         preserve_resolution: cfg.preserve_resolution,
+        dual_share: to_dual_share_config(&cfg.dual_share),
     }
 }
 
@@ -402,6 +522,7 @@ fn from_resolved_screenshare_plan(plan: &ResolvedScreensharePlan) -> UiResolvedS
             selected_audio_target_id: plan.config.audio_source_id.clone(),
             audio_filter: from_screenshare_audio_filter(&plan.config.audio_filter),
             preserve_resolution: plan.config.preserve_resolution,
+            dual_share: from_dual_share_config(&plan.config.dual_share),
         },
         selected_encoder_backend: from_encoder_backend(plan.selected_encoder.backend),
         selected_encoder_name: plan.selected_encoder.display_name.clone(),

@@ -19,7 +19,8 @@ use crate::{
     layouts::shared::resolve_call_room_display_name,
     rtc_bridge::{
         is_local_preview_stream_key, RtcViewCommand, UiAudioStreamKind, UiCallConnectionState,
-        UiParticipantState, UiRtcState, UiVoiceInputMode,
+        UiDualShareConfig, UiDualShareFocusMode, UiDualShareLayout, UiDualShareSlot,
+        UiParticipantState, UiPipScale, UiRtcState, UiVoiceInputMode,
     },
     shell::RatrixShell,
     style::{
@@ -244,6 +245,86 @@ pub fn share_audio_sources_button_label(
     filter: &crate::rtc_bridge::UiScreenshareAudioFilter,
 ) -> String {
     format!("[APPS: {}]", filter.short_summary())
+}
+
+/// Returns `true` when `CallStage` should render the live Dual-App monochrome layout strip.
+#[inline]
+pub fn should_show_dual_share_live_strip(rtc: &UiRtcState) -> bool {
+    rtc.active_screenshare
+        .as_ref()
+        .is_some_and(|s| s.config.dual_share.enabled)
+}
+
+/// Returns a subtle warning chip label if either Dual-App slot is currently paused/minimized.
+#[inline]
+pub const fn dual_share_paused_slot_warning_label(
+    dual: &UiDualShareConfig,
+) -> Option<&'static str> {
+    if !dual.enabled {
+        return None;
+    }
+    match (
+        dual.slot_a_status.is_paused(),
+        dual.slot_b_status.is_paused(),
+    ) {
+        (true, true) => Some("[APPS A & B PAUSED]"),
+        (true, false) => Some("[APP A PAUSED]"),
+        (false, true) => Some("[APP B PAUSED]"),
+        (false, false) => None,
+    }
+}
+
+/// Builds a live non-restarting layout switch command when Dual-App screenshare is active.
+pub fn build_dual_share_layout_command(
+    rtc: &UiRtcState,
+    layout: UiDualShareLayout,
+) -> Option<RtcViewCommand> {
+    if !should_show_dual_share_live_strip(rtc) {
+        return None;
+    }
+    Some(RtcViewCommand::UpdateDualShareLayout(layout))
+}
+
+/// Builds a live non-restarting `[SWAP A<->B]` command when Dual-App screenshare is active.
+pub fn build_dual_share_swap_command(rtc: &UiRtcState) -> Option<RtcViewCommand> {
+    if !should_show_dual_share_live_strip(rtc) {
+        return None;
+    }
+    Some(RtcViewCommand::SwapDualShareSlots)
+}
+
+/// Builds a live `[SOLO A]` / `[SOLO B]` toggle command (clicking active solo returns to `Composite`).
+pub fn build_dual_share_solo_toggle_command(
+    rtc: &UiRtcState,
+    target: UiDualShareFocusMode,
+) -> Option<RtcViewCommand> {
+    let dual = &rtc.active_screenshare.as_ref()?.config.dual_share;
+    if !dual.enabled {
+        return None;
+    }
+    let next = if dual.focus_mode == target {
+        UiDualShareFocusMode::Composite
+    } else {
+        target
+    };
+    Some(RtcViewCommand::SetDualShareSolo(next))
+}
+
+/// Builds a live `[REPLACE A]` / `[REPLACE B]` command when Dual-App screenshare is active.
+pub fn build_dual_share_replace_slot_command(
+    rtc: &UiRtcState,
+    slot: UiDualShareSlot,
+    target_id: Option<String>,
+    label: Option<String>,
+) -> Option<RtcViewCommand> {
+    if !should_show_dual_share_live_strip(rtc) {
+        return None;
+    }
+    Some(RtcViewCommand::ReplaceDualShareSlot {
+        slot,
+        target_id,
+        label,
+    })
 }
 
 /// Returns `true` when the local screenshare preview/header should display `[AUDIO]`.
@@ -1914,8 +1995,14 @@ pub fn render_call_stage(
             let vp = shell.video_viewport.read(cx);
             (vp.zoom_hud_state(), vp.is_zoomed(), vp.is_zoom_dragging())
         };
+        let has_dual_live_strip = should_show_dual_share_live_strip(&rtc);
         let zoom_hud_bottom =
-            call_stage_zoom_hud_bottom_offset(in_stage_fullscreen, fs_chrome_visible);
+            call_stage_zoom_hud_bottom_offset(in_stage_fullscreen, fs_chrome_visible)
+                + if in_stage_fullscreen && fs_chrome_visible && has_dual_live_strip {
+                    34.0
+                } else {
+                    0.0
+                };
         let zoom_viewport_for_reset = shell.video_viewport.clone();
 
         div()
@@ -3365,6 +3452,196 @@ pub fn render_call_stage(
             })
         });
 
+    let dual_share_live_strip = rtc
+        .active_screenshare
+        .as_ref()
+        .filter(|s| s.config.dual_share.enabled)
+        .map(|share| {
+            let dual = &share.config.dual_share;
+            let cur_layout = dual.layout;
+            let cur_corner = cur_layout.pip_corner();
+            let focus = dual.focus_mode;
+            let is_composite = focus == UiDualShareFocusMode::Composite;
+            let paused_chip = dual_share_paused_slot_warning_label(dual);
+
+            div()
+                .id("stage-dual-share-strip")
+                .when(in_stage_fullscreen, |bar| {
+                    bar.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                        this.set_fullscreen_chrome_hovered(
+                            FullscreenChromeRegion::BottomBar,
+                            *hovered,
+                            window,
+                            cx,
+                        );
+                    }))
+                })
+                .w_full()
+                .flex_shrink_0()
+                .px(px(spacing::SPACE_3))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_t_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("DUAL LAYOUT"),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                "stage-dual-5050",
+                                "50/50",
+                                is_composite && cur_layout == UiDualShareLayout::SideBySide,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_dual_share_layout(UiDualShareLayout::SideBySide, cx);
+                            })),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                "stage-dual-stack",
+                                "STACK",
+                                is_composite && cur_layout == UiDualShareLayout::TopBottom,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_dual_share_layout(UiDualShareLayout::TopBottom, cx);
+                            })),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                "stage-dual-7030",
+                                "70/30",
+                                is_composite && cur_layout == UiDualShareLayout::FocusSide,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_dual_share_layout(UiDualShareLayout::FocusSide, cx);
+                            })),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                "stage-dual-pip",
+                                "PiP",
+                                is_composite && cur_layout.is_pip(),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.select_dual_share_layout(
+                                        UiDualShareLayout::PictureInPicture {
+                                            corner: cur_corner,
+                                            scale: UiPipScale::Medium,
+                                        },
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .when(cur_layout.is_pip() && is_composite, |row| {
+                            row.child(
+                                mono_ghost_button(
+                                    "stage-dual-pip-corner",
+                                    SharedString::from(format!("[{}]", cur_corner.short_label())),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.select_dual_share_layout(
+                                            UiDualShareLayout::PictureInPicture {
+                                                corner: cur_corner.next(),
+                                                scale: UiPipScale::Medium,
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w(px(borders::HAIRLINE_DIVIDER))
+                                .h(px(spacing::SPACE_3))
+                                .mx(px(2.0))
+                                .bg(mono_rgb(palette::BORDER_SUBTLE)),
+                        )
+                        .child(
+                            mono_toggle_button("stage-dual-swap", "[SWAP A↔B]", dual.swapped)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.swap_dual_share_slots(cx);
+                                })),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                "stage-dual-solo-a",
+                                "[SOLO A]",
+                                focus == UiDualShareFocusMode::SoloA,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_dual_share_solo(UiDualShareFocusMode::SoloA, cx);
+                            })),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                "stage-dual-solo-b",
+                                "[SOLO B]",
+                                focus == UiDualShareFocusMode::SoloB,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_dual_share_solo(UiDualShareFocusMode::SoloB, cx);
+                            })),
+                        )
+                        .child(
+                            mono_ghost_button("stage-dual-replace-a", "[REPLACE A]").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_call_stage_replace_dual_slot(
+                                        UiDualShareSlot::SlotA,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                        .child(
+                            mono_ghost_button("stage-dual-replace-b", "[REPLACE B]").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_call_stage_replace_dual_slot(
+                                        UiDualShareSlot::SlotB,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        ),
+                )
+                .when_some(paused_chip, |row, chip_label| {
+                    row.child(
+                        div()
+                            .id("stage-dual-paused-chip")
+                            .flex_shrink_0()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(1.0))
+                            .bg(semantic_rgb(semantic::WARN_BG))
+                            .border_1()
+                            .border_color(semantic_rgb(semantic::WARN_BORDER))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(semantic_rgb(semantic::WARN_FG))
+                            .child(chip_label),
+                    )
+                })
+        });
+
     if in_stage_fullscreen {
         let show_overlay_row = (fs_chrome_visible && fullscreen_canvas_overlay_left.is_some())
             || fs_health_pill.is_some();
@@ -3425,9 +3702,20 @@ pub fn render_call_stage(
                         )
                     }),
             )
-            // Floating bottom Call Control Strip (auto-hides with top chrome).
+            // Floating bottom Call Control Strip + Dual-App layout strip (auto-hides with top chrome,
+            // non-overlapping with the zoom HUD).
             .when(fs_chrome_visible, |col| {
-                col.child(bottom_control_bar.absolute().bottom_0().left_0().right_0())
+                col.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .flex_col()
+                        .children(dual_share_live_strip)
+                        .child(bottom_control_bar),
+                )
             })
             .into_any_element();
     }
@@ -3455,6 +3743,8 @@ pub fn render_call_stage(
         .children(multi_stream_bar)
         // 2. Full-bleed #000000 video canvas
         .child(stage_canvas)
+        // Live Dual-App monochrome layout strip (outside canvas -> zero overlap with zoom HUD)
+        .children(dual_share_live_strip)
         // 3. Bottom Call Control Strip (`44px` min-height wrapping single/multi-row Swiss control bar)
         .child(bottom_control_bar)
         .into_any_element()
@@ -4947,5 +5237,123 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn call_stage_dual_share_live_strip_controls_paused_warning_and_clean_reset() {
+        use crate::rtc_bridge::{
+            RtcViewCommand, UiDualShareConfig, UiDualShareFocusMode, UiDualShareLayout,
+            UiDualShareSlot, UiDualShareSlotStatus, UiEncoderBackend, UiPipCorner, UiPipScale,
+            UiResolvedScreensharePlan, UiScreenshareConfig,
+        };
+        use crate::views::call_stage::{
+            build_dual_share_layout_command, build_dual_share_replace_slot_command,
+            build_dual_share_solo_toggle_command, build_dual_share_swap_command,
+            dual_share_paused_slot_warning_label, should_show_dual_share_live_strip,
+        };
+
+        // Inactive or single-source share hides dual strip and emits no dual commands.
+        let mut rtc = UiRtcState::default();
+        assert!(!should_show_dual_share_live_strip(&rtc));
+        assert_eq!(
+            build_dual_share_layout_command(&rtc, UiDualShareLayout::TopBottom),
+            None
+        );
+        assert_eq!(build_dual_share_swap_command(&rtc), None);
+
+        rtc.active_screenshare = Some(UiResolvedScreensharePlan {
+            config: UiScreenshareConfig {
+                dual_share: UiDualShareConfig {
+                    enabled: true,
+                    layout: UiDualShareLayout::SideBySide,
+                    focus_mode: UiDualShareFocusMode::Composite,
+                    swapped: false,
+                    slot_a_status: UiDualShareSlotStatus::Active,
+                    slot_b_status: UiDualShareSlotStatus::Active,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            selected_encoder_backend: UiEncoderBackend::Software,
+            selected_encoder_name: "Software".to_owned(),
+            fallback_reason: None,
+        });
+        assert!(should_show_dual_share_live_strip(&rtc));
+        assert_eq!(
+            dual_share_paused_slot_warning_label(
+                &rtc.active_screenshare.as_ref().unwrap().config.dual_share
+            ),
+            None
+        );
+
+        let pip = UiDualShareLayout::PictureInPicture {
+            corner: UiPipCorner::TopRight,
+            scale: UiPipScale::Medium,
+        };
+        assert_eq!(
+            build_dual_share_layout_command(&rtc, pip),
+            Some(RtcViewCommand::UpdateDualShareLayout(pip))
+        );
+        assert_eq!(
+            build_dual_share_swap_command(&rtc),
+            Some(RtcViewCommand::SwapDualShareSlots)
+        );
+        assert_eq!(
+            build_dual_share_solo_toggle_command(&rtc, UiDualShareFocusMode::SoloA),
+            Some(RtcViewCommand::SetDualShareSolo(
+                UiDualShareFocusMode::SoloA
+            ))
+        );
+        // Clicking SoloA while already SoloA toggles back to Composite.
+        rtc.active_screenshare
+            .as_mut()
+            .unwrap()
+            .config
+            .dual_share
+            .focus_mode = UiDualShareFocusMode::SoloA;
+        assert_eq!(
+            build_dual_share_solo_toggle_command(&rtc, UiDualShareFocusMode::SoloA),
+            Some(RtcViewCommand::SetDualShareSolo(
+                UiDualShareFocusMode::Composite
+            ))
+        );
+        assert_eq!(
+            build_dual_share_replace_slot_command(&rtc, UiDualShareSlot::SlotB, None, None),
+            Some(RtcViewCommand::ReplaceDualShareSlot {
+                slot: UiDualShareSlot::SlotB,
+                target_id: None,
+                label: None,
+            })
+        );
+
+        // Paused slot warning chip labels.
+        rtc.active_screenshare
+            .as_mut()
+            .unwrap()
+            .config
+            .dual_share
+            .slot_b_status = UiDualShareSlotStatus::PausedMinimized;
+        assert_eq!(
+            dual_share_paused_slot_warning_label(
+                &rtc.active_screenshare.as_ref().unwrap().config.dual_share
+            ),
+            Some("[APP B PAUSED]")
+        );
+        rtc.active_screenshare
+            .as_mut()
+            .unwrap()
+            .config
+            .dual_share
+            .slot_a_status = UiDualShareSlotStatus::PausedMinimized;
+        assert_eq!(
+            dual_share_paused_slot_warning_label(
+                &rtc.active_screenshare.as_ref().unwrap().config.dual_share
+            ),
+            Some("[APPS A & B PAUSED]")
+        );
+
+        // Clean reset on StopScreenshare / LeaveCall clears active_screenshare -> strip hides.
+        rtc.active_screenshare = None;
+        assert!(!should_show_dual_share_live_strip(&rtc));
     }
 }
