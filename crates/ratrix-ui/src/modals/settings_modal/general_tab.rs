@@ -307,6 +307,39 @@ pub fn compute_update_progress_ratio(downloaded: u64, total: Option<u64>) -> f32
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UpdatePrimaryActionSpec {
+    pub label: &'static str,
+    pub starts_in_app: bool,
+}
+
+/// Returns the single primary action button for an available update.
+///
+/// Eligible in-app methods show `[UPDATE]` only while `Idle` and transition straight through
+/// download -> verify -> install -> `[RESTART NOW]` with no intermediate `[INSTALL]` click.
+/// Non-in-app methods keep showing `[UPDATE]` to copy/launch the safe external action.
+pub(super) fn update_primary_action_spec(
+    in_app: bool,
+    available_version: Option<&str>,
+    stage: &UpdateDownloadStage,
+) -> Option<UpdatePrimaryActionSpec> {
+    available_version?;
+    if !in_app {
+        return Some(UpdatePrimaryActionSpec {
+            label: "[UPDATE]",
+            starts_in_app: false,
+        });
+    }
+    if matches!(stage, UpdateDownloadStage::Idle) {
+        Some(UpdatePrimaryActionSpec {
+            label: "[UPDATE]",
+            starts_in_app: true,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UpdateInstalledBannerSpec {
     pub message: String,
     pub button_label: &'static str,
@@ -481,55 +514,6 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
                         .into_any_element(),
                 )
             }
-            UpdateDownloadStage::ReadyToApply {
-                asset_name,
-                verified_sha256_prefix,
-                action_label,
-            } => {
-                let action_text = action_label.clone();
-                Some(
-                    div()
-                        .pt(px(spacing::SPACE_2))
-                        .border_t_1()
-                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(spacing::SPACE_2))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .min_w_0()
-                                .flex_1()
-                                .child(semantic_badge(
-                                    "[VERIFIED · ED25519 + SHA-256]",
-                                    SemanticHue::Ok,
-                                ))
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_2XS))
-                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                        .overflow_hidden()
-                                        .child(SharedString::from(format!(
-                                            "{asset_name} · sha256:{verified_sha256_prefix}..."
-                                        ))),
-                                ),
-                        )
-                        .child(
-                            mono_cta_button("settings-update-apply-btn", action_text, true)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.send_update_command(
-                                        UpdateUiCommand::ApplyDownloadedUpdate,
-                                    );
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element(),
-                )
-            }
             UpdateDownloadStage::Applying => Some(
                 div()
                     .pt(px(spacing::SPACE_2))
@@ -543,11 +527,11 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
                             .font_family(typography::FONT_TABULAR_MONO)
                             .text_size(px(typography::TEXT_2XS))
                             .text_color(mono_rgb(palette::PURE_WHITE))
-                            .child("Applying verified update..."),
+                            .child("Installing verified update..."),
                     )
                     .child(mono_disabled_button(
                         "settings-update-applying-btn",
-                        "[APPLYING...]",
+                        "[INSTALLING...]",
                     ))
                     .into_any_element(),
             ),
@@ -793,22 +777,17 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
                                         }
                                     })),
                                 )
-                                .when_some(avail, |row, _| {
-                                    let show_primary = !in_app
-                                        || matches!(stage, UpdateDownloadStage::Idle);
-                                    row.when(show_primary, |row| {
+                                .when_some(
+                                    update_primary_action_spec(in_app, avail.as_deref(), &stage),
+                                    |row, primary| {
                                         row.child(
                                             mono_cta_button(
                                                 "settings-update-now-btn",
-                                                if in_app {
-                                                    "[DOWNLOAD UPDATE]"
-                                                } else {
-                                                    "[UPDATE]"
-                                                },
+                                                primary.label,
                                                 true,
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.update_status().supports_in_app_download {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if primary.starts_in_app {
                                                     this.send_update_command(
                                                         UpdateUiCommand::StartInAppDownload,
                                                     );
@@ -818,19 +797,24 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
                                                 }
                                             })),
                                         )
-                                    })
-                                    .when_some(release_url, |row, url| {
-                                        row.when(!in_app || matches!(stage, UpdateDownloadStage::Idle), |row| {
-                                            row.child(
-                                                mono_ghost_button(
-                                                    "settings-update-notes-btn",
-                                                    "[RELEASE NOTES]",
+                                    },
+                                )
+                                .when_some(avail, |row, _| {
+                                    row.when_some(release_url, |row, url| {
+                                        row.when(
+                                            !in_app || matches!(stage, UpdateDownloadStage::Idle),
+                                            |row| {
+                                                row.child(
+                                                    mono_ghost_button(
+                                                        "settings-update-notes-btn",
+                                                        "[RELEASE NOTES]",
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_url(&url);
+                                                    }),
                                                 )
-                                                .on_click(move |_, _, cx| {
-                                                    cx.open_url(&url);
-                                                }),
-                                            )
-                                        })
+                                            },
+                                        )
                                     })
                                 }),
                         ),

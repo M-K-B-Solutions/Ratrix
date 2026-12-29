@@ -255,6 +255,61 @@ fn installed_pending_restart_spec_shows_restart_now_command() {
 }
 
 #[test]
+fn update_primary_action_spec_uses_single_update_button_with_no_intermediate_install_step() {
+    // No available version -> no primary button.
+    assert_eq!(
+        general_tab::update_primary_action_spec(true, None, &UpdateDownloadStage::Idle),
+        None
+    );
+    assert_eq!(
+        general_tab::update_primary_action_spec(false, None, &UpdateDownloadStage::Idle),
+        None
+    );
+
+    // In-app eligible methods show a single `[UPDATE]` button while Idle.
+    let idle_in_app =
+        general_tab::update_primary_action_spec(true, Some("v0.5.1"), &UpdateDownloadStage::Idle)
+            .expect("Idle in-app must show [UPDATE]");
+    assert_eq!(idle_in_app.label, "[UPDATE]");
+    assert!(idle_in_app.starts_in_app);
+
+    // During download/verify/install/pending-restart/failed, primary button is hidden
+    // (no separate `[INSTALL]` click exists; `[RETRY]` and `[RESTART NOW]` live in stage detail).
+    for stage in [
+        UpdateDownloadStage::FetchingManifest,
+        UpdateDownloadStage::Downloading {
+            asset_name: "ratrix.AppImage".to_owned(),
+            downloaded_bytes: 50,
+            total_bytes: Some(100),
+            bytes_per_sec: Some(10),
+            eta_secs: Some(5),
+        },
+        UpdateDownloadStage::VerifyingSignature,
+        UpdateDownloadStage::VerifyingChecksum,
+        UpdateDownloadStage::Applying,
+        UpdateDownloadStage::InstalledPendingRestart {
+            version: "v0.5.1".to_owned(),
+        },
+        UpdateDownloadStage::Failed {
+            message: "SHA-256 mismatch".to_owned(),
+        },
+    ] {
+        assert_eq!(
+            general_tab::update_primary_action_spec(true, Some("v0.5.1"), &stage),
+            None,
+            "stage {stage:?} must not show primary button"
+        );
+    }
+
+    // Non-in-app methods keep `[UPDATE]` calling the external/terminal action.
+    let external =
+        general_tab::update_primary_action_spec(false, Some("v0.5.1"), &UpdateDownloadStage::Idle)
+            .expect("non-in-app must show [UPDATE]");
+    assert_eq!(external.label, "[UPDATE]");
+    assert!(!external.starts_in_app);
+}
+
+#[test]
 fn graphics_tab_active_renderer_row_displays_adapter_backend_and_software_badge_iff_software() {
     use crate::rtc_bridge::UiActiveRendererInfo;
 

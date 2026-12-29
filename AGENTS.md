@@ -103,11 +103,11 @@ Treat **CPU cycles, RAM (`PSS`/`Private_Dirty`/`heap_plus_anon`), and VRAM** as 
 
 ## Release Checklist
 
+- **MANDATORY Dual Release Notes (Before Every Push or Tag):** On every release/update prep **before pushing or tagging the repo**, any bump in `Cargo.toml` (`[workspace.package].version`) MUST update both release note files in the same release commit:
+  1. `CHANGELOG.md` — full technical release notes for developers and operators.
+  2. `assets/whats_new.json` — plain-language, end-user highlights (no crate names, commit hashes, function names, or protocol jargon) with OS-tagged `all` / `linux` / `windows` arrays and `other_os_note` copy (`for_linux` / `for_windows`).
+- **Automated Gate:** `python3 scripts/validate_packaging.py` enforces that `assets/whats_new.json` parses cleanly, contains an entry matching `Cargo.toml`'s `workspace.package.version`, and has at least one non-empty bullet across `all` / `linux` / `windows`.
 - **Current Baseline (`v0.5.0`) Key Modules & Guards:**
   - `crates/ratrix-media/src/dual_compositor.rs` (zero-alloc 60 Hz dual-app screenshare compositor), `crates/ratrix-media/src/hotkeys.rs` + `linux/hotkeys.rs` / `windows/hotkeys.rs` (cross-platform global shortcuts), `crates/ratrix-ui/src/keybindings.rs` (in-app keybindings registry/recorder), `crates/ratrix-core/src/pagination.rs` (pure backward pagination cursor/fallback logic), `crates/ratrix-ui/src/whats_new.rs` (embedded OS-aware release popup).
   - Room-key backup fetches MUST use `BackupDownloadStrategy::Manual` via `BackupKeyFetchCoordinator` (singleflight, `<= 2` concurrency, 404 negative cache, 429 cooldown) — never re-enable bulk startup downloads.
   - Linux `crates/ratrix/src/startup_env.rs` pins `VK_DRIVER_FILES` on proprietary-NVIDIA-only hosts (respecting user overrides) alongside `vendor/gpui_renderer_wgpu` hardware-first adapter ranking to avoid `lavapipe`/`libLLVM` fallback.
-- **Dual Release Notes (Required on Every Version Bump):** Every release bump in `Cargo.toml` (`[workspace.package].version`) MUST update both:
-  1. `CHANGELOG.md` — full technical release notes for developers and operators.
-  2. `assets/whats_new.json` — plain-language, end-user highlights (no crate names, commit hashes, function names, or protocol jargon) with OS-tagged `all` / `linux` / `windows` arrays and `other_os_note` copy (`for_linux` / `for_windows`).
-- **Automated Gate:** `python3 scripts/validate_packaging.py` enforces that `assets/whats_new.json` parses cleanly, contains an entry matching `Cargo.toml`'s `workspace.package.version`, and has at least one non-empty bullet across `all` / `linux` / `windows`.

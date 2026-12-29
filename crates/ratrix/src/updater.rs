@@ -171,23 +171,6 @@ impl InstallMethod {
         }
     }
 
-    /// Primary action button label shown once a signed update has been downloaded and verified.
-    pub fn apply_action_label(&self) -> &'static str {
-        self.apply_action_label_for(TargetOs::current())
-    }
-
-    /// OS-parameterized variant of [`Self::apply_action_label`].
-    pub fn apply_action_label_for(&self, os: TargetOs) -> &'static str {
-        match (self, os) {
-            (Self::WindowsInstaller { .. }, _) => "[INSTALL & RESTART]",
-            (Self::AppImage { .. }, _) | (Self::StandaloneBinary, TargetOs::Linux) => {
-                "[INSTALL UPDATE]"
-            }
-            (Self::WindowsPortable, _) => "[OPEN STAGED ZIP]",
-            _ => "[UPDATE]",
-        }
-    }
-
     /// Exact shell command to update Ratrix for this installation method.
     pub fn update_command(&self) -> String {
         self.update_command_for(TargetOs::current())
@@ -1161,18 +1144,19 @@ pub fn resolve_update_staging_dir() -> PathBuf {
 /// Includes `/RATRIX_RELAUNCH` so `assets/windows/ratrix.iss`'s silent relaunch `[Run]` entry
 /// restarts Ratrix only for in-app updates (never for headless CI/admin silent installs).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub fn windows_installer_silent_args(scope: WindowsInstallScope) -> Vec<&'static str> {
+pub fn windows_installer_silent_args_with_relaunch(
+    scope: WindowsInstallScope,
+    relaunch: bool,
+) -> Vec<&'static str> {
     let scope_flag = match scope {
         WindowsInstallScope::PerUser => "/CURRENTUSER",
         WindowsInstallScope::AllUsers => "/ALLUSERS",
     };
-    vec![
-        "/VERYSILENT",
-        "/SUPPRESSMSGBOXES",
-        "/NORESTART",
-        scope_flag,
-        "/RATRIX_RELAUNCH",
-    ]
+    let mut args = vec!["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", scope_flag];
+    if relaunch {
+        args.push("/RATRIX_RELAUNCH");
+    }
+    args
 }
 
 /// Update handoff executed in `main()` strictly AFTER `StoreInstanceLock` is dropped,
@@ -1184,6 +1168,7 @@ pub enum PostExitUpdateAction {
         installer_path: PathBuf,
         expected_sha256: String,
         scope: WindowsInstallScope,
+        relaunch: bool,
     },
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     RelaunchExecutable { path: PathBuf },
@@ -1200,6 +1185,7 @@ pub fn execute_post_exit_action(action: PostExitUpdateAction) {
             installer_path,
             expected_sha256,
             scope,
+            relaunch,
         } => {
             if let Err(err) = verify_file_sha256(&installer_path, &expected_sha256) {
                 tracing::error!(
@@ -1209,7 +1195,7 @@ pub fn execute_post_exit_action(action: PostExitUpdateAction) {
                 );
                 return;
             }
-            let args = windows_installer_silent_args(scope);
+            let args = windows_installer_silent_args_with_relaunch(scope, relaunch);
             if let Err(err) =
                 ratrix::startup_env::scrub_injected_env(&mut Command::new(&installer_path))
                     .args(&args)
@@ -1248,18 +1234,13 @@ pub fn execute_post_exit_action(action: PostExitUpdateAction) {
 #[derive(Debug, Clone)]
 struct StagedVerifiedUpdate {
     version: String,
-    asset_name: String,
     staged_path: PathBuf,
     expected_sha256: String,
 }
 
 enum DownloadWorkerMsg {
     Stage(UpdateDownloadStage),
-    Ready {
-        staged: StagedVerifiedUpdate,
-        verified_sha256_prefix: String,
-        action_label: String,
-    },
+    Ready(StagedVerifiedUpdate),
     Failed(String),
 }
 
@@ -1326,7 +1307,6 @@ async fn run_signed_download_worker(
     current_version: String,
     tag: String,
     asset_name: String,
-    action_label: String,
     staging_root: PathBuf,
     verifying_key: ed25519_dalek::VerifyingKey,
     tx: tokio::sync::mpsc::Sender<DownloadWorkerMsg>,
@@ -1571,18 +1551,12 @@ async fn run_signed_download_worker(
         return;
     }
 
-    let prefix = expected_sha256.chars().take(12).collect::<String>();
     let _ = tx
-        .send(DownloadWorkerMsg::Ready {
-            staged: StagedVerifiedUpdate {
-                version: tag,
-                asset_name,
-                staged_path: final_path,
-                expected_sha256,
-            },
-            verified_sha256_prefix: prefix,
-            action_label,
-        })
+        .send(DownloadWorkerMsg::Ready(StagedVerifiedUpdate {
+            version: tag,
+            staged_path: final_path,
+            expected_sha256,
+        }))
         .await;
 }
 
@@ -2031,6 +2005,7 @@ fn apply_verified_update_sync(
                 installer_path: staged.staged_path.clone(),
                 expected_sha256: staged.expected_sha256.clone(),
                 scope: *scope,
+                relaunch: true,
             }))
         }
         #[cfg(target_os = "windows")]
@@ -2151,6 +2126,21 @@ fn cleanup_partial_downloads(staging_root: &Path, tag: Option<&str>) {
     }
 }
 
+/// Removes partial `.part` files, the failed staged file, and its version directory if empty.
+/// Never touches the running executable or unrelated files/directories.
+fn cleanup_failed_staged_update(staging_root: &Path, tag: &str, staged_path: &Path) {
+    let _ = fs::remove_file(staged_path);
+    cleanup_partial_downloads(staging_root, Some(tag));
+    let tag_dir = staging_root.join(tag);
+    if tag_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| parse_semver(name).is_some())
+    {
+        let _ = fs::remove_dir(&tag_dir);
+    }
+}
+
 /// Ensures any in-flight download task is aborted and stale `.part` files are cleaned up on drop
 /// (covers both graceful channel close and `updater_handle.abort()` during app shutdown).
 struct ActiveDownloadGuard {
@@ -2178,23 +2168,24 @@ impl Drop for ActiveDownloadGuard {
     }
 }
 
-/// Returns `true` when applying a verified update for `(install_method, os)` finishes in-place
-/// and should wait for the user to click `[RESTART NOW]` before exiting and relaunching.
+/// Returns `true` when applying/staging a verified update for `(install_method, os)` should
+/// wait for the user to click `[RESTART NOW]` rather than immediately exiting and relaunching.
 fn should_defer_restart_after_apply(install_method: &InstallMethod, os: TargetOs) -> bool {
     matches!(
         (install_method, os),
         (
             InstallMethod::StandaloneBinary | InstallMethod::AppImage { .. },
             TargetOs::Linux
-        )
+        ) | (InstallMethod::WindowsInstaller { .. }, TargetOs::Windows)
     )
 }
 
 /// Applies the outcome of `apply_verified_update_sync` to the updater actor state.
 ///
-/// Returns `true` when `UpdateUiEvent::RequestAppQuit` should be emitted immediately (e.g.,
-/// Windows Inno Setup installer handoff). On Linux in-app updates, arms `pending_relaunch` and
-/// transitions to `InstalledPendingRestart` instead of quitting.
+/// Returns `true` when `UpdateUiEvent::RequestAppQuit` should be emitted immediately.
+/// For in-app eligible Linux and Windows Installer updates, arms `pending_relaunch` and
+/// transitions directly to `InstalledPendingRestart` so active calls and unsaved messages
+/// are never interrupted without clicking `[RESTART NOW]`.
 fn finish_apply_outcome(
     install_method: &InstallMethod,
     os: TargetOs,
@@ -2207,6 +2198,25 @@ fn finish_apply_outcome(
     match outcome {
         Ok(Some(action)) => {
             if should_defer_restart_after_apply(install_method, os) {
+                // On Windows Installer, arm a silent install-on-quit (without /RATRIX_RELAUNCH)
+                // so exiting normally still completes the verified update without unexpectedly
+                // relaunching. Clicking [RESTART NOW] upgrades the slot to relaunch=true.
+                if let PostExitUpdateAction::LaunchWindowsInstaller {
+                    ref installer_path,
+                    ref expected_sha256,
+                    scope,
+                    ..
+                } = action
+                {
+                    if let Ok(mut slot) = post_exit_slot.lock() {
+                        *slot = Some(PostExitUpdateAction::LaunchWindowsInstaller {
+                            installer_path: installer_path.clone(),
+                            expected_sha256: expected_sha256.clone(),
+                            scope,
+                            relaunch: false,
+                        });
+                    }
+                }
                 *pending_relaunch = Some(action);
                 actor_status.download_stage = UpdateDownloadStage::InstalledPendingRestart {
                     version: installed_version.to_owned(),
@@ -2226,10 +2236,80 @@ fn finish_apply_outcome(
         }
         Err(message) => {
             *pending_relaunch = None;
+            if let Ok(mut slot) = post_exit_slot.lock() {
+                *slot = None;
+            }
             actor_status.download_stage = UpdateDownloadStage::Failed { message };
             false
         }
     }
+}
+
+/// Immediately transitions a verified staged update through `Applying` into
+/// `InstalledPendingRestart` (or `Idle` / `Failed` on error) with zero intermediate button click.
+///
+/// Cleans up partial/invalid staged files if apply fails. Returns `true` when the app should
+/// quit immediately (unused for in-app Linux and Windows Installer paths).
+#[allow(clippy::too_many_arguments)]
+async fn auto_apply_verified_update<F>(
+    install_method: &InstallMethod,
+    os: TargetOs,
+    staged: StagedVerifiedUpdate,
+    staging_root: &Path,
+    actor_status: &mut UpdateUiStatus,
+    pending_relaunch: &mut Option<PostExitUpdateAction>,
+    post_exit_slot: &PostExitActionSlot,
+    evt_tx: &flume::Sender<UpdateUiEvent>,
+    apply_fn: F,
+) -> bool
+where
+    F: FnOnce(
+            &InstallMethod,
+            &StagedVerifiedUpdate,
+        ) -> Result<Option<PostExitUpdateAction>, String>
+        + Send
+        + 'static,
+{
+    let installed_version = staged.version.clone();
+    let failed_path = staged.staged_path.clone();
+    actor_status.download_stage = UpdateDownloadStage::Applying;
+    let _ = evt_tx
+        .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+        .await;
+
+    let method = install_method.clone();
+    let res = tokio::task::spawn_blocking(move || apply_fn(&method, &staged)).await;
+    let outcome = match res {
+        Ok(inner) => inner,
+        Err(join_err) => Err(format!("Update apply task failed: {join_err}")),
+    };
+
+    if outcome.is_err() {
+        let root = staging_root.to_path_buf();
+        let tag = installed_version.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_failed_staged_update(&root, &tag, &failed_path);
+        })
+        .await;
+    }
+
+    let should_quit = finish_apply_outcome(
+        install_method,
+        os,
+        &installed_version,
+        outcome,
+        actor_status,
+        pending_relaunch,
+        post_exit_slot,
+    );
+    if should_quit {
+        let _ = evt_tx.send_async(UpdateUiEvent::RequestAppQuit).await;
+    } else {
+        let _ = evt_tx
+            .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+            .await;
+    }
+    should_quit
 }
 
 /// Consumes `pending_relaunch` into `post_exit_slot` and returns `true` when the app should quit.
@@ -2238,9 +2318,15 @@ fn trigger_pending_restart(
     pending_relaunch: &mut Option<PostExitUpdateAction>,
     post_exit_slot: &PostExitActionSlot,
 ) -> bool {
-    let Some(action) = pending_relaunch.take() else {
+    let Some(mut action) = pending_relaunch.take() else {
         return false;
     };
+    if let PostExitUpdateAction::LaunchWindowsInstaller {
+        ref mut relaunch, ..
+    } = action
+    {
+        *relaunch = true;
+    }
     if let Ok(mut slot) = post_exit_slot.lock() {
         *slot = Some(action);
     }
@@ -2304,7 +2390,6 @@ pub fn start_updater_host(
         let startup_delay = tokio::time::sleep(AUTO_UPDATE_STARTUP_DELAY);
         tokio::pin!(startup_delay);
         let mut dl_guard = ActiveDownloadGuard::new(staging_root.clone());
-        let mut staged_update: Option<StagedVerifiedUpdate> = None;
         let mut pending_relaunch: Option<PostExitUpdateAction> = None;
 
         loop {
@@ -2318,23 +2403,29 @@ pub fn start_updater_host(
                                 .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
                                 .await;
                         }
-                        DownloadWorkerMsg::Ready {
-                            staged,
-                            verified_sha256_prefix,
-                            action_label,
-                        } => {
+                        DownloadWorkerMsg::Ready(staged) => {
                             dl_guard.active_download = None;
                             dl_guard.active_download_tag = None;
-                            let asset_name = staged.asset_name.clone();
-                            staged_update = Some(staged);
-                            actor_status.download_stage = UpdateDownloadStage::ReadyToApply {
-                                asset_name,
-                                verified_sha256_prefix,
-                                action_label,
-                            };
-                            let _ = evt_tx
-                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
-                                .await;
+                            let should_quit = auto_apply_verified_update(
+                                &install_method,
+                                TargetOs::current(),
+                                staged,
+                                &staging_root,
+                                &mut actor_status,
+                                &mut pending_relaunch,
+                                &actor_post_exit_slot,
+                                &evt_tx,
+                                apply_verified_update_sync,
+                            )
+                            .await;
+                            if !should_quit
+                                && matches!(
+                                    actor_status.download_stage,
+                                    UpdateDownloadStage::InstalledPendingRestart { .. }
+                                )
+                            {
+                                pending_startup_auto_check = false;
+                            }
                         }
                         DownloadWorkerMsg::Failed(message) => {
                             dl_guard.active_download = None;
@@ -2344,7 +2435,6 @@ pub fn start_updater_host(
                                 cleanup_partial_downloads(&root, failed_tag.as_deref());
                             })
                             .await;
-                            staged_update = None;
                             actor_status.download_stage = UpdateDownloadStage::Failed { message };
                             let _ = evt_tx
                                 .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
@@ -2448,7 +2538,6 @@ pub fn start_updater_host(
                                 cleanup_partial_downloads(&root_cleanup, None);
                             })
                             .await;
-                            staged_update = None;
 
                             if !supports_in_app_download {
                                 actor_status.download_stage = UpdateDownloadStage::Failed {
@@ -2507,14 +2596,12 @@ pub fn start_updater_host(
                                 .await;
 
                             let cv = current_version.clone();
-                            let label = install_method.apply_action_label().to_owned();
                             let root = staging_root.clone();
                             let worker_tx = dl_tx.clone();
                             dl_guard.active_download = Some(tokio::spawn(run_signed_download_worker(
                                 cv,
                                 tag,
                                 asset_name,
-                                label,
                                 root,
                                 verifying_key,
                                 worker_tx,
@@ -2531,71 +2618,10 @@ pub fn start_updater_host(
                                 cleanup_partial_downloads(&root, tag.as_deref());
                             })
                             .await;
-                            staged_update = None;
                             actor_status.download_stage = UpdateDownloadStage::Idle;
                             let _ = evt_tx
                                 .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
                                 .await;
-                        }
-                        UpdateUiCommand::ApplyDownloadedUpdate => {
-                            if matches!(
-                                actor_status.download_stage,
-                                UpdateDownloadStage::InstalledPendingRestart { .. }
-                            ) {
-                                continue;
-                            }
-                            let Some(staged) = staged_update.take() else {
-                                actor_status.download_stage = UpdateDownloadStage::Failed {
-                                    message: "No verified update is staged to apply.".to_owned(),
-                                };
-                                let _ = evt_tx
-                                    .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
-                                    .await;
-                                continue;
-                            };
-
-                            let installed_version = staged.version.clone();
-                            actor_status.download_stage = UpdateDownloadStage::Applying;
-                            let _ = evt_tx
-                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
-                                .await;
-
-                            let method = install_method.clone();
-                            let res = tokio::task::spawn_blocking(move || {
-                                apply_verified_update_sync(&method, &staged)
-                            })
-                            .await;
-
-                            let outcome = match res {
-                                Ok(inner) => inner,
-                                Err(join_err) => {
-                                    Err(format!("Update apply task failed: {join_err}"))
-                                }
-                            };
-                            let should_quit = finish_apply_outcome(
-                                &install_method,
-                                TargetOs::current(),
-                                &installed_version,
-                                outcome,
-                                &mut actor_status,
-                                &mut pending_relaunch,
-                                &actor_post_exit_slot,
-                            );
-                            if should_quit {
-                                let _ = evt_tx.send_async(UpdateUiEvent::RequestAppQuit).await;
-                            } else {
-                                if matches!(
-                                    actor_status.download_stage,
-                                    UpdateDownloadStage::InstalledPendingRestart { .. }
-                                ) {
-                                    pending_startup_auto_check = false;
-                                }
-                                let _ = evt_tx
-                                    .send_async(UpdateUiEvent::StatusUpdated(Box::new(
-                                        actor_status.clone(),
-                                    )))
-                                    .await;
-                            }
                         }
                         UpdateUiCommand::RestartNow => {
                             if trigger_pending_restart(
@@ -3453,16 +3479,8 @@ mod tests {
             );
         }
 
-        assert_eq!(per_user.apply_action_label(), "[INSTALL & RESTART]");
-        assert_eq!(appimage.apply_action_label(), "[INSTALL UPDATE]");
         assert_eq!(
-            InstallMethod::StandaloneBinary.apply_action_label_for(TargetOs::Linux),
-            "[INSTALL UPDATE]"
-        );
-        assert_eq!(portable.apply_action_label(), "[OPEN STAGED ZIP]");
-
-        assert_eq!(
-            windows_installer_silent_args(WindowsInstallScope::PerUser),
+            windows_installer_silent_args_with_relaunch(WindowsInstallScope::PerUser, true),
             vec![
                 "/VERYSILENT",
                 "/SUPPRESSMSGBOXES",
@@ -3472,13 +3490,31 @@ mod tests {
             ]
         );
         assert_eq!(
-            windows_installer_silent_args(WindowsInstallScope::AllUsers),
+            windows_installer_silent_args_with_relaunch(WindowsInstallScope::AllUsers, true),
             vec![
                 "/VERYSILENT",
                 "/SUPPRESSMSGBOXES",
                 "/NORESTART",
                 "/ALLUSERS",
                 "/RATRIX_RELAUNCH"
+            ]
+        );
+        assert_eq!(
+            windows_installer_silent_args_with_relaunch(WindowsInstallScope::PerUser, false),
+            vec![
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/CURRENTUSER",
+            ]
+        );
+        assert_eq!(
+            windows_installer_silent_args_with_relaunch(WindowsInstallScope::AllUsers, false),
+            vec![
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/ALLUSERS",
             ]
         );
         assert_eq!(
@@ -3538,7 +3574,6 @@ mod tests {
 
         let staged = StagedVerifiedUpdate {
             version: "v0.4.7".to_owned(),
-            asset_name: "Ratrix-v0.4.7-x86_64.AppImage".to_owned(),
             staged_path: staged_path.clone(),
             expected_sha256,
         };
@@ -3692,7 +3727,6 @@ mod tests {
         let expected_sha256 = ratrix::update_verify::sha256_file_hex(&archive_path).expect("sha");
         let staged = StagedVerifiedUpdate {
             version: "v0.4.12".to_owned(),
-            asset_name: "ratrix-v0.4.12-x86_64-linux.tar.gz".to_owned(),
             staged_path: archive_path.clone(),
             expected_sha256,
         };
@@ -3904,7 +3938,8 @@ mod tests {
         );
         assert!(!trigger_pending_restart(&mut pending, &fail_slot));
 
-        // WindowsInstaller still quits immediately and populates PostExitActionSlot.
+        // WindowsInstaller also defers restart (never auto-quits), arms silent install-on-quit
+        // with relaunch=false, and upgrades to relaunch=true only when [RESTART NOW] is clicked.
         let win_slot: PostExitActionSlot = Arc::new(Mutex::new(None));
         let mut win_status = UpdateUiStatus::default();
         let win_quit = finish_apply_outcome(
@@ -3917,20 +3952,194 @@ mod tests {
                 installer_path: win_installer_path.clone(),
                 expected_sha256: "abc".to_owned(),
                 scope: WindowsInstallScope::PerUser,
+                relaunch: true,
             })),
             &mut win_status,
             &mut pending,
             &win_slot,
         );
-        assert!(win_quit);
-        assert!(pending.is_none());
+        assert!(!win_quit);
+        assert_eq!(
+            win_status.download_stage,
+            UpdateDownloadStage::InstalledPendingRestart {
+                version: "v0.4.14".to_owned()
+            }
+        );
         assert_eq!(
             *win_slot.lock().expect("lock"),
             Some(PostExitUpdateAction::LaunchWindowsInstaller {
-                installer_path: win_installer_path,
+                installer_path: win_installer_path.clone(),
                 expected_sha256: "abc".to_owned(),
                 scope: WindowsInstallScope::PerUser,
+                relaunch: false,
             })
         );
+        assert!(trigger_pending_restart(&mut pending, &win_slot));
+        assert_eq!(
+            *win_slot.lock().expect("lock"),
+            Some(PostExitUpdateAction::LaunchWindowsInstaller {
+                installer_path: win_installer_path.clone(),
+                expected_sha256: "abc".to_owned(),
+                scope: WindowsInstallScope::PerUser,
+                relaunch: true,
+            })
+        );
+
+        // WindowsInstaller apply failure clears both pending_relaunch and post_exit_slot.
+        let win_fail_quit = finish_apply_outcome(
+            &InstallMethod::WindowsInstaller {
+                scope: WindowsInstallScope::PerUser,
+            },
+            TargetOs::Windows,
+            "v0.4.15",
+            Err("installer verification failed".to_owned()),
+            &mut win_status,
+            &mut pending,
+            &win_slot,
+        );
+        assert!(!win_fail_quit);
+        assert!(pending.is_none());
+        assert!(win_slot.lock().expect("lock").is_none());
+        assert_eq!(
+            win_status.download_stage,
+            UpdateDownloadStage::Failed {
+                message: "installer verification failed".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn auto_apply_verified_update_transitions_directly_to_installed_pending_restart_and_cleans_on_fail(
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            // 1. Success path: Applying -> InstalledPendingRestart (zero intermediate state, no auto-quit).
+            let staging_dir = TempDir::new().expect("tempdir");
+            let tag_dir = staging_dir.path().join("v0.5.1");
+            fs::create_dir_all(&tag_dir).expect("mkdir");
+            let staged_path = tag_dir.join("ratrix-v0.5.1-x86_64-linux.tar.gz");
+            fs::write(&staged_path, b"verified-payload").expect("write");
+
+            let (evt_tx, evt_rx) = flume::bounded::<UpdateUiEvent>(8);
+            let slot: PostExitActionSlot = Arc::new(Mutex::new(None));
+            let mut pending: Option<PostExitUpdateAction> = None;
+            let mut status = UpdateUiStatus {
+                available_version: Some("v0.5.1".to_owned()),
+                supports_in_app_download: true,
+                download_stage: UpdateDownloadStage::VerifyingChecksum,
+                ..Default::default()
+            };
+            let staged = StagedVerifiedUpdate {
+                version: "v0.5.1".to_owned(),
+                staged_path: staged_path.clone(),
+                expected_sha256: "abc".to_owned(),
+            };
+            let target_exe = staging_dir.path().join("ratrix");
+            let target_clone = target_exe.clone();
+            let should_quit = auto_apply_verified_update(
+                &InstallMethod::StandaloneBinary,
+                TargetOs::Linux,
+                staged,
+                staging_dir.path(),
+                &mut status,
+                &mut pending,
+                &slot,
+                &evt_tx,
+                move |_method, _staged| {
+                    Ok(Some(PostExitUpdateAction::RelaunchExecutable {
+                        path: target_clone,
+                    }))
+                },
+            )
+            .await;
+            assert!(!should_quit);
+            assert!(pending.is_some());
+            assert!(slot.lock().expect("lock").is_none());
+
+            let first = evt_rx.try_recv().expect("Applying event");
+            let second = evt_rx.try_recv().expect("InstalledPendingRestart event");
+            assert!(evt_rx.try_recv().is_err(), "no extra intermediate events");
+            match first {
+                UpdateUiEvent::StatusUpdated(s) => {
+                    assert_eq!(s.download_stage, UpdateDownloadStage::Applying);
+                }
+                other => panic!("expected Applying status update, got {other:?}"),
+            }
+            match second {
+                UpdateUiEvent::StatusUpdated(s) => {
+                    assert_eq!(
+                        s.download_stage,
+                        UpdateDownloadStage::InstalledPendingRestart {
+                            version: "v0.5.1".to_owned()
+                        }
+                    );
+                }
+                other => panic!("expected InstalledPendingRestart update, got {other:?}"),
+            }
+
+            // 2. Failure path: Applying -> Failed, cleans up staged & .part files, no restart armed.
+            let fail_root = TempDir::new().expect("tempdir");
+            let fail_tag_dir = fail_root.path().join("v0.5.2");
+            fs::create_dir_all(&fail_tag_dir).expect("mkdir");
+            let fail_staged = fail_tag_dir.join("ratrix-v0.5.2-x86_64-linux.tar.gz");
+            let fail_part = fail_tag_dir.join("ratrix-v0.5.2-x86_64-linux.tar.gz.part");
+            fs::write(&fail_staged, b"bad-payload").expect("write staged");
+            fs::write(&fail_part, b"partial-payload").expect("write part");
+
+            let (fail_tx, fail_rx) = flume::bounded::<UpdateUiEvent>(8);
+            let fail_slot: PostExitActionSlot = Arc::new(Mutex::new(None));
+            let mut fail_pending: Option<PostExitUpdateAction> = None;
+            let mut fail_status = UpdateUiStatus {
+                available_version: Some("v0.5.2".to_owned()),
+                supports_in_app_download: true,
+                download_stage: UpdateDownloadStage::VerifyingChecksum,
+                ..Default::default()
+            };
+            let fail_update = StagedVerifiedUpdate {
+                version: "v0.5.2".to_owned(),
+                staged_path: fail_staged.clone(),
+                expected_sha256: "def".to_owned(),
+            };
+            let fail_quit = auto_apply_verified_update(
+                &InstallMethod::StandaloneBinary,
+                TargetOs::Linux,
+                fail_update,
+                fail_root.path(),
+                &mut fail_status,
+                &mut fail_pending,
+                &fail_slot,
+                &fail_tx,
+                |_method, _staged| Err("SHA-256 mismatch".to_owned()),
+            )
+            .await;
+            assert!(!fail_quit);
+            assert!(fail_pending.is_none());
+            assert!(fail_slot.lock().expect("lock").is_none());
+            assert!(!fail_staged.exists(), "invalid staged file must be removed");
+            assert!(!fail_part.exists(), "partial .part file must be removed");
+            assert!(
+                !fail_tag_dir.exists(),
+                "empty failed version dir must be removed"
+            );
+
+            let ev1 = fail_rx.try_recv().expect("Applying event");
+            let ev2 = fail_rx.try_recv().expect("Failed event");
+            assert!(fail_rx.try_recv().is_err());
+            assert!(matches!(
+                ev1,
+                UpdateUiEvent::StatusUpdated(s) if s.download_stage == UpdateDownloadStage::Applying
+            ));
+            assert!(matches!(
+                ev2,
+                UpdateUiEvent::StatusUpdated(s)
+                    if s.download_stage == UpdateDownloadStage::Failed {
+                        message: "SHA-256 mismatch".to_owned()
+                    }
+            ));
+        });
     }
 }

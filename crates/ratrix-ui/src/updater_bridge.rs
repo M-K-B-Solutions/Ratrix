@@ -15,11 +15,6 @@ pub enum UpdateDownloadStage {
     },
     VerifyingSignature,
     VerifyingChecksum,
-    ReadyToApply {
-        asset_name: String,
-        verified_sha256_prefix: String,
-        action_label: String,
-    },
     Applying,
     InstalledPendingRestart {
         version: String,
@@ -71,7 +66,6 @@ pub enum UpdateUiCommand {
     LaunchTerminalUpdate,
     StartInAppDownload,
     CancelInAppDownload,
-    ApplyDownloadedUpdate,
     RestartNow,
     MarkWhatsNewSeen { version: String },
 }

@@ -1361,3 +1361,88 @@ fn v031_update_notifier_ui_bridge_and_release_onboarding_assets() {
     assert!(changelog
         .contains("[0.3.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.0...v0.3.1"));
 }
+
+#[test]
+fn v031_updater_one_click_flow_removes_intermediate_install_and_preserves_rollback() {
+    use ratrix::update_verify::atomic_swap_with_rollback;
+    use ratrix_ui::shell::{UpdateDownloadStage, UpdateUiCommand, UpdateUiStatus};
+
+    // 1. Source guard: removed intermediate state/command/labels must stay absent.
+    let bridge_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/ratrix-ui/src/updater_bridge.rs"
+    ))
+    .expect("read updater_bridge.rs");
+    assert!(
+        !bridge_src.contains("ReadyToApply"),
+        "ReadyToApply intermediate state must remain removed"
+    );
+    assert!(
+        !bridge_src.contains("ApplyDownloadedUpdate"),
+        "ApplyDownloadedUpdate intermediate command must remain removed"
+    );
+
+    let general_tab_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/ratrix-ui/src/modals/settings_modal/general_tab.rs"
+    ))
+    .expect("read general_tab.rs");
+    assert!(
+        !general_tab_src.contains("settings-update-apply-btn"),
+        "intermediate [INSTALL] button must remain removed"
+    );
+    assert!(
+        !general_tab_src.contains("[DOWNLOAD UPDATE]"),
+        "primary button should use single [UPDATE] label"
+    );
+    assert!(general_tab_src.contains("[RESTART NOW]"));
+
+    // 2. Allowed in-app progression ends at InstalledPendingRestart -> RestartNow command.
+    let stages = [
+        UpdateDownloadStage::Idle,
+        UpdateDownloadStage::FetchingManifest,
+        UpdateDownloadStage::Downloading {
+            asset_name: "ratrix-v0.5.1-x86_64-linux.tar.gz".to_owned(),
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+            bytes_per_sec: Some(256),
+            eta_secs: Some(2),
+        },
+        UpdateDownloadStage::VerifyingSignature,
+        UpdateDownloadStage::VerifyingChecksum,
+        UpdateDownloadStage::Applying,
+        UpdateDownloadStage::InstalledPendingRestart {
+            version: "v0.5.1".to_owned(),
+        },
+    ];
+    let status = UpdateUiStatus {
+        available_version: Some("v0.5.1".to_owned()),
+        supports_in_app_download: true,
+        download_stage: stages.last().expect("non-empty").clone(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        status.download_stage,
+        UpdateDownloadStage::InstalledPendingRestart { .. }
+    ));
+    let restart_cmd = UpdateUiCommand::RestartNow;
+    assert_eq!(restart_cmd, UpdateUiCommand::RestartNow);
+
+    // 3. Apply failure rollback preserves the existing binary untouched.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("ratrix");
+    let backup = dir.path().join("ratrix.bak");
+    let missing_staged = dir.path().join("missing-update");
+    std::fs::write(&target, b"original-good-binary").expect("write target");
+    assert!(atomic_swap_with_rollback(&target, &missing_staged, &backup).is_err());
+    assert_eq!(
+        std::fs::read(&target).expect("read target"),
+        b"original-good-binary"
+    );
+    assert!(!backup.exists());
+
+    // 4. Non-in-app default status keeps external update command intact.
+    let external = UpdateUiStatus::default();
+    assert!(!external.supports_in_app_download);
+    assert!(external.update_command.contains("assets/linux/install.sh"));
+}
