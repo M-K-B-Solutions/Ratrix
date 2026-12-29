@@ -21,6 +21,7 @@ pub(super) enum ActiveModal {
     PackManager,
     DualGpuSetup,
     RoomManager,
+    ForwardMessage,
     DirectMessage,
     CreateSpace,
     SpaceInvite,

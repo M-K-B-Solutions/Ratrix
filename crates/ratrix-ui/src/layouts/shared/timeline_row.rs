@@ -1735,12 +1735,23 @@ pub(super) fn render_timeline_event_row_inner(
             )
         });
 
-    let mut action_labels: Vec<&str> = Vec::with_capacity(8);
+    let can_forward = crate::modals::forward_modal::is_forwardable_timeline_item(msg);
+    let forward_target = can_forward.then(|| {
+        crate::modals::forward_modal::ForwardMessageTarget::from_timeline_item(
+            msg.room_id.clone(),
+            msg,
+        )
+    });
+
+    let mut action_labels: Vec<&str> = Vec::with_capacity(9);
     if !in_thread_drawer {
         action_labels.push("Reply");
         action_labels.push("Thread");
     }
     action_labels.push("React");
+    if can_forward {
+        action_labels.push("Forward");
+    }
     if copyable_text.is_some() {
         action_labels.push(
             if copied_feedback_key.as_deref() == Some(copy_text_key.as_str()) {
@@ -1844,6 +1855,17 @@ pub(super) fn render_timeline_event_row_inner(
                     );
                 })),
             )
+            .when_some(forward_target, |actions, fwd_target| {
+                actions.child(
+                    mono_inline_action(
+                        format!("act-fwd-{scope_prefix}-{}", msg.event_id),
+                        "Forward",
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_forward_modal(fwd_target.clone(), window, cx);
+                    })),
+                )
+            })
             .when_some(copyable_text, |actions, text_to_copy| {
                 let label = if copied_feedback_key.as_deref() == Some(copy_text_key.as_str()) {
                     "Copied"

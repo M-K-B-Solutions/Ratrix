@@ -76,11 +76,14 @@ use crate::{
     media_assets::UiImageCache,
     modals::{
         dm_modal::DmModalFormState,
+        forward_modal::ForwardModalFormState,
         gpu_setup_modal::GpuSetupFormState,
         pack_manager_modal::PackManagerFormState,
         room_modal::RoomModalFormState,
         room_settings_modal::RoomSettingsModalState,
-        settings_modal::{can_submit_recovery_key, RecoveryResetConfirmState, SettingsTab},
+        settings_modal::{
+            can_submit_recovery_key, RecoveryResetConfirmState, RoomKeyBackupFormState, SettingsTab,
+        },
         space_invite_modal::SpaceInviteModalFormState,
         space_modal::CreateSpaceFormState,
         space_settings_modal::SpaceSettingsModalState,
@@ -208,6 +211,8 @@ pub struct RatrixShell {
     pub verification_form: VerificationFormState,
     pub pack_manager_form: PackManagerFormState,
     pub room_modal_form: RoomModalFormState,
+    pub forward_modal_form: ForwardModalFormState,
+    pub public_rooms_debounce_gen: u64,
     pub dm_modal_form: DmModalFormState,
     pub people_search_debounce_gen: u64,
     pub create_space_form: CreateSpaceFormState,
@@ -222,6 +227,7 @@ pub struct RatrixShell {
     pub recovery_key_input: Entity<MonoTextInput>,
     pub recovery_key_revealed: bool,
     pub recovery_reset_confirm: RecoveryResetConfirmState,
+    pub room_key_backup_form: RoomKeyBackupFormState,
     pub inline_edit_target: Option<(String, String)>,
     pub inline_edit_input: Entity<MonoTextInput>,
     pub pending_redact_target: Option<(String, String)>,
@@ -333,6 +339,7 @@ impl RatrixShell {
         let verification_form = VerificationFormState::new(cx);
         let pack_manager_form = PackManagerFormState::new(cx);
         let room_modal_form = RoomModalFormState::new(cx);
+        let forward_modal_form = ForwardModalFormState::new(cx);
         let dm_modal_form = DmModalFormState::new(cx);
         let create_space_form = CreateSpaceFormState::new(cx);
         let space_invite_form = SpaceInviteModalFormState::new(cx);
@@ -359,6 +366,7 @@ impl RatrixShell {
         });
         let recovery_key_input =
             cx.new(|cx| MonoTextInput::new("Enter 4S Recovery Key", true, true, cx));
+        let room_key_backup_form = RoomKeyBackupFormState::new(cx);
         let inline_edit_input =
             cx.new(|cx| MonoTextInput::new_multiline("Edit message...", false, cx));
         let reaction_picker_filter =
@@ -738,6 +746,79 @@ impl RatrixShell {
                 }
                 InputEvent::Submit => {
                     this.submit_join_room_form(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        let explore_search_ent = room_modal_form.explore_search_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &explore_search_ent,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    this.schedule_public_rooms_search(cx);
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.fetch_public_rooms_now(None, cx);
+                }
+                _ => {}
+            },
+        ));
+        let explore_server_ent = room_modal_form.explore_server_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &explore_server_ent,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.fetch_public_rooms_now(None, cx);
+                }
+                _ => {}
+            },
+        ));
+        let forward_filter_ent = forward_modal_form.filter_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &forward_filter_ent,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if *event == InputEvent::Changed {
+                    cx.notify();
+                }
+            },
+        ));
+        for ent in [
+            room_key_backup_form.export_passphrase_input.clone(),
+            room_key_backup_form.export_confirm_input.clone(),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                |this, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Changed => {
+                        this.room_key_backup_form.local_validation_error = None;
+                        cx.notify();
+                    }
+                    InputEvent::Submit => {
+                        this.submit_export_room_keys(cx);
+                    }
+                    _ => {}
+                },
+            ));
+        }
+        let import_pass_ent = room_key_backup_form.import_passphrase_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &import_pass_ent,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    this.room_key_backup_form.local_validation_error = None;
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_import_room_keys(cx);
                 }
                 _ => {}
             },
@@ -1343,6 +1424,8 @@ impl RatrixShell {
             verification_form,
             pack_manager_form,
             room_modal_form,
+            forward_modal_form,
+            public_rooms_debounce_gen: 0,
             dm_modal_form,
             people_search_debounce_gen: 0,
             create_space_form,
@@ -1357,6 +1440,7 @@ impl RatrixShell {
             recovery_key_input,
             recovery_key_revealed: false,
             recovery_reset_confirm: RecoveryResetConfirmState::default(),
+            room_key_backup_form,
             inline_edit_target: None,
             inline_edit_input,
             pending_redact_target: None,

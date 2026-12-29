@@ -1,7 +1,7 @@
 //! Settings modal Account & Security tabs: profile, devices, ignored users, and E2EE recovery.
 
 use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, SharedString};
-use ratrix_core::{CoreCommand, RecoveryStateKind};
+use ratrix_core::{CoreCommand, RecoveryStateKind, RoomKeyBackupOpResult};
 use ratrix_theme::{palette, semantic, spacing, typography, SemanticHue};
 
 use crate::{
@@ -620,6 +620,284 @@ pub(super) fn render_security_tab(
                             ),
                     )
                 }),
+        )
+        .child(mono_hairline_h())
+        .child(render_manual_room_key_backup_section(shell, cx))
+        .into_any_element()
+}
+
+fn render_manual_room_key_backup_section(
+    shell: &RatrixShell,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let backup = &shell.state().room_key_backup;
+    let form = &shell.room_key_backup_form;
+    let busy = backup.busy;
+    let export_path_label = form
+        .export_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "No export file selected".to_owned());
+    let import_path_label = form
+        .import_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "No backup file selected".to_owned());
+    let export_revealed = form.export_revealed;
+    let import_revealed = form.import_revealed;
+
+    let error_msg = form
+        .local_validation_error
+        .clone()
+        .or_else(|| backup.last_error.clone());
+    let success_msg = match &backup.last_result {
+        Some(RoomKeyBackupOpResult::Exported { path }) => {
+            Some(format!("Exported E2EE room keys to {path}."))
+        }
+        Some(RoomKeyBackupOpResult::Imported {
+            imported_count,
+            total_count,
+        }) => Some(format!(
+            "Imported {imported_count} of {total_count} E2EE room keys."
+        )),
+        None => None,
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_3))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(mono_section_overline(
+                    "MANUAL ROOM KEY BACKUP (EXPORT / IMPORT)",
+                ))
+                .when(busy, |row| {
+                    row.child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child("WORKING..."),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .font_family(typography::FONT_UI_SANS)
+                .text_size(px(typography::TEXT_XS))
+                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                .child("Export or import passphrase-encrypted Matrix E2EE room keys (compatible with Element Web/Desktop key backups)."),
+        )
+        .when_some(error_msg, |col, err| {
+            col.child(
+                div()
+                    .px(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .bg(semantic_rgb(semantic::DANGER_BG))
+                    .border_1()
+                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .text_color(semantic_rgb(semantic::DANGER_FG))
+                    .child(SharedString::from(format!("[ERROR] {err}"))),
+            )
+        })
+        .when_some(success_msg, |col, msg| {
+            col.child(
+                div()
+                    .px(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .bg(semantic_rgb(semantic::OK_BG))
+                    .border_1()
+                    .border_color(semantic_rgb(semantic::OK_BORDER))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .text_color(semantic_rgb(semantic::OK_FG))
+                    .child(SharedString::from(format!("[OK] {msg}"))),
+            )
+        })
+        // Export card
+        .child(
+            div()
+                .p(px(spacing::SPACE_3))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child("EXPORT ROOM KEYS"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(export_path_label)),
+                        )
+                        .child(
+                            mono_framed_action_button(
+                                "security-choose-export-file-btn",
+                                "[CHOOSE FILE...]",
+                            )
+                            .when(!busy, |btn| {
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.prompt_export_room_keys_path(cx);
+                                }))
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(form.export_passphrase_input.clone()),
+                        )
+                        .child(
+                            mono_ghost_button(
+                                "security-toggle-export-reveal-btn",
+                                if export_revealed { "[HIDE]" } else { "[SHOW]" },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.room_key_backup_form.export_revealed =
+                                    !this.room_key_backup_form.export_revealed;
+                                let masked = !this.room_key_backup_form.export_revealed;
+                                this.room_key_backup_form
+                                    .export_passphrase_input
+                                    .update(cx, |inp, cx| inp.set_masked(masked, cx));
+                                this.room_key_backup_form
+                                    .export_confirm_input
+                                    .update(cx, |inp, cx| inp.set_masked(masked, cx));
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(form.export_confirm_input.clone())
+                .child(
+                    div().flex().justify_end().child(
+                        mono_cta_button(
+                            "security-export-room-keys-btn",
+                            if busy { "WORKING..." } else { "[EXPORT KEYS]" },
+                            !busy,
+                        )
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_export_room_keys(cx);
+                            }))
+                        }),
+                    ),
+                ),
+        )
+        // Import card
+        .child(
+            div()
+                .p(px(spacing::SPACE_3))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child("IMPORT ROOM KEYS"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(import_path_label)),
+                        )
+                        .child(
+                            mono_framed_action_button(
+                                "security-choose-import-file-btn",
+                                "[CHOOSE FILE...]",
+                            )
+                            .when(!busy, |btn| {
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.prompt_import_room_keys_path(cx);
+                                }))
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(form.import_passphrase_input.clone()),
+                        )
+                        .child(
+                            mono_ghost_button(
+                                "security-toggle-import-reveal-btn",
+                                if import_revealed { "[HIDE]" } else { "[SHOW]" },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.room_key_backup_form.import_revealed =
+                                    !this.room_key_backup_form.import_revealed;
+                                let masked = !this.room_key_backup_form.import_revealed;
+                                this.room_key_backup_form
+                                    .import_passphrase_input
+                                    .update(cx, |inp, cx| inp.set_masked(masked, cx));
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        mono_cta_button(
+                            "security-import-room-keys-btn",
+                            if busy { "WORKING..." } else { "[IMPORT KEYS]" },
+                            !busy,
+                        )
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_import_room_keys(cx);
+                            }))
+                        }),
+                    ),
+                ),
         )
         .into_any_element()
 }

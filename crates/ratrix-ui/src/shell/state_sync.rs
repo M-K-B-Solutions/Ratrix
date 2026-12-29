@@ -245,6 +245,7 @@ impl RatrixShell {
             inp.set_masked(true, cx);
             inp.clear(cx);
         });
+        self.room_key_backup_form.reset(cx);
     }
 
     pub fn apply_state_snapshot(
@@ -874,12 +875,15 @@ impl RatrixShell {
             self.search_jump_notice = None;
             self.search_debounce_generation = self.search_debounce_generation.wrapping_add(1);
             self.people_search_debounce_gen = self.people_search_debounce_gen.wrapping_add(1);
+            self.public_rooms_debounce_gen = self.public_rooms_debounce_gen.wrapping_add(1);
             self.pinned_popover = None;
             self.highlighted_event_id = None;
             self.pending_jump_event = None;
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
             self.search_input.update(cx, |inp, cx| inp.clear(cx));
             self.room_modal_form.reset(cx);
+            self.forward_modal_form.reset(cx);
+            self.clear_sensitive_recovery_inputs(cx);
             self.clear_gpu_resources(Some(window), cx);
             self.login_form.focus_initial(window, cx);
         }

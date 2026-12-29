@@ -6,9 +6,10 @@ use gpui::{
 };
 use ratrix_core::{
     build_people_exclude_set, resolve_direct_mxid_candidate, validate_matrix_user_id, CoreCommand,
-    PendingInvite, PendingKnockPrompt, RoomKind, DEFAULT_PEOPLE_PICKER_LIMIT,
+    PendingInvite, PendingKnockPrompt, PublicRoomEntry, RoomKind, SpaceItem,
+    DEFAULT_PEOPLE_PICKER_LIMIT,
 };
-use ratrix_theme::{palette, spacing, typography, SemanticHue};
+use ratrix_theme::{palette, semantic, spacing, typography, SemanticHue};
 
 use crate::{
     components::{
@@ -19,9 +20,12 @@ use crate::{
     style::{
         modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
         mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button,
-        semantic_badge,
+        semantic_badge, semantic_rgb,
     },
 };
+
+/// Debounce delay for typing in the Explore Public Rooms search field.
+pub const PUBLIC_ROOMS_SEARCH_DEBOUNCE_MS: u64 = 300;
 
 /// Active tab inside the `Create / Join Room` modal.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +33,10 @@ pub enum RoomModalTab {
     #[default]
     Create,
     Join,
+    Explore,
 }
 
-/// Interactive form state for creating a Matrix room (with E2EE toggle & invites) or joining by ID / `#alias:server`.
+/// Interactive form state for creating a Matrix room (with E2EE toggle & invites), joining by ID / `#alias:server`, or exploring `/publicRooms`.
 pub struct RoomModalFormState {
     pub tab: RoomModalTab,
     pub room_name_input: Entity<MonoTextInput>,
@@ -41,6 +46,8 @@ pub struct RoomModalFormState {
     pub selected_invite_user_ids: Vec<String>,
     pub join_target_input: Entity<MonoTextInput>,
     pub knock_reason_input: Entity<MonoTextInput>,
+    pub explore_search_input: Entity<MonoTextInput>,
+    pub explore_server_input: Entity<MonoTextInput>,
     pub validation_error: Option<String>,
 }
 
@@ -60,6 +67,11 @@ impl RoomModalFormState {
                 .new(|cx| MonoTextInput::new("!room_id:server or #alias:server", false, true, cx)),
             knock_reason_input: cx
                 .new(|cx| MonoTextInput::new("Optional reason to join...", false, true, cx)),
+            explore_search_input: cx
+                .new(|cx| MonoTextInput::new("Search public rooms & Spaces...", false, true, cx)),
+            explore_server_input: cx.new(|cx| {
+                MonoTextInput::new("Local homeserver (or e.g. matrix.org)", false, true, cx)
+            }),
             validation_error: None,
         }
     }
@@ -68,6 +80,7 @@ impl RoomModalFormState {
         let handle = match self.tab {
             RoomModalTab::Create => self.room_name_input.read(cx).focus_handle(cx),
             RoomModalTab::Join => self.join_target_input.read(cx).focus_handle(cx),
+            RoomModalTab::Explore => self.explore_search_input.read(cx).focus_handle(cx),
         };
         window.focus(&handle, cx);
     }
@@ -82,6 +95,10 @@ impl RoomModalFormState {
         self.invites_input.update(cx, |inp, cx| inp.clear(cx));
         self.join_target_input.update(cx, |inp, cx| inp.clear(cx));
         self.knock_reason_input.update(cx, |inp, cx| inp.clear(cx));
+        self.explore_search_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.explore_server_input
+            .update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn add_invite_user_id(&mut self, raw: String) {
@@ -220,6 +237,12 @@ pub fn render_room_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> 
     let tab_body = match active_tab {
         RoomModalTab::Create => render_create_room_tab(shell, cx),
         RoomModalTab::Join => render_join_room_tab(shell, pending_invites, cx),
+        RoomModalTab::Explore => render_explore_public_rooms_tab(shell, cx),
+    };
+    let panel_width = if active_tab == RoomModalTab::Explore {
+        660.0
+    } else {
+        560.0
     };
 
     div()
@@ -244,7 +267,7 @@ pub fn render_room_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> 
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .w(px(560.0))
+                .w(px(panel_width))
                 .max_h_full()
                 .overflow_y_scroll()
                 .bg(mono_rgb(palette::BG_ELEVATED))
@@ -290,6 +313,14 @@ pub fn render_room_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> 
                                 this.room_modal_form.validation_error = None;
                                 this.room_modal_form.focus_active_tab(window, cx);
                                 cx.notify();
+                            }),
+                        ))
+                        .child(render_room_tab_item(
+                            "room-modal-tab-explore",
+                            "Explore Public Rooms".into(),
+                            active_tab == RoomModalTab::Explore,
+                            cx.listener(|this, _, window, cx| {
+                                this.open_explore_public_rooms_tab(window, cx);
                             }),
                         )),
                 )
@@ -834,6 +865,333 @@ fn render_join_room_tab(
         .into_any_element()
 }
 
+/// Builds a [`CoreCommand::FetchPublicRooms`] command from raw UI input fields.
+pub fn build_public_rooms_fetch_command(
+    server_raw: &str,
+    search_raw: &str,
+    since: Option<String>,
+) -> CoreCommand {
+    let server = {
+        let s = server_raw.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_owned())
+        }
+    };
+    let search_term = {
+        let q = search_raw.trim();
+        if q.is_empty() {
+            None
+        } else {
+            Some(q.to_owned())
+        }
+    };
+    CoreCommand::FetchPublicRooms {
+        server,
+        search_term,
+        since,
+    }
+}
+
+/// Derives a crisp 2-character uppercase monogram for a public room entry.
+#[inline]
+pub fn public_room_monogram(name: &str) -> String {
+    SpaceItem::derive_code(name)
+}
+
+fn render_explore_public_rooms_tab(
+    shell: &RatrixShell,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let dir = &shell.state().public_rooms;
+    let form = &shell.room_modal_form;
+    let is_loading = dir.loading;
+    let is_loading_more = dir.loading_more;
+    let next_batch = dir.next_batch.clone();
+    let total_est = dir.total_room_count_estimate;
+    let active_server = dir.server.clone();
+
+    let rows: Vec<AnyElement> = dir
+        .rooms
+        .iter()
+        .map(|entry| render_public_room_row(entry, active_server.as_deref(), cx))
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_3))
+        .child(mono_section_overline(
+            "PUBLIC ROOM DIRECTORY (/PUBLICROOMS)",
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(form.explore_search_input.clone()),
+                )
+                .child(div().w(px(210.0)).child(form.explore_server_input.clone()))
+                .child(
+                    mono_cta_button(
+                        "explore-public-rooms-search-btn",
+                        if is_loading { "LOADING..." } else { "[SEARCH]" },
+                        !is_loading,
+                    )
+                    .when(!is_loading, |btn| {
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.fetch_public_rooms_now(None, cx);
+                        }))
+                    }),
+                ),
+        )
+        .when_some(dir.last_error.clone(), |col, err| {
+            col.child(
+                div()
+                    .px(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .bg(semantic_rgb(semantic::DANGER_BG))
+                    .border_1()
+                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .text_color(semantic_rgb(semantic::DANGER_FG))
+                    .child(SharedString::from(format!("[ERROR] {err}"))),
+            )
+        })
+        .when_some(total_est, |col, est| {
+            col.child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child(SharedString::from(format!(
+                        "SHOWING {} OF ~{} PUBLIC ROOMS{}",
+                        dir.rooms.len(),
+                        est,
+                        active_server
+                            .as_deref()
+                            .map(|s| format!(" ON {s}"))
+                            .unwrap_or_default()
+                    ))),
+            )
+        })
+        .child(
+            div()
+                .id("explore-public-rooms-list")
+                .max_h(px(340.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .when(is_loading && rows.is_empty(), |list| {
+                    list.child(
+                        div()
+                            .py(px(spacing::SPACE_4))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child("Querying public room directory..."),
+                    )
+                })
+                .when(
+                    !is_loading && rows.is_empty() && dir.last_error.is_none(),
+                    |list| {
+                        list.child(
+                            div()
+                                .py(px(spacing::SPACE_4))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("No public rooms matched your search."),
+                        )
+                    },
+                )
+                .children(rows),
+        )
+        .when_some(next_batch, |col, cursor| {
+            col.child(
+                div().flex().justify_center().child(
+                    mono_framed_action_button(
+                        "explore-public-rooms-load-more-btn",
+                        if is_loading_more {
+                            "LOADING MORE..."
+                        } else {
+                            "[LOAD MORE]"
+                        },
+                    )
+                    .when(!is_loading_more, |btn| {
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.fetch_public_rooms_now(Some(cursor.clone()), cx);
+                        }))
+                    }),
+                ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_public_room_row(
+    entry: &PublicRoomEntry,
+    active_server: Option<&str>,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let monogram = public_room_monogram(&entry.name);
+    let room_id = entry.room_id.clone();
+    let is_space = entry.is_space;
+    let already_joined = entry.already_joined;
+    let via: Vec<String> = active_server
+        .map(|s| vec![s.to_owned()])
+        .unwrap_or_default();
+    let alias_text = entry.canonical_alias.clone();
+    let topic_text = entry.topic.as_deref().map(|t| {
+        let mut s: String = t.chars().take(120).collect();
+        if t.chars().count() > 120 {
+            s.push_str("...");
+        }
+        s
+    });
+    let member_label = if entry.num_joined_members == 1 {
+        "1 member".to_owned()
+    } else {
+        format!("{} members", entry.num_joined_members)
+    };
+
+    div()
+        .id(SharedString::from(format!(
+            "public-room-row-{}",
+            entry.room_id
+        )))
+        .p(px(spacing::SPACE_3))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
+        .flex()
+        .items_start()
+        .gap(px(spacing::SPACE_3))
+        // Monogram avatar
+        .child(
+            div()
+                .w(px(36.0))
+                .h(px(36.0))
+                .flex_shrink_0()
+                .bg(mono_rgb(palette::BG_ELEVATED))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_STRONG))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_XS))
+                .font_weight(FontWeight::BOLD)
+                .text_color(mono_rgb(palette::PURE_WHITE))
+                .child(SharedString::from(monogram)),
+        )
+        // Metadata column
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_MICRO))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_SM))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(SharedString::from(entry.name.clone())),
+                        )
+                        .child(
+                            div()
+                                .px(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(if is_space { "SPACE" } else { "ROOM" }),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(member_label)),
+                        ),
+                )
+                .when_some(alias_text, |col, alias| {
+                    col.child(
+                        div()
+                            .truncate()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(alias)),
+                    )
+                })
+                .when_some(topic_text, |col, topic| {
+                    col.child(
+                        div()
+                            .font_family(typography::FONT_UI_SANS)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(topic)),
+                    )
+                }),
+        )
+        // Action button
+        .child(if already_joined {
+            mono_framed_action_button(
+                SharedString::from(format!("public-room-open-{}", entry.room_id)),
+                "[OPEN]",
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if is_space {
+                    this.dispatch(CoreCommand::SelectSpace(room_id.clone()));
+                } else {
+                    this.dispatch(CoreCommand::SelectRoom(room_id.clone()));
+                }
+                this.close_modal(window, cx);
+            }))
+        } else {
+            mono_cta_button(
+                SharedString::from(format!("public-room-join-{}", entry.room_id)),
+                "[JOIN]",
+                true,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if via.is_empty() {
+                    this.dispatch(CoreCommand::JoinRoom {
+                        room_id: room_id.clone(),
+                    });
+                } else {
+                    this.dispatch(CoreCommand::JoinSpaceRoom {
+                        room_id: room_id.clone(),
+                        via: via.clone(),
+                    });
+                }
+                this.close_modal(window, cx);
+            }))
+        })
+        .into_any_element()
+}
+
 fn render_validation_error_box(msg: String) -> AnyElement {
     div()
         .pl(px(spacing::SPACE_3))
@@ -900,5 +1258,27 @@ mod tests {
         assert!(validate_join_room_target("#ratrix-dev").is_err());
         assert!(validate_join_room_target("#:localhost").is_err());
         assert!(validate_join_room_target("#ratrix dev:localhost").is_err());
+    }
+
+    #[test]
+    fn public_rooms_fetch_command_and_monogram_handle_search_and_pagination() {
+        assert_eq!(
+            build_public_rooms_fetch_command("  ", "  ", None),
+            CoreCommand::FetchPublicRooms {
+                server: None,
+                search_term: None,
+                since: None,
+            }
+        );
+        assert_eq!(
+            build_public_rooms_fetch_command(" matrix.org ", " rust ", Some("batch_2".to_owned())),
+            CoreCommand::FetchPublicRooms {
+                server: Some("matrix.org".to_owned()),
+                search_term: Some("rust".to_owned()),
+                since: Some("batch_2".to_owned()),
+            }
+        );
+        assert_eq!(public_room_monogram("Rust Community"), "RC");
+        assert_eq!(public_room_monogram("Matrix"), "MA");
     }
 }

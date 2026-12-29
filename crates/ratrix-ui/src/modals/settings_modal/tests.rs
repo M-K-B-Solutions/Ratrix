@@ -317,3 +317,22 @@ fn graphics_tab_active_renderer_row_displays_adapter_backend_and_software_badge_
     assert!(warp_spec.show_software_fallback_badge);
     assert_eq!(warp_spec.warning_badge_label, Some("[SOFTWARE FALLBACK]"));
 }
+
+#[test]
+fn manual_room_key_backup_form_validation_enforces_path_and_passphrase_match() {
+    let p = std::path::Path::new("/tmp/ratrix-keys.txt");
+
+    // Export validation: requires path, non-empty passphrase, and exact confirmation match.
+    assert!(validate_export_key_form(None, "secret", "secret").is_err());
+    assert!(validate_export_key_form(Some(std::path::Path::new("")), "secret", "secret").is_err());
+    assert!(validate_export_key_form(Some(p), "   ", "   ").is_err());
+    let mismatch =
+        validate_export_key_form(Some(p), "secret-1", "secret-2").expect_err("mismatch guard");
+    assert!(mismatch.contains("match"));
+    assert!(validate_export_key_form(Some(p), "secret-1", "secret-1").is_ok());
+
+    // Import validation: requires path and non-empty passphrase.
+    assert!(validate_import_key_form(None, "secret").is_err());
+    assert!(validate_import_key_form(Some(p), "   ").is_err());
+    assert!(validate_import_key_form(Some(p), "secret").is_ok());
+}

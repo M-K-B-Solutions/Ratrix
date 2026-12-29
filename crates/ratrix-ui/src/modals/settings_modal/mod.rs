@@ -23,13 +23,17 @@ use graphics_tab::render_graphics_encoding_tab;
 use keybindings_tab::render_keybindings_tab;
 use privacy_cache_tab::render_privacy_cache_section;
 
+use std::path::{Path, PathBuf};
+
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Context, FontWeight, MouseButton, SharedString, Window,
+    div, prelude::*, px, AnyElement, App, Context, Entity, FontWeight, MouseButton, SharedString,
+    Window,
 };
 use ratrix_core::{CoreCommand, RecoveryStateKind, RecoveryStatusSnapshot};
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
+    components::text_input::MonoTextInput,
     rtc_bridge::{RtcViewCommand, UiVoiceInputMode},
     shell::RatrixShell,
     style::{modal_scrim_bg, mono_modal_header, mono_rgb, mono_toggle_button},
@@ -163,6 +167,91 @@ impl RecoveryResetConfirmState {
     }
 }
 
+/// Validates the Settings → Security manual room key export form before dispatching.
+pub fn validate_export_key_form(
+    path: Option<&Path>,
+    passphrase: &str,
+    confirm: &str,
+) -> Result<(), String> {
+    let Some(p) = path else {
+        return Err("Choose a destination file before exporting room keys.".to_owned());
+    };
+    if p.as_os_str().is_empty() {
+        return Err("Choose a destination file before exporting room keys.".to_owned());
+    }
+    if passphrase.trim().is_empty() {
+        return Err("Enter a non-empty passphrase to encrypt exported room keys.".to_owned());
+    }
+    if passphrase != confirm {
+        return Err("Passphrase and confirmation passphrase do not match.".to_owned());
+    }
+    Ok(())
+}
+
+/// Validates the Settings → Security manual room key import form before dispatching.
+pub fn validate_import_key_form(path: Option<&Path>, passphrase: &str) -> Result<(), String> {
+    let Some(p) = path else {
+        return Err("Choose a room key backup file to import.".to_owned());
+    };
+    if p.as_os_str().is_empty() {
+        return Err("Choose a room key backup file to import.".to_owned());
+    }
+    if passphrase.trim().is_empty() {
+        return Err("Enter the backup passphrase to decrypt room keys.".to_owned());
+    }
+    Ok(())
+}
+
+/// Interactive form state for Manual E2EE Room Key Export & Import in Settings → Security.
+pub struct RoomKeyBackupFormState {
+    pub export_path: Option<PathBuf>,
+    pub export_passphrase_input: Entity<MonoTextInput>,
+    pub export_confirm_input: Entity<MonoTextInput>,
+    pub export_revealed: bool,
+    pub import_path: Option<PathBuf>,
+    pub import_passphrase_input: Entity<MonoTextInput>,
+    pub import_revealed: bool,
+    pub local_validation_error: Option<String>,
+}
+
+impl RoomKeyBackupFormState {
+    pub fn new(cx: &mut Context<RatrixShell>) -> Self {
+        Self {
+            export_path: None,
+            export_passphrase_input: cx
+                .new(|cx| MonoTextInput::new("Export passphrase", true, true, cx)),
+            export_confirm_input: cx
+                .new(|cx| MonoTextInput::new("Confirm export passphrase", true, true, cx)),
+            export_revealed: false,
+            import_path: None,
+            import_passphrase_input: cx
+                .new(|cx| MonoTextInput::new("Backup file passphrase", true, true, cx)),
+            import_revealed: false,
+            local_validation_error: None,
+        }
+    }
+
+    pub fn reset(&mut self, cx: &mut Context<RatrixShell>) {
+        self.export_path = None;
+        self.import_path = None;
+        self.export_revealed = false;
+        self.import_revealed = false;
+        self.local_validation_error = None;
+        self.export_passphrase_input.update(cx, |inp, cx| {
+            inp.set_masked(true, cx);
+            inp.clear(cx);
+        });
+        self.export_confirm_input.update(cx, |inp, cx| {
+            inp.set_masked(true, cx);
+            inp.clear(cx);
+        });
+        self.import_passphrase_input.update(cx, |inp, cx| {
+            inp.set_masked(true, cx);
+            inp.clear(cx);
+        });
+    }
+}
+
 /// Pure UI specification for the guided SAS emoji verification fallback in Settings → Security.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecuritySasFallbackSpec {
@@ -236,6 +325,8 @@ pub fn render_settings_modal(shell: &mut RatrixShell, cx: &mut Context<RatrixShe
                     }
                     if this.settings_tab == SettingsTab::Security && tab != SettingsTab::Security {
                         this.recovery_reset_confirm.cancel();
+                        this.room_key_backup_form.reset(cx);
+                        this.dispatch(CoreCommand::ClearRoomKeyBackupStatus);
                     }
                     if this.settings_tab == SettingsTab::Keybindings
                         && tab != SettingsTab::Keybindings

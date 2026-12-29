@@ -14,7 +14,9 @@ use std::{
 
 use futures_util::StreamExt;
 use matrix_sdk::{
-    attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo},
+    attachment::{
+        AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo,
+    },
     authentication::{
         matrix::MatrixSession,
         oauth::{
@@ -45,6 +47,7 @@ use matrix_sdk::{
     ruma::{
         api::{
             client::{
+                directory::get_public_rooms_filtered::v3 as public_rooms_v3,
                 discovery::get_authorization_server_metadata::v1::{
                     AuthorizationServerMetadata, Prompt as OAuthPrompt,
                 },
@@ -64,6 +67,7 @@ use matrix_sdk::{
             error::ErrorKind,
             SupportedVersions,
         },
+        directory::{Filter as PublicRoomsFilter, PublicRoomsChunk},
         events::{
             direct::{DirectEvent, DirectEventContent},
             fully_read::FullyReadEventContent,
@@ -110,7 +114,7 @@ use matrix_sdk::{
             StateEventType, SyncEphemeralRoomEvent, TimelineEventType,
         },
         presence::PresenceState,
-        room::{JoinRuleSummary, RoomType},
+        room::{JoinRuleKind, JoinRuleSummary, RoomType},
         serde::Raw,
         DirectUserIdentifier, EventId, Int, MxcUri, OwnedDeviceId, OwnedEventId, OwnedRoomAliasId,
         OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId,
@@ -141,32 +145,35 @@ use crate::{
     },
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
-        apply_power_levels_policy_update, body_contains_room_mention, can_user_pin_events,
-        classify_member_role, compute_call_moderation_power_levels,
-        compute_room_settings_permissions, compute_space_settings_permissions, diff_pinned_events,
-        extract_mentioned_user_ids, format_call_duration_mm_ss, format_display_label,
-        is_presence_api_disabled_error, is_privileged_creator_power_level,
-        map_matrix_peer_presence, normalize_user_search_query, parse_matrix_join_target,
-        parse_ratrix_presence_json, resolve_matrix_presence_target, serialize_ratrix_presence_json,
+        apply_power_levels_policy_update, body_contains_room_mention, build_forwarded_text_payload,
+        can_user_pin_events, classify_media_forward_strategy, classify_member_role,
+        compute_call_moderation_power_levels, compute_room_settings_permissions,
+        compute_space_settings_permissions, diff_pinned_events,
+        enforce_private_key_file_permissions, extract_mentioned_user_ids,
+        format_call_duration_mm_ss, format_display_label, is_presence_api_disabled_error,
+        is_privileged_creator_power_level, map_matrix_peer_presence, normalize_public_rooms_server,
+        normalize_user_search_query, parse_matrix_join_target, parse_ratrix_presence_json,
+        resolve_matrix_presence_target, serialize_ratrix_presence_json,
         should_publish_offline_on_shutdown, sort_account_devices, sort_banned_members,
         sort_knocked_members, sort_room_members, validate_assignable_power_level,
         validate_join_rule_for_room_version, validate_matrix_user_id, validate_room_alias,
+        validate_room_key_export_request, validate_room_key_import_request,
         validate_room_server_acl, validate_space_avatar_bytes, validate_space_invite_list,
         AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta,
         BannedMemberItem, BulkRedactReport, CallNoticeKind, CallPowerLevelModerationAction,
         DeliveryState, DmPeerStatus, HomeserverAuthDiscovery, KnockedMemberItem, PendingInvite,
-        PinnedMessageItem, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot,
-        RedactedSecret, ReplyPreview, RoomAliasAction, RoomHistoryVisibility, RoomItem,
-        RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot,
-        RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicy,
-        RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomSearchSource, RoomServerAcl,
-        RoomSettingsSnapshot, SasEmoji, SecretString, SelectableUserStatus, SessionMeta,
-        SpaceCascadeFailure, SpaceCascadeReport, SpaceChannelAccess, SpaceChildInfo,
+        PinnedMessageItem, PublicRoomDirectoryPage, PublicRoomEntry, RecoveryState,
+        RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret, ReplyPreview, RoomAliasAction,
+        RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberItem,
+        RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
+        RoomPowerLevelsPolicy, RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomSearchSource,
+        RoomServerAcl, RoomSettingsSnapshot, SasEmoji, SecretString, SelectableUserStatus,
+        SessionMeta, SpaceCascadeFailure, SpaceCascadeReport, SpaceChannelAccess, SpaceChildInfo,
         SpaceChildPreview, SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta,
         SyncLifecycle, TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult,
-        VerificationPhase, DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT,
-        MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT, MSC3026_BUSY_PRESENCE_FEATURE,
-        RATRIX_PRESENCE_EVENT_TYPE, SYNTHETIC_DM_SPACE_ID,
+        VerificationPhase, DEFAULT_PUBLIC_ROOMS_LIMIT, DEFAULT_USER_SEARCH_LIMIT,
+        MAX_BULK_REDACT_LIMIT, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
+        MSC3026_BUSY_PRESENCE_FEATURE, RATRIX_PRESENCE_EVENT_TYPE, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
@@ -7793,6 +7800,525 @@ impl MatrixBackend for MatrixSdkBackend {
             }
         }
     }
+
+    async fn forward_message(
+        &self,
+        source_room_id: &str,
+        event_id: &str,
+        target_room_id: &str,
+    ) -> Result<String, BackendError> {
+        let src_id = source_room_id.to_owned();
+        let ev_id = event_id.to_owned();
+        let dst_id = target_room_id.to_owned();
+
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_src = RoomId::parse(&src_id).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid source room_id `{src_id}`: {e}"))
+            })?;
+            let parsed_ev = EventId::parse(&ev_id).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid event_id `{ev_id}`: {e}"))
+            })?;
+            let parsed_dst = RoomId::parse(&dst_id).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid target room_id `{dst_id}`: {e}"))
+            })?;
+
+            let source_room = client
+                .get_room(&parsed_src)
+                .ok_or_else(|| BackendError::RoomNotFound(src_id.clone()))?;
+            let target_room = client
+                .get_room(&parsed_dst)
+                .ok_or_else(|| BackendError::RoomNotFound(dst_id.clone()))?;
+
+            if target_room.state() != RoomState::Joined {
+                return Err(BackendError::Forbidden(
+                    "Cannot forward into a room you have not joined.".to_owned(),
+                ));
+            }
+            if let Some(me) = client.user_id() {
+                if let Ok(pl) = target_room.power_levels().await {
+                    let user_pl = pl.for_user(me);
+                    let required = UserPowerLevel::Int(pl.events_default);
+                    if user_pl < required {
+                        return Err(BackendError::Forbidden(
+                            "You do not have permission to send messages in the target room."
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+
+            let timeline_ev = source_room
+                .event(&parsed_ev, None)
+                .await
+                .map_err(|e| BackendError::Protocol(format!("Failed to load message: {e}")))?;
+
+            let raw_event = timeline_ev
+                .raw()
+                .deserialize()
+                .map_err(|e| BackendError::Protocol(format!("Failed to decode message: {e}")))?;
+
+            let source_encrypted =
+                matches!(source_room.encryption_state(), EncryptionState::Encrypted);
+            let target_encrypted =
+                matches!(target_room.encryption_state(), EncryptionState::Encrypted);
+
+            match raw_event {
+                AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                    SyncRoomMessageEvent::Original(orig),
+                )) => match orig.content.msgtype {
+                    MessageType::Text(text) => {
+                        let html = text
+                            .formatted
+                            .as_ref()
+                            .filter(|f| f.format == MessageFormat::Html)
+                            .map(|f| f.body.as_str());
+                        let payload = build_forwarded_text_payload(&text.body, html)
+                            .map_err(BackendError::InvalidInput)?;
+                        let content = match payload.formatted_html.as_deref() {
+                            Some(h) => RoomMessageEventContent::text_html(&payload.body, h),
+                            None => RoomMessageEventContent::text_plain(&payload.body),
+                        };
+                        let resp = target_room
+                            .send(content)
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        Ok(resp.response.event_id.to_string())
+                    }
+                    MessageType::Notice(notice) => {
+                        let html = notice
+                            .formatted
+                            .as_ref()
+                            .filter(|f| f.format == MessageFormat::Html)
+                            .map(|f| f.body.as_str());
+                        let payload = build_forwarded_text_payload(&notice.body, html)
+                            .map_err(BackendError::InvalidInput)?;
+                        let content = match payload.formatted_html.as_deref() {
+                            Some(h) => RoomMessageEventContent::notice_html(&payload.body, h),
+                            None => RoomMessageEventContent::notice_plain(&payload.body),
+                        };
+                        let resp = target_room
+                            .send(content)
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        Ok(resp.response.event_id.to_string())
+                    }
+                    MessageType::Emote(emote) => {
+                        let html = emote
+                            .formatted
+                            .as_ref()
+                            .filter(|f| f.format == MessageFormat::Html)
+                            .map(|f| f.body.as_str());
+                        let payload = build_forwarded_text_payload(&emote.body, html)
+                            .map_err(BackendError::InvalidInput)?;
+                        let content = match payload.formatted_html.as_deref() {
+                            Some(h) => RoomMessageEventContent::emote_html(&payload.body, h),
+                            None => RoomMessageEventContent::emote_plain(&payload.body),
+                        };
+                        let resp = target_room
+                            .send(content)
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        Ok(resp.response.event_id.to_string())
+                    }
+                    MessageType::Image(img) => {
+                        let _strategy =
+                            classify_media_forward_strategy(source_encrypted, target_encrypted);
+                        let bytes = client
+                            .media()
+                            .get_media_content(
+                                &MediaRequestParameters {
+                                    source: img.source.clone(),
+                                    format: MediaFormat::File,
+                                },
+                                false,
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        let mime_str = img
+                            .info
+                            .as_deref()
+                            .and_then(|i| i.mimetype.as_deref())
+                            .unwrap_or("image/png");
+                        let content_type: Mime = mime_str.parse().unwrap_or(mime::IMAGE_PNG);
+                        let dims = sniff_image_dimensions(&bytes);
+                        let info = AttachmentInfo::Image(BaseImageInfo {
+                            height: img
+                                .info
+                                .as_deref()
+                                .and_then(|i| i.height)
+                                .or_else(|| dims.map(|(_, h)| UInt::from(h))),
+                            width: img
+                                .info
+                                .as_deref()
+                                .and_then(|i| i.width)
+                                .or_else(|| dims.map(|(w, _)| UInt::from(w))),
+                            size: UInt::new(bytes.len() as u64),
+                            blurhash: img.info.as_deref().and_then(|i| i.blurhash.clone()),
+                            is_animated: img.info.as_deref().and_then(|i| i.is_animated),
+                        });
+                        let filename = img.filename().to_owned();
+                        let resp = target_room
+                            .send_attachment(
+                                &filename,
+                                &content_type,
+                                bytes,
+                                AttachmentConfig::new().info(info),
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        Ok(resp.event_id.to_string())
+                    }
+                    MessageType::File(file) => {
+                        let _strategy =
+                            classify_media_forward_strategy(source_encrypted, target_encrypted);
+                        let bytes = client
+                            .media()
+                            .get_media_content(
+                                &MediaRequestParameters {
+                                    source: file.source.clone(),
+                                    format: MediaFormat::File,
+                                },
+                                false,
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        let mime_str = file
+                            .info
+                            .as_deref()
+                            .and_then(|i| i.mimetype.as_deref())
+                            .unwrap_or("application/octet-stream");
+                        let content_type: Mime =
+                            mime_str.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
+                        let info = AttachmentInfo::File(BaseFileInfo {
+                            size: UInt::new(bytes.len() as u64),
+                        });
+                        let filename = file.filename().to_owned();
+                        let resp = target_room
+                            .send_attachment(
+                                &filename,
+                                &content_type,
+                                bytes,
+                                AttachmentConfig::new().info(info),
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        Ok(resp.event_id.to_string())
+                    }
+                    MessageType::Audio(audio) => {
+                        let _strategy =
+                            classify_media_forward_strategy(source_encrypted, target_encrypted);
+                        let bytes = client
+                            .media()
+                            .get_media_content(
+                                &MediaRequestParameters {
+                                    source: audio.source.clone(),
+                                    format: MediaFormat::File,
+                                },
+                                false,
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        let mime_str = audio
+                            .info
+                            .as_deref()
+                            .and_then(|i| i.mimetype.as_deref())
+                            .unwrap_or("audio/ogg");
+                        let content_type: Mime =
+                            mime_str.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
+                        let info = AttachmentInfo::Audio(BaseAudioInfo {
+                            duration: audio.info.as_deref().and_then(|i| i.duration),
+                            size: UInt::new(bytes.len() as u64),
+                            waveform: None,
+                        });
+                        let filename = audio.filename().to_owned();
+                        let resp = target_room
+                            .send_attachment(
+                                &filename,
+                                &content_type,
+                                bytes,
+                                AttachmentConfig::new().info(info),
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        Ok(resp.event_id.to_string())
+                    }
+                    MessageType::Video(video) => {
+                        let _strategy =
+                            classify_media_forward_strategy(source_encrypted, target_encrypted);
+                        let bytes = client
+                            .media()
+                            .get_media_content(
+                                &MediaRequestParameters {
+                                    source: video.source.clone(),
+                                    format: MediaFormat::File,
+                                },
+                                false,
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        let mime_str = video
+                            .info
+                            .as_deref()
+                            .and_then(|i| i.mimetype.as_deref())
+                            .unwrap_or("video/mp4");
+                        let content_type: Mime =
+                            mime_str.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
+                        let info = AttachmentInfo::Video(BaseVideoInfo {
+                            duration: video.info.as_deref().and_then(|i| i.duration),
+                            height: video.info.as_deref().and_then(|i| i.height),
+                            width: video.info.as_deref().and_then(|i| i.width),
+                            size: UInt::new(bytes.len() as u64),
+                            blurhash: video.info.as_deref().and_then(|i| i.blurhash.clone()),
+                        });
+                        let filename = video.filename().to_owned();
+                        let resp = target_room
+                            .send_attachment(
+                                &filename,
+                                &content_type,
+                                bytes,
+                                AttachmentConfig::new().info(info),
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        Ok(resp.event_id.to_string())
+                    }
+                    _ => Err(BackendError::InvalidInput(
+                        "This message type cannot be forwarded.".to_owned(),
+                    )),
+                },
+                AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Sticker(
+                    SyncStickerEvent::Original(orig),
+                )) => match orig.content.source {
+                    StickerMediaSource::Plain(url) => {
+                        let content = StickerEventContent::new(
+                            orig.content.body.clone(),
+                            orig.content.info.clone(),
+                            url,
+                        );
+                        let resp = target_room
+                            .send(content)
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        Ok(resp.response.event_id.to_string())
+                    }
+                    StickerMediaSource::Encrypted(file) => {
+                        let _strategy =
+                            classify_media_forward_strategy(source_encrypted, target_encrypted);
+                        let bytes = client
+                            .media()
+                            .get_media_content(
+                                &MediaRequestParameters {
+                                    source: MediaSource::Encrypted(file),
+                                    format: MediaFormat::File,
+                                },
+                                false,
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        let mime_str = orig.content.info.mimetype.as_deref().unwrap_or("image/png");
+                        let content_type: Mime = mime_str.parse().unwrap_or(mime::IMAGE_PNG);
+                        let info = AttachmentInfo::Image(BaseImageInfo {
+                            height: orig.content.info.height,
+                            width: orig.content.info.width,
+                            size: UInt::new(bytes.len() as u64),
+                            blurhash: orig.content.info.blurhash,
+                            is_animated: orig.content.info.is_animated,
+                        });
+                        let resp = target_room
+                            .send_attachment(
+                                &orig.content.body,
+                                &content_type,
+                                bytes,
+                                AttachmentConfig::new().info(info),
+                            )
+                            .await
+                            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                        Ok(resp.event_id.to_string())
+                    }
+                    _ => Err(BackendError::InvalidInput(
+                        "Unsupported sticker media source.".to_owned(),
+                    )),
+                },
+                AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(_)) => {
+                    Err(BackendError::InvalidInput(
+                        "Cannot forward a message that could not be decrypted.".to_owned(),
+                    ))
+                }
+                AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                    SyncRoomMessageEvent::Redacted(_),
+                )) => Err(BackendError::InvalidInput(
+                    "Cannot forward a deleted/redacted message.".to_owned(),
+                )),
+                _ => Err(BackendError::InvalidInput(
+                    "Only text, media, and sticker messages can be forwarded.".to_owned(),
+                )),
+            }
+        })
+        .await
+    }
+
+    async fn fetch_public_rooms(
+        &self,
+        server: Option<String>,
+        search_term: Option<String>,
+        since: Option<String>,
+    ) -> Result<PublicRoomDirectoryPage, BackendError> {
+        let normalized_server =
+            normalize_public_rooms_server(server.as_deref()).map_err(BackendError::InvalidInput)?;
+        let normalized_search = search_term
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let normalized_since = since
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let append = normalized_since.is_some();
+
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let mut request = public_rooms_v3::Request::new();
+            request.limit = Some(UInt::from(DEFAULT_PUBLIC_ROOMS_LIMIT));
+            request.since = normalized_since;
+            if let Some(ref srv) = normalized_server {
+                let parsed_srv = ServerName::parse(srv).map_err(|e| {
+                    BackendError::InvalidInput(format!("Invalid server name `{srv}`: {e}"))
+                })?;
+                request.server = Some(parsed_srv);
+            }
+            let mut filter = PublicRoomsFilter::new();
+            filter.generic_search_term = normalized_search.clone();
+            request.filter = filter;
+
+            let response = client
+                .public_rooms_filtered(request)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            let rooms = response
+                .chunk
+                .into_iter()
+                .map(map_public_room_chunk)
+                .collect();
+
+            Ok(PublicRoomDirectoryPage {
+                server: normalized_server,
+                search_term: normalized_search,
+                append,
+                rooms,
+                next_batch: response.next_batch,
+                total_room_count_estimate: response.total_room_count_estimate.map(u64::from),
+            })
+        })
+        .await
+    }
+
+    async fn export_room_keys(
+        &self,
+        path: PathBuf,
+        passphrase: SecretString,
+    ) -> Result<(), BackendError> {
+        validate_room_key_export_request(&path, &passphrase).map_err(BackendError::InvalidInput)?;
+
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            precreate_private_key_file(&path).map_err(BackendError::Store)?;
+            client
+                .encryption()
+                .export_room_keys(path.clone(), passphrase.expose(), |_| true)
+                .await
+                .map_err(|e| BackendError::Store(format!("Failed to export room keys: {e}")))?;
+            enforce_private_key_file_permissions(&path).map_err(BackendError::Store)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn import_room_keys(
+        &self,
+        path: PathBuf,
+        passphrase: SecretString,
+    ) -> Result<(u64, u64), BackendError> {
+        validate_room_key_import_request(&path, &passphrase).map_err(BackendError::InvalidInput)?;
+
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let res = client
+                .encryption()
+                .import_room_keys(path, passphrase.expose())
+                .await
+                .map_err(|e| BackendError::Store(format!("Failed to import room keys: {e}")))?;
+            Ok((res.imported_count as u64, res.total_count as u64))
+        })
+        .await
+    }
+}
+
+pub(crate) fn map_public_room_chunk(chunk: PublicRoomsChunk) -> PublicRoomEntry {
+    let canonical_alias = chunk.canonical_alias.map(|a| a.to_string());
+    let name = chunk
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| canonical_alias.clone())
+        .unwrap_or_else(|| chunk.room_id.to_string());
+    let topic = chunk
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let join_rule = match chunk.join_rule {
+        JoinRuleKind::Public => Some(RoomJoinRuleMode::Public),
+        JoinRuleKind::Knock => Some(RoomJoinRuleMode::Knock),
+        _ => None,
+    };
+    PublicRoomEntry {
+        room_id: chunk.room_id.to_string(),
+        name,
+        canonical_alias,
+        topic,
+        avatar_url: chunk.avatar_url.map(|u| u.to_string()),
+        num_joined_members: u64::from(chunk.num_joined_members),
+        is_space: matches!(chunk.room_type, Some(RoomType::Space)),
+        world_readable: chunk.world_readable,
+        guest_can_join: chunk.guest_can_join,
+        join_rule,
+        already_joined: false,
+    }
+}
+
+/// Pre-creates the key export file with owner-only `0600` permissions on Linux so key material is
+/// never written to a world-readable file even momentarily.
+#[cfg(target_os = "linux")]
+fn precreate_private_key_file(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create export directory: {e}"))?;
+        }
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("Failed to create key export file: {e}"))?;
+    enforce_private_key_file_permissions(path)
+}
+
+#[cfg(target_os = "windows")]
+fn precreate_private_key_file(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create export directory: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 async fn resolve_room_backfill_token(
@@ -18063,5 +18589,116 @@ mod tests {
         // Verify PresenceState custom MSC3026 busy wire representation round-trips.
         let busy_state = PresenceState::from(crate::domain::MSC3026_BUSY_PRESENCE_STATE);
         assert_eq!(busy_state.as_str(), "org.matrix.msc3026.busy");
+    }
+
+    #[test]
+    fn map_public_room_chunk_maps_spaces_rooms_aliases_and_fallbacks() {
+        use matrix_sdk::ruma::directory::PublicRoomsChunkInit;
+
+        let mut space_chunk = PublicRoomsChunk::from(PublicRoomsChunkInit {
+            num_joined_members: UInt::from(128u32),
+            room_id: RoomId::parse("!space:matrix.org").unwrap(),
+            world_readable: true,
+            guest_can_join: false,
+        });
+        space_chunk.name = Some("  Rust Community  ".to_owned());
+        space_chunk.canonical_alias = Some(RoomAliasId::parse("#rust:matrix.org").unwrap());
+        space_chunk.topic = Some("  Official Rust Space  ".to_owned());
+        space_chunk.room_type = Some(RoomType::Space);
+        space_chunk.join_rule = JoinRuleKind::Public;
+
+        let mapped_space = map_public_room_chunk(space_chunk);
+        assert_eq!(mapped_space.room_id, "!space:matrix.org");
+        assert_eq!(mapped_space.name, "Rust Community");
+        assert_eq!(
+            mapped_space.canonical_alias.as_deref(),
+            Some("#rust:matrix.org")
+        );
+        assert_eq!(mapped_space.topic.as_deref(), Some("Official Rust Space"));
+        assert_eq!(mapped_space.num_joined_members, 128);
+        assert!(mapped_space.is_space);
+        assert_eq!(mapped_space.join_rule, Some(RoomJoinRuleMode::Public));
+
+        // Unnamed room falls back to canonical alias, then room ID.
+        let mut fallback_chunk = PublicRoomsChunk::from(PublicRoomsChunkInit {
+            num_joined_members: UInt::from(3u32),
+            room_id: RoomId::parse("!unnamed:matrix.org").unwrap(),
+            world_readable: false,
+            guest_can_join: false,
+        });
+        fallback_chunk.canonical_alias = Some(RoomAliasId::parse("#fallback:matrix.org").unwrap());
+        fallback_chunk.join_rule = JoinRuleKind::Knock;
+        let mapped_fallback = map_public_room_chunk(fallback_chunk);
+        assert_eq!(mapped_fallback.name, "#fallback:matrix.org");
+        assert!(!mapped_fallback.is_space);
+        assert_eq!(mapped_fallback.join_rule, Some(RoomJoinRuleMode::Knock));
+    }
+
+    #[tokio::test]
+    async fn room_key_export_and_import_round_trip_with_0600_permissions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let export_path = dir.path().join("roundtrip-keys.txt");
+        let store_path = dir.path().join("sdk-store");
+        let client = Client::builder()
+            .homeserver_url("https://example.invalid")
+            .sqlite_store(&store_path, None)
+            .build()
+            .await
+            .expect("build offline matrix client");
+
+        // Initialize OlmMachine via restore_session so encryption().export_room_keys works offline.
+        client
+            .matrix_auth()
+            .restore_session(
+                MatrixSession {
+                    meta: SdkSessionMeta {
+                        user_id: UserId::parse("@alice:example.invalid").unwrap(),
+                        device_id: OwnedDeviceId::from("TESTDEV1"),
+                    },
+                    tokens: SessionTokens {
+                        access_token: "test-token".to_owned(),
+                        refresh_token: None,
+                    },
+                },
+                matrix_sdk::store::RoomLoadSettings::default(),
+            )
+            .await
+            .expect("restore offline session");
+
+        let pass = SecretString::new("roundtrip-passphrase-42");
+        precreate_private_key_file(&export_path).expect("precreate 0600");
+        client
+            .encryption()
+            .export_room_keys(export_path.clone(), pass.expose(), |_| true)
+            .await
+            .expect("export room keys");
+        enforce_private_key_file_permissions(&export_path).expect("enforce 0600");
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&export_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Wrong passphrase must fail decryption cleanly.
+        assert!(client
+            .encryption()
+            .import_room_keys(export_path.clone(), "wrong-passphrase")
+            .await
+            .is_err());
+
+        // Correct passphrase decrypts and imports cleanly.
+        let imported = client
+            .encryption()
+            .import_room_keys(export_path, pass.expose())
+            .await
+            .expect("import room keys");
+        assert_eq!(imported.imported_count, 0);
+        assert_eq!(imported.total_count, 0);
     }
 }

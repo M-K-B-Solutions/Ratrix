@@ -18,17 +18,19 @@ use crate::{
         apply_power_levels_policy_update, collect_recent_redactable_event_ids,
         extract_server_name_from_user_id, format_user_facing_error,
         is_privileged_creator_power_level, merge_room_search_results, mxid_localpart,
-        normalize_user_search_query, parse_matrix_join_target, sanitize_room_drafts,
-        search_timeline_messages, should_emit_desktop_notification, sort_account_devices,
-        validate_assignable_power_level, validate_join_rule_for_room_version,
-        validate_matrix_user_id, validate_room_alias, validate_room_id, validate_room_server_acl,
-        validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
-        AccountProfileSnapshot, ActiveVerificationState, AuthState, BulkRedactReport,
-        CallNoticeKind, CallPowerLevelModerationAction, DeliveryState, DmPeerStatus,
-        E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite,
-        PendingKnockPrompt, ReactionGroup, RecoveryState, RecoveryStateKind,
-        RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction, RoomDraft, RoomHistoryVisibility,
-        RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership, RoomMembersSnapshot,
+        normalize_public_rooms_server, normalize_user_search_query, parse_matrix_join_target,
+        sanitize_room_drafts, search_timeline_messages, should_emit_desktop_notification,
+        sort_account_devices, validate_assignable_power_level, validate_forward_source_item,
+        validate_join_rule_for_room_version, validate_matrix_user_id, validate_room_alias,
+        validate_room_id, validate_room_key_export_request, validate_room_key_import_request,
+        validate_room_server_acl, validate_space_avatar_bytes, validate_space_invite_list,
+        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AuthState,
+        BulkRedactReport, CallNoticeKind, CallPowerLevelModerationAction, DeliveryState,
+        DmPeerStatus, E2eeBannerState, ForwardMessageState, HomeserverAuthDiscovery, LayoutMode,
+        PendingEdit, PendingInvite, PendingKnockPrompt, PublicRoomDirectoryState, ReactionGroup,
+        RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction,
+        RoomDraft, RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKeyBackupOpResult,
+        RoomKeyBackupState, RoomKind, RoomMemberMembership, RoomMembersSnapshot,
         RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicy, RoomReadState,
         RoomSearchState, RoomServerAcl, RoomSettingsSnapshot, RoomTimelineState, SecretString,
         SelectableUserStatus, SpaceCascadeReport, SpaceChildPreview, SpaceItem,
@@ -430,6 +432,12 @@ pub struct AppState {
     pub recovery_busy: bool,
     #[serde(default)]
     pub recovery_banner_dismissed: bool,
+    #[serde(default)]
+    pub forward_state: ForwardMessageState,
+    #[serde(default)]
+    pub public_rooms: PublicRoomDirectoryState,
+    #[serde(default)]
+    pub room_key_backup: RoomKeyBackupState,
     #[serde(with = "crate::arc_serde")]
     pub spaces: Arc<Vec<SpaceItem>>,
     #[serde(default)]
@@ -588,6 +596,9 @@ impl AppState {
             recovery_status: RecoveryStatusSnapshot::default(),
             recovery_busy: false,
             recovery_banner_dismissed: false,
+            forward_state: ForwardMessageState::default(),
+            public_rooms: PublicRoomDirectoryState::default(),
+            room_key_backup: RoomKeyBackupState::default(),
             spaces: Arc::new(Vec::new()),
             space_topics: BTreeMap::new(),
             space_avatars: BTreeMap::new(),
@@ -845,6 +856,9 @@ impl AppState {
             recovery_status: RecoveryStatusSnapshot::default(),
             recovery_busy: false,
             recovery_banner_dismissed: false,
+            forward_state: ForwardMessageState::default(),
+            public_rooms: PublicRoomDirectoryState::default(),
+            room_key_backup: RoomKeyBackupState::default(),
             spaces: Arc::new(spaces),
             space_topics: BTreeMap::new(),
             space_avatars: BTreeMap::new(),
@@ -1002,6 +1016,51 @@ impl AppState {
                 || snap.local_power_level >= snap.power_levels.events_default;
         }
         true
+    }
+
+    /// Returns `true` when `room_id` is an already-joined room or Space.
+    pub fn is_joined_room_or_space(&self, room_id: &str) -> bool {
+        self.rooms.iter().any(|r| !r.is_invited && r.id == room_id)
+            || self
+                .spaces
+                .iter()
+                .any(|s| !s.is_synthetic_dm_bucket && s.id == room_id)
+    }
+
+    /// Validates both source event and target room eligibility before forwarding a message.
+    pub fn validate_forward_request(
+        &self,
+        source_room_id: &str,
+        event_id: &str,
+        target_room_id: &str,
+    ) -> Result<(), String> {
+        if source_room_id.is_empty() || !source_room_id.starts_with('!') {
+            return Err("Invalid source room ID.".to_owned());
+        }
+        if event_id.is_empty() || !event_id.starts_with('$') {
+            return Err("Only delivered Matrix messages (`$...`) can be forwarded.".to_owned());
+        }
+        if target_room_id.is_empty() || !target_room_id.starts_with('!') {
+            return Err("Choose a valid target room.".to_owned());
+        }
+        let Some(target_room) = self.rooms.iter().find(|r| r.id == target_room_id) else {
+            return Err("Target room is not in your joined rooms list.".to_owned());
+        };
+        if target_room.is_invited {
+            return Err("Cannot forward into a room you have not joined yet.".to_owned());
+        }
+        if self.leaving_room_ids.contains(target_room_id) {
+            return Err("Cannot forward into a room you are leaving.".to_owned());
+        }
+        if !self.can_send_messages_in_room(target_room_id) {
+            return Err("You do not have permission to send messages in that room.".to_owned());
+        }
+        if let Some(tl) = self.timelines.get(source_room_id) {
+            if let Some(item) = tl.items.iter().find(|item| item.event_id == event_id) {
+                validate_forward_source_item(item)?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` when the local user can redact messages sent by others in `room_id`.
@@ -2029,7 +2088,12 @@ impl AppState {
                 ReduceOutcome::with_effect(false, BackendEffect::WipePrivateRamCache)
             }
             CoreCommand::TrimForTray => {
-                ReduceOutcome::with_effect(false, BackendEffect::TrimForTray)
+                let mut changed = false;
+                if !self.public_rooms.rooms.is_empty() || self.public_rooms.next_batch.is_some() {
+                    self.public_rooms = PublicRoomDirectoryState::default();
+                    changed = true;
+                }
+                ReduceOutcome::with_effect(changed, BackendEffect::TrimForTray)
             }
             CoreCommand::SelectSpace(space_id) => {
                 if self.active_space_id == space_id || !self.spaces.iter().any(|s| s.id == space_id)
@@ -4656,6 +4720,100 @@ impl AppState {
                     },
                 )
             }
+            CoreCommand::ForwardMessage {
+                source_room_id,
+                event_id,
+                target_room_id,
+            } => {
+                let src = source_room_id.trim().to_owned();
+                let ev = event_id.trim().to_owned();
+                let dst = target_room_id.trim().to_owned();
+                if let Err(err) = self.validate_forward_request(&src, &ev, &dst) {
+                    self.forward_state.busy = false;
+                    self.forward_state.source_room_id = Some(src);
+                    self.forward_state.event_id = Some(ev);
+                    self.forward_state.target_room_id = Some(dst);
+                    self.forward_state.last_succeeded_target_room_id = None;
+                    self.forward_state.last_error = Some(err);
+                    return ReduceOutcome::changed();
+                }
+                self.forward_state = ForwardMessageState {
+                    busy: true,
+                    source_room_id: Some(src.clone()),
+                    event_id: Some(ev.clone()),
+                    target_room_id: Some(dst.clone()),
+                    last_succeeded_target_room_id: None,
+                    last_error: None,
+                };
+                self.last_error = None;
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::ForwardMessage {
+                        source_room_id: src,
+                        event_id: ev,
+                        target_room_id: dst,
+                    },
+                )
+            }
+            CoreCommand::ClearForwardState => {
+                if self.forward_state == ForwardMessageState::default() {
+                    ReduceOutcome::noop()
+                } else {
+                    self.forward_state = ForwardMessageState::default();
+                    ReduceOutcome::changed()
+                }
+            }
+            CoreCommand::FetchPublicRooms {
+                server,
+                search_term,
+                since,
+            } => {
+                let normalized_server = match normalize_public_rooms_server(server.as_deref()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.public_rooms.loading = false;
+                        self.public_rooms.loading_more = false;
+                        self.public_rooms.last_error = Some(err);
+                        return ReduceOutcome::changed();
+                    }
+                };
+                let normalized_query = search_term
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let normalized_since = since
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let is_more = normalized_since.is_some();
+                self.public_rooms.server = normalized_server.clone();
+                self.public_rooms.search_term = normalized_query.clone().unwrap_or_default();
+                self.public_rooms.last_error = None;
+                if is_more {
+                    self.public_rooms.loading_more = true;
+                } else {
+                    self.public_rooms.loading = true;
+                    self.public_rooms.loading_more = false;
+                }
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::FetchPublicRooms {
+                        server: normalized_server,
+                        search_term: normalized_query,
+                        since: normalized_since,
+                    },
+                )
+            }
+            CoreCommand::ClearPublicRooms => {
+                if self.public_rooms == PublicRoomDirectoryState::default() {
+                    ReduceOutcome::noop()
+                } else {
+                    self.public_rooms = PublicRoomDirectoryState::default();
+                    ReduceOutcome::changed()
+                }
+            }
             CoreCommand::RetryMessageDecryption { room_id, event_id } => {
                 let trimmed_room_id = room_id.trim().to_owned();
                 if trimmed_room_id.is_empty() {
@@ -5333,6 +5491,40 @@ impl AppState {
                 self.recovery_status.generated_recovery_key = None;
                 self.last_error = None;
                 ReduceOutcome::with_effect(true, BackendEffect::ResetRecoveryKey)
+            }
+            CoreCommand::ExportRoomKeys { path, passphrase } => {
+                if let Err(err) = validate_room_key_export_request(&path, &passphrase) {
+                    self.room_key_backup.busy = false;
+                    self.room_key_backup.last_result = None;
+                    self.room_key_backup.last_error = Some(err);
+                    return ReduceOutcome::changed();
+                }
+                self.room_key_backup.busy = true;
+                self.room_key_backup.last_result = None;
+                self.room_key_backup.last_error = None;
+                self.last_error = None;
+                ReduceOutcome::with_effect(true, BackendEffect::ExportRoomKeys { path, passphrase })
+            }
+            CoreCommand::ImportRoomKeys { path, passphrase } => {
+                if let Err(err) = validate_room_key_import_request(&path, &passphrase) {
+                    self.room_key_backup.busy = false;
+                    self.room_key_backup.last_result = None;
+                    self.room_key_backup.last_error = Some(err);
+                    return ReduceOutcome::changed();
+                }
+                self.room_key_backup.busy = true;
+                self.room_key_backup.last_result = None;
+                self.room_key_backup.last_error = None;
+                self.last_error = None;
+                ReduceOutcome::with_effect(true, BackendEffect::ImportRoomKeys { path, passphrase })
+            }
+            CoreCommand::ClearRoomKeyBackupStatus => {
+                if self.room_key_backup == RoomKeyBackupState::default() {
+                    ReduceOutcome::noop()
+                } else {
+                    self.room_key_backup = RoomKeyBackupState::default();
+                    ReduceOutcome::changed()
+                }
             }
             CoreCommand::DismissRecoveryBanner => {
                 if self.recovery_banner_dismissed {
@@ -6128,6 +6320,27 @@ impl AppState {
                 if self.space_unjoined_rooms != reconciled_unjoined {
                     self.space_unjoined_rooms = reconciled_unjoined;
                     changed = true;
+                }
+                if !self.public_rooms.rooms.is_empty() {
+                    let joined_room_ids: BTreeSet<&str> = rooms
+                        .iter()
+                        .filter(|r| !r.is_invited)
+                        .map(|r| r.id.as_str())
+                        .collect();
+                    let joined_space_ids: BTreeSet<&str> = self
+                        .spaces
+                        .iter()
+                        .filter(|s| !s.is_synthetic_dm_bucket)
+                        .map(|s| s.id.as_str())
+                        .collect();
+                    for entry in &mut self.public_rooms.rooms {
+                        let joined = joined_room_ids.contains(entry.room_id.as_str())
+                            || joined_space_ids.contains(entry.room_id.as_str());
+                        if entry.already_joined != joined {
+                            entry.already_joined = joined;
+                            changed = true;
+                        }
+                    }
                 }
                 for room in &mut rooms {
                     if let Some(members) = self.active_call_members.get(&room.id) {
@@ -7730,6 +7943,96 @@ impl AppState {
                     self.pending_action_status = None;
                     self.reconcile_loading_toast();
                 }
+                ReduceOutcome::changed()
+            }
+            BackendEvent::MessageForwarded {
+                source_room_id,
+                event_id,
+                target_room_id,
+                new_event_id: _,
+            } => {
+                self.forward_state = ForwardMessageState {
+                    busy: false,
+                    source_room_id: Some(source_room_id),
+                    event_id: Some(event_id),
+                    target_room_id: Some(target_room_id.clone()),
+                    last_succeeded_target_room_id: Some(target_room_id),
+                    last_error: None,
+                };
+                ReduceOutcome::changed()
+            }
+            BackendEvent::MessageForwardFailed {
+                source_room_id,
+                event_id,
+                target_room_id,
+                error,
+            } => {
+                self.forward_state = ForwardMessageState {
+                    busy: false,
+                    source_room_id: Some(source_room_id),
+                    event_id: Some(event_id),
+                    target_room_id: Some(target_room_id),
+                    last_succeeded_target_room_id: None,
+                    last_error: Some(format_user_facing_error(&error)),
+                };
+                ReduceOutcome::changed()
+            }
+            BackendEvent::PublicRoomsLoaded(mut page) => {
+                for entry in &mut page.rooms {
+                    entry.already_joined = self.is_joined_room_or_space(&entry.room_id);
+                }
+                self.public_rooms.server = page.server;
+                self.public_rooms.search_term = page.search_term.unwrap_or_default();
+                self.public_rooms.next_batch = page.next_batch;
+                self.public_rooms.total_room_count_estimate = page.total_room_count_estimate;
+                self.public_rooms.loading = false;
+                self.public_rooms.loading_more = false;
+                self.public_rooms.last_error = None;
+                if page.append {
+                    let existing: BTreeSet<String> = self
+                        .public_rooms
+                        .rooms
+                        .iter()
+                        .map(|r| r.room_id.clone())
+                        .collect();
+                    for entry in page.rooms {
+                        if !existing.contains(&entry.room_id) {
+                            self.public_rooms.rooms.push(entry);
+                        }
+                    }
+                } else {
+                    self.public_rooms.rooms = page.rooms;
+                }
+                ReduceOutcome::changed()
+            }
+            BackendEvent::PublicRoomsFailed { error } => {
+                self.public_rooms.loading = false;
+                self.public_rooms.loading_more = false;
+                self.public_rooms.last_error = Some(format_user_facing_error(&error));
+                ReduceOutcome::changed()
+            }
+            BackendEvent::RoomKeysExported { path } => {
+                self.room_key_backup.busy = false;
+                self.room_key_backup.last_error = None;
+                self.room_key_backup.last_result = Some(RoomKeyBackupOpResult::Exported { path });
+                ReduceOutcome::changed()
+            }
+            BackendEvent::RoomKeysImported {
+                imported_count,
+                total_count,
+            } => {
+                self.room_key_backup.busy = false;
+                self.room_key_backup.last_error = None;
+                self.room_key_backup.last_result = Some(RoomKeyBackupOpResult::Imported {
+                    imported_count,
+                    total_count,
+                });
+                ReduceOutcome::changed()
+            }
+            BackendEvent::RoomKeyBackupFailed { error } => {
+                self.room_key_backup.busy = false;
+                self.room_key_backup.last_result = None;
+                self.room_key_backup.last_error = Some(format_user_facing_error(&error));
                 ReduceOutcome::changed()
             }
             BackendEvent::RoomNotificationModeUpdated { room_id, mode } => {
@@ -18721,5 +19024,290 @@ mod tests {
         state.reduce_backend_event(BackendEvent::LoggedOut);
         assert!(state.user_presence.is_empty());
         assert_eq!(state.effective_user_presence(), UserPresenceStatus::Offline);
+    }
+
+    #[test]
+    fn m6_forward_message_public_rooms_and_room_key_backup_reducers() {
+        use crate::domain::{
+            ForwardMessageState, PublicRoomDirectoryState, RoomKeyBackupOpResult,
+            RoomKeyBackupState, RoomMembersSnapshot, SecretString,
+        };
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        }));
+
+        let joined_room = RoomItem {
+            id: "!joined:matrix.org".to_owned(),
+            space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+            name: "General".to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Text,
+            is_direct: false,
+            dm_peer_mxid: None,
+            is_encrypted: true,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+            last_activity_ts: Some(100),
+        };
+        let invited_room = RoomItem {
+            id: "!invited:matrix.org".to_owned(),
+            is_invited: true,
+            name: "Invited".to_owned(),
+            ..joined_room.clone()
+        };
+        let readonly_room = RoomItem {
+            id: "!readonly:matrix.org".to_owned(),
+            name: "Announcements".to_owned(),
+            ..joined_room.clone()
+        };
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!space1:matrix.org".to_owned(),
+                code: "SP".to_owned(),
+                name: "Rust Space".to_owned(),
+                child_room_ids: vec![],
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: vec![joined_room, invited_room, readonly_room],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!readonly:matrix.org".to_owned(),
+            snapshot: RoomMembersSnapshot {
+                local_power_level: 0,
+                events_default: 50,
+                ..RoomMembersSnapshot::default()
+            },
+        });
+
+        // Put a valid message and a redacted message in source room timeline.
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!joined:matrix.org".to_owned(),
+            items: vec![
+                TimelineEventItem {
+                    event_id: "$ok:matrix.org".to_owned(),
+                    room_id: "!joined:matrix.org".to_owned(),
+                    sender: "@alice:matrix.org".to_owned(),
+                    sender_display_name: None,
+                    timestamp_ms: 1000,
+                    formatted_time: "00:00".to_owned(),
+                    payload: TimelinePayload::Text {
+                        body: "Forward me".to_owned(),
+                        inline_emotes: BTreeMap::new(),
+                    },
+                    in_reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: Vec::new(),
+                    is_encrypted: true,
+                    delivery: DeliveryState::Sent,
+                    is_edited: false,
+                    latest_edit_ts_ms: None,
+                },
+                TimelineEventItem {
+                    event_id: "$redacted:matrix.org".to_owned(),
+                    room_id: "!joined:matrix.org".to_owned(),
+                    sender: "@alice:matrix.org".to_owned(),
+                    sender_display_name: None,
+                    timestamp_ms: 1001,
+                    formatted_time: "00:01".to_owned(),
+                    payload: TimelinePayload::Redacted,
+                    in_reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: Vec::new(),
+                    is_encrypted: true,
+                    delivery: DeliveryState::Sent,
+                    is_edited: false,
+                    latest_edit_ts_ms: None,
+                },
+            ],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+
+        // Forwarding to invited or read-only rooms or forwarding a redacted event is blocked.
+        let inv_out = state.reduce_command(CoreCommand::ForwardMessage {
+            source_room_id: "!joined:matrix.org".to_owned(),
+            event_id: "$ok:matrix.org".to_owned(),
+            target_room_id: "!invited:matrix.org".to_owned(),
+        });
+        assert!(inv_out.effects.is_empty());
+        assert!(state.forward_state.last_error.is_some());
+
+        let ro_out = state.reduce_command(CoreCommand::ForwardMessage {
+            source_room_id: "!joined:matrix.org".to_owned(),
+            event_id: "$ok:matrix.org".to_owned(),
+            target_room_id: "!readonly:matrix.org".to_owned(),
+        });
+        assert!(ro_out.effects.is_empty());
+        assert!(state.forward_state.last_error.is_some());
+
+        let red_out = state.reduce_command(CoreCommand::ForwardMessage {
+            source_room_id: "!joined:matrix.org".to_owned(),
+            event_id: "$redacted:matrix.org".to_owned(),
+            target_room_id: "!joined:matrix.org".to_owned(),
+        });
+        assert!(red_out.effects.is_empty());
+        assert!(state.forward_state.last_error.is_some());
+
+        // Valid forward dispatches BackendEffect::ForwardMessage and succeeds cleanly.
+        let ok_out = state.reduce_command(CoreCommand::ForwardMessage {
+            source_room_id: "!joined:matrix.org".to_owned(),
+            event_id: "$ok:matrix.org".to_owned(),
+            target_room_id: "!joined:matrix.org".to_owned(),
+        });
+        assert_eq!(
+            ok_out.effects,
+            vec![BackendEffect::ForwardMessage {
+                source_room_id: "!joined:matrix.org".to_owned(),
+                event_id: "$ok:matrix.org".to_owned(),
+                target_room_id: "!joined:matrix.org".to_owned(),
+            }]
+        );
+        assert!(state.forward_state.busy);
+
+        state.reduce_backend_event(BackendEvent::MessageForwarded {
+            source_room_id: "!joined:matrix.org".to_owned(),
+            event_id: "$ok:matrix.org".to_owned(),
+            target_room_id: "!joined:matrix.org".to_owned(),
+            new_event_id: "$new:matrix.org".to_owned(),
+        });
+        assert!(!state.forward_state.busy);
+        assert_eq!(
+            state.forward_state.last_succeeded_target_room_id.as_deref(),
+            Some("!joined:matrix.org")
+        );
+
+        // Public Room Directory: search, pagination append, deduplication, and already_joined detection.
+        let pr_out = state.reduce_command(CoreCommand::FetchPublicRooms {
+            server: Some("https://Matrix.org/".to_owned()),
+            search_term: Some("rust".to_owned()),
+            since: None,
+        });
+        assert_eq!(
+            pr_out.effects,
+            vec![BackendEffect::FetchPublicRooms {
+                server: Some("matrix.org".to_owned()),
+                search_term: Some("rust".to_owned()),
+                since: None,
+            }]
+        );
+        assert!(state.public_rooms.loading);
+
+        state.reduce_backend_event(BackendEvent::PublicRoomsLoaded(
+            crate::domain::PublicRoomDirectoryPage {
+                server: Some("matrix.org".to_owned()),
+                search_term: Some("rust".to_owned()),
+                append: false,
+                rooms: vec![
+                    crate::domain::PublicRoomEntry {
+                        room_id: "!joined:matrix.org".to_owned(),
+                        name: "General".to_owned(),
+                        canonical_alias: Some("#general:matrix.org".to_owned()),
+                        topic: None,
+                        avatar_url: None,
+                        num_joined_members: 42,
+                        is_space: false,
+                        world_readable: true,
+                        guest_can_join: false,
+                        join_rule: Some(RoomJoinRuleMode::Public),
+                        already_joined: false,
+                    },
+                    crate::domain::PublicRoomEntry {
+                        room_id: "!space1:matrix.org".to_owned(),
+                        name: "Rust Space".to_owned(),
+                        canonical_alias: None,
+                        topic: None,
+                        avatar_url: None,
+                        num_joined_members: 100,
+                        is_space: true,
+                        world_readable: false,
+                        guest_can_join: false,
+                        join_rule: Some(RoomJoinRuleMode::Public),
+                        already_joined: false,
+                    },
+                ],
+                next_batch: Some("tok_page_2".to_owned()),
+                total_room_count_estimate: Some(3),
+            },
+        ));
+        assert!(!state.public_rooms.loading);
+        assert_eq!(state.public_rooms.rooms.len(), 2);
+        assert!(state.public_rooms.rooms[0].already_joined);
+        assert!(state.public_rooms.rooms[1].already_joined);
+
+        // Page 2 appends and deduplicates.
+        state.reduce_backend_event(BackendEvent::PublicRoomsLoaded(
+            crate::domain::PublicRoomDirectoryPage {
+                server: Some("matrix.org".to_owned()),
+                search_term: Some("rust".to_owned()),
+                append: true,
+                rooms: vec![
+                    crate::domain::PublicRoomEntry {
+                        room_id: "!joined:matrix.org".to_owned(),
+                        name: "General".to_owned(),
+                        canonical_alias: None,
+                        topic: None,
+                        avatar_url: None,
+                        num_joined_members: 42,
+                        is_space: false,
+                        world_readable: true,
+                        guest_can_join: false,
+                        join_rule: Some(RoomJoinRuleMode::Public),
+                        already_joined: false,
+                    },
+                    crate::domain::PublicRoomEntry {
+                        room_id: "!newpub:matrix.org".to_owned(),
+                        name: "Rust Async".to_owned(),
+                        canonical_alias: Some("#async:matrix.org".to_owned()),
+                        topic: Some("Async discussion".to_owned()),
+                        avatar_url: None,
+                        num_joined_members: 12,
+                        is_space: false,
+                        world_readable: true,
+                        guest_can_join: true,
+                        join_rule: Some(RoomJoinRuleMode::Public),
+                        already_joined: false,
+                    },
+                ],
+                next_batch: None,
+                total_room_count_estimate: Some(3),
+            },
+        ));
+        assert_eq!(state.public_rooms.rooms.len(), 3);
+        assert!(!state.public_rooms.rooms[2].already_joined);
+
+        // Room key backup reducer + logout clears all M6 state.
+        let exp_err = state.reduce_command(CoreCommand::ExportRoomKeys {
+            path: std::path::PathBuf::from("/tmp/k.txt"),
+            passphrase: SecretString::new(""),
+        });
+        assert!(exp_err.effects.is_empty());
+        assert!(state.room_key_backup.last_error.is_some());
+
+        state.reduce_backend_event(BackendEvent::RoomKeysImported {
+            imported_count: 5,
+            total_count: 7,
+        });
+        assert_eq!(
+            state.room_key_backup.last_result,
+            Some(RoomKeyBackupOpResult::Imported {
+                imported_count: 5,
+                total_count: 7,
+            })
+        );
+
+        state.reduce_backend_event(BackendEvent::LoggedOut);
+        assert_eq!(state.forward_state, ForwardMessageState::default());
+        assert_eq!(state.public_rooms, PublicRoomDirectoryState::default());
+        assert_eq!(state.room_key_backup, RoomKeyBackupState::default());
     }
 }

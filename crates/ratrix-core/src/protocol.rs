@@ -14,13 +14,14 @@ use crate::{
     domain::{
         AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, BulkRedactReport,
         CallPowerLevelModerationAction, DmPeerStatus, HomeserverAuthDiscovery, LayoutMode,
-        PendingInvite, RecoveryState, RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction,
-        RoomDraft, RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind,
-        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicyUpdate,
-        RoomSearchResult, RoomServerAcl, RoomSettingsSnapshot, SecretString, SelectableUserStatus,
-        SessionMeta, SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind, SpaceChildPreview,
-        SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem,
-        TypingUser, UserPresenceStatus, UserSearchResult, VerificationSession,
+        PendingInvite, PublicRoomDirectoryPage, RecoveryState, RecoveryStatusSnapshot,
+        RedactedSecret, RoomAliasAction, RoomDraft, RoomHistoryVisibility, RoomItem,
+        RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
+        RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomServerAcl, RoomSettingsSnapshot,
+        SecretString, SelectableUserStatus, SessionMeta, SpaceCascadeReport, SpaceChannelAccess,
+        SpaceChannelKind, SpaceChildPreview, SpaceItem, SpaceModerationAction,
+        SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser, UserPresenceStatus,
+        UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -393,6 +394,18 @@ pub enum CoreCommand {
         room_id: String,
         event_id: String,
     },
+    ForwardMessage {
+        source_room_id: String,
+        event_id: String,
+        target_room_id: String,
+    },
+    ClearForwardState,
+    FetchPublicRooms {
+        server: Option<String>,
+        search_term: Option<String>,
+        since: Option<String>,
+    },
+    ClearPublicRooms,
 
     // --- Per-Room Notifications, Account Profile, Sessions & Ignored Users ---
     FetchRoomNotificationMode {
@@ -536,6 +549,15 @@ pub enum CoreCommand {
         recovery_key: RedactedSecret,
     },
     ResetRecoveryKey,
+    ExportRoomKeys {
+        path: PathBuf,
+        passphrase: SecretString,
+    },
+    ImportRoomKeys {
+        path: PathBuf,
+        passphrase: SecretString,
+    },
+    ClearRoomKeyBackupStatus,
     ClearActiveVerification,
     ClearGeneratedRecoveryKey,
 
@@ -796,6 +818,32 @@ pub enum BackendEvent {
     RoomPinnedMessagesUpdated {
         room_id: String,
         snapshot: RoomPinnedSnapshot,
+    },
+    MessageForwarded {
+        source_room_id: String,
+        event_id: String,
+        target_room_id: String,
+        new_event_id: String,
+    },
+    MessageForwardFailed {
+        source_room_id: String,
+        event_id: String,
+        target_room_id: String,
+        error: String,
+    },
+    PublicRoomsLoaded(PublicRoomDirectoryPage),
+    PublicRoomsFailed {
+        error: String,
+    },
+    RoomKeysExported {
+        path: String,
+    },
+    RoomKeysImported {
+        imported_count: u64,
+        total_count: u64,
+    },
+    RoomKeyBackupFailed {
+        error: String,
     },
     RoomNotificationModeUpdated {
         room_id: String,
@@ -1202,6 +1250,16 @@ pub enum BackendEffect {
         room_id: String,
         event_id: String,
     },
+    ForwardMessage {
+        source_room_id: String,
+        event_id: String,
+        target_room_id: String,
+    },
+    FetchPublicRooms {
+        server: Option<String>,
+        search_term: Option<String>,
+        since: Option<String>,
+    },
     RetryMessageDecryption {
         room_id: String,
         event_id: String,
@@ -1274,6 +1332,14 @@ pub enum BackendEffect {
         recovery_key: RedactedSecret,
     },
     ResetRecoveryKey,
+    ExportRoomKeys {
+        path: PathBuf,
+        passphrase: SecretString,
+    },
+    ImportRoomKeys {
+        path: PathBuf,
+        passphrase: SecretString,
+    },
     SetPrivateCacheMode(PrivateCacheMode),
     SetPublicCacheMaxMb(u32),
     ClearPublicCache,
@@ -1518,5 +1584,35 @@ mod tests {
         let json = serde_json::to_string(&snap).expect("serialize RecoveryStatusSnapshot");
         assert!(!json.contains("EsTc-super-secret-recovery-key"));
         assert!(!json.contains("generated_recovery_key"));
+    }
+
+    #[test]
+    fn room_key_export_and_import_commands_redact_passphrases_in_debug() {
+        let secret = "ultra-secret-megolm-backup-passphrase-999";
+        let cmd_exp = CoreCommand::ExportRoomKeys {
+            path: PathBuf::from("/tmp/keys.txt"),
+            passphrase: SecretString::new(secret),
+        };
+        let cmd_imp = CoreCommand::ImportRoomKeys {
+            path: PathBuf::from("/tmp/keys.txt"),
+            passphrase: SecretString::new(secret),
+        };
+        let eff_exp = BackendEffect::ExportRoomKeys {
+            path: PathBuf::from("/tmp/keys.txt"),
+            passphrase: SecretString::new(secret),
+        };
+        let eff_imp = BackendEffect::ImportRoomKeys {
+            path: PathBuf::from("/tmp/keys.txt"),
+            passphrase: SecretString::new(secret),
+        };
+        for dbg in [
+            format!("{cmd_exp:?}"),
+            format!("{cmd_imp:?}"),
+            format!("{eff_exp:?}"),
+            format!("{eff_imp:?}"),
+        ] {
+            assert!(!dbg.contains(secret), "passphrase leaked in Debug: {dbg}");
+            assert!(dbg.contains("[REDACTED]"));
+        }
     }
 }

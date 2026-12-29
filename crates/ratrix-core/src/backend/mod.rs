@@ -10,12 +10,12 @@ use thiserror::Error;
 use crate::{
     domain::{
         AccountDeviceItem, AccountProfileSnapshot, BulkRedactReport, HomeserverAuthDiscovery,
-        RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction, RoomHistoryVisibility,
-        RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
-        RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomServerAcl, RoomSettingsSnapshot,
-        SecretString, SelectableUserStatus, SessionMeta, SpaceCascadeReport, SpaceChannelAccess,
-        SpaceChannelKind, SpaceChildPreview, SpaceModerationAction, SpaceSettingsSnapshot,
-        TimelineEventItem, UserSearchResult,
+        PublicRoomDirectoryPage, RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction,
+        RoomHistoryVisibility, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicyUpdate, RoomSearchResult,
+        RoomServerAcl, RoomSettingsSnapshot, SecretString, SelectableUserStatus, SessionMeta,
+        SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind, SpaceChildPreview,
+        SpaceModerationAction, SpaceSettingsSnapshot, TimelineEventItem, UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -1019,6 +1019,46 @@ pub trait MatrixBackend: Send + Sync + 'static {
         _current_status: SelectableUserStatus,
     ) -> impl Future<Output = ()> + Send {
         async {}
+    }
+
+    /// Forwards an existing message (text or media) from `source_room_id` to `target_room_id`,
+    /// re-encrypting or re-uploading media cleanly for the target room's encryption mode.
+    fn forward_message(
+        &self,
+        _source_room_id: &str,
+        _event_id: &str,
+        _target_room_id: &str,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    /// Queries Matrix `/_matrix/client/v3/publicRooms` on the local or federated server.
+    fn fetch_public_rooms(
+        &self,
+        _server: Option<String>,
+        _search_term: Option<String>,
+        _since: Option<String>,
+    ) -> impl Future<Output = Result<PublicRoomDirectoryPage, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    /// Exports E2EE room keys encrypted with `passphrase` in Matrix spec-compliant format.
+    fn export_room_keys(
+        &self,
+        _path: PathBuf,
+        _passphrase: SecretString,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    /// Imports E2EE room keys from a passphrase-encrypted Matrix key backup file.
+    /// Returns `(imported_count, total_count)`.
+    fn import_room_keys(
+        &self,
+        _path: PathBuf,
+        _passphrase: SecretString,
+    ) -> impl Future<Output = Result<(u64, u64), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
     }
 }
 

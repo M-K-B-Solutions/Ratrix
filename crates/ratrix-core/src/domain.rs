@@ -3828,6 +3828,264 @@ pub fn is_presence_api_disabled_error(
             && (upper.contains("DISABLED") || upper.contains("NOT ENABLED")))
 }
 
+// ---------------------------------------------------------------------------
+// M6: Message Forwarding, Public Room Directory & E2EE Room Key Export/Import
+// ---------------------------------------------------------------------------
+
+/// Default page size for Matrix `/_matrix/client/v3/publicRooms` queries.
+pub const DEFAULT_PUBLIC_ROOMS_LIMIT: u32 = 25;
+
+/// Hard maximum file size accepted for E2EE room key import files (`64 MiB`).
+pub const MAX_ROOM_KEY_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Tracks active and recent message-forwarding state for the Forward Message modal.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardMessageState {
+    pub busy: bool,
+    pub source_room_id: Option<String>,
+    pub event_id: Option<String>,
+    pub target_room_id: Option<String>,
+    pub last_succeeded_target_room_id: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// Sanitized plain + optional HTML payload ready to send when forwarding a text/notice/emote message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedTextPayload {
+    pub body: String,
+    pub formatted_html: Option<String>,
+}
+
+/// Strategy used when forwarding a media attachment between rooms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaForwardStrategy {
+    /// Decrypt/download original bytes and re-encrypt with a fresh key for the target E2EE room.
+    ReencryptForEncryptedTarget,
+    /// Decrypt/download original bytes and upload plaintext media for an unencrypted target room.
+    ReuploadPlaintextForUnencryptedTarget,
+}
+
+/// Classifies the media re-upload strategy for forwarding between source and target rooms.
+///
+/// We never reuse an existing `EncryptedFile` key across rooms and never leak a plaintext `mxc://`
+/// into an encrypted room: media is always downloaded/decrypted to RAM and re-uploaded cleanly for
+/// the target room's encryption mode.
+#[inline]
+pub const fn classify_media_forward_strategy(
+    _source_encrypted: bool,
+    target_encrypted: bool,
+) -> MediaForwardStrategy {
+    if target_encrypted {
+        MediaForwardStrategy::ReencryptForEncryptedTarget
+    } else {
+        MediaForwardStrategy::ReuploadPlaintextForUnencryptedTarget
+    }
+}
+
+/// Validates whether a timeline item is eligible for message forwarding.
+///
+/// Rejects unsent/failed messages, redacted events, unable-to-decrypt (UTD) placeholders,
+/// system notices, and empty text payloads.
+pub fn validate_forward_source_item(item: &TimelineEventItem) -> Result<(), String> {
+    if item.event_id.trim().is_empty() {
+        return Err("Cannot forward a message without a server event ID.".to_owned());
+    }
+    match &item.delivery {
+        DeliveryState::Sent => {}
+        DeliveryState::Sending { .. } => {
+            return Err("Cannot forward a message that is still sending.".to_owned());
+        }
+        DeliveryState::Failed { .. } => {
+            return Err("Cannot forward a message that failed to send.".to_owned());
+        }
+    }
+    match &item.payload {
+        TimelinePayload::Text { body, .. } => {
+            if body.trim().is_empty() {
+                Err("Cannot forward an empty message.".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+        TimelinePayload::Attachment(_) | TimelinePayload::Sticker(_) => Ok(()),
+        TimelinePayload::Redacted => Err("Cannot forward a deleted/redacted message.".to_owned()),
+        TimelinePayload::UnableToDecrypt { .. } => {
+            Err("Cannot forward a message that could not be decrypted.".to_owned())
+        }
+        TimelinePayload::SystemPinNotice { .. } | TimelinePayload::SystemCallNotice { .. } => {
+            Err("System notices cannot be forwarded.".to_owned())
+        }
+    }
+}
+
+/// Builds a sanitized forwarded text payload preserving both plain body and optional HTML formatting.
+pub fn build_forwarded_text_payload(
+    body: &str,
+    formatted_html: Option<&str>,
+) -> Result<ForwardedTextPayload, String> {
+    if body.trim().is_empty() {
+        return Err("Cannot forward an empty message.".to_owned());
+    }
+    let clean_html = formatted_html
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(ToOwned::to_owned);
+    Ok(ForwardedTextPayload {
+        body: body.to_owned(),
+        formatted_html: clean_html,
+    })
+}
+
+/// Single room or Space entry returned by Matrix `/_matrix/client/v3/publicRooms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicRoomEntry {
+    pub room_id: String,
+    pub name: String,
+    pub canonical_alias: Option<String>,
+    pub topic: Option<String>,
+    pub avatar_url: Option<String>,
+    pub num_joined_members: u64,
+    pub is_space: bool,
+    pub world_readable: bool,
+    pub guest_can_join: bool,
+    pub join_rule: Option<RoomJoinRuleMode>,
+    pub already_joined: bool,
+}
+
+/// One page of `/publicRooms` results returned by the backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicRoomDirectoryPage {
+    pub server: Option<String>,
+    pub search_term: Option<String>,
+    pub append: bool,
+    pub rooms: Vec<PublicRoomEntry>,
+    pub next_batch: Option<String>,
+    pub total_room_count_estimate: Option<u64>,
+}
+
+/// Cached UI state for the Public Room Directory browser.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicRoomDirectoryState {
+    pub server: Option<String>,
+    pub search_term: String,
+    pub rooms: Vec<PublicRoomEntry>,
+    pub next_batch: Option<String>,
+    pub total_room_count_estimate: Option<u64>,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub last_error: Option<String>,
+}
+
+/// Normalizes an optional federated server name for `/publicRooms` queries.
+///
+/// Empty/whitespace input maps to `Ok(None)` (query the local homeserver).
+/// Strips optional `https://` / `http://` scheme and trailing `/` before validating.
+pub fn normalize_public_rooms_server(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if stripped.is_empty() {
+        return Ok(None);
+    }
+    if stripped.chars().any(char::is_whitespace) || stripped.contains('/') || stripped.contains('@')
+    {
+        return Err(format!(
+            "Invalid server name `{trimmed}` (expected e.g. `matrix.org`)."
+        ));
+    }
+    Ok(Some(stripped.to_ascii_lowercase()))
+}
+
+/// Outcome of the most recent manual E2EE room key export or import operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoomKeyBackupOpResult {
+    Exported {
+        path: String,
+    },
+    Imported {
+        imported_count: u64,
+        total_count: u64,
+    },
+}
+
+/// UI state for Manual E2EE Room Key Backup (Export / Import) in Settings → Security.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomKeyBackupState {
+    pub busy: bool,
+    pub last_result: Option<RoomKeyBackupOpResult>,
+    pub last_error: Option<String>,
+}
+
+/// Validates a room key export request (non-empty path and non-empty passphrase).
+pub fn validate_room_key_export_request(
+    path: &std::path::Path,
+    passphrase: &SecretString,
+) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Choose a destination file before exporting room keys.".to_owned());
+    }
+    if passphrase.expose().trim().is_empty() {
+        return Err("Enter a non-empty passphrase to encrypt exported room keys.".to_owned());
+    }
+    Ok(())
+}
+
+/// Validates a room key import request (non-empty passphrase, readable file, and `<= 64 MiB` cap).
+pub fn validate_room_key_import_request(
+    path: &std::path::Path,
+    passphrase: &SecretString,
+) -> Result<u64, String> {
+    if path.as_os_str().is_empty() {
+        return Err("Choose a room key backup file to import.".to_owned());
+    }
+    if passphrase.expose().trim().is_empty() {
+        return Err("Enter the backup passphrase to decrypt room keys.".to_owned());
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("Cannot read key backup file `{}`: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Selected path `{}` is not a regular file.",
+            path.display()
+        ));
+    }
+    let len = meta.len();
+    if len == 0 {
+        return Err("Selected room key backup file is empty.".to_owned());
+    }
+    if len > MAX_ROOM_KEY_IMPORT_BYTES {
+        return Err(format!(
+            "Key backup file exceeds the 64 MiB safety limit ({:.1} MiB).",
+            len as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(len)
+}
+
+/// Enforces `0600` owner-only permissions on exported E2EE key files on Linux.
+#[cfg(target_os = "linux")]
+pub fn enforce_private_key_file_permissions(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let perms = std::fs::Permissions::from_mode(0o600);
+    std::fs::set_permissions(path, perms)
+        .map_err(|err| format!("Failed to set 0600 permissions on exported key file: {err}"))
+}
+
+/// No-op on Windows where NTFS inherits user-scoped ACLs on created files.
+#[cfg(target_os = "windows")]
+pub fn enforce_private_key_file_permissions(_path: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5969,5 +6227,191 @@ mod tests {
             map_matrix_peer_presence("offline", None),
             UserPresenceStatus::Offline
         );
+    }
+
+    fn sample_timeline_item(
+        payload: TimelinePayload,
+        delivery: DeliveryState,
+    ) -> TimelineEventItem {
+        TimelineEventItem {
+            event_id: "$ev1:matrix.org".to_owned(),
+            room_id: "!src:matrix.org".to_owned(),
+            sender: "@alice:matrix.org".to_owned(),
+            sender_display_name: Some("Alice".to_owned()),
+            timestamp_ms: 1_700_000_000_000,
+            formatted_time: "12:00".to_owned(),
+            payload,
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: true,
+            delivery,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        }
+    }
+
+    #[test]
+    fn forward_source_validation_and_payload_builders_enforce_safety() {
+        let text_ok = sample_timeline_item(
+            TimelinePayload::Text {
+                body: "hello world".to_owned(),
+                inline_emotes: BTreeMap::new(),
+            },
+            DeliveryState::Sent,
+        );
+        assert!(validate_forward_source_item(&text_ok).is_ok());
+
+        let attachment_ok = sample_timeline_item(
+            TimelinePayload::Attachment(AttachmentMeta {
+                filename: "report.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                size_bytes: Some(1024),
+                is_encrypted: true,
+                width: None,
+                height: None,
+            }),
+            DeliveryState::Sent,
+        );
+        assert!(validate_forward_source_item(&attachment_ok).is_ok());
+
+        // Reject redacted, UTD, empty, unsent, failed, and system notices.
+        assert!(validate_forward_source_item(&sample_timeline_item(
+            TimelinePayload::Redacted,
+            DeliveryState::Sent,
+        ))
+        .is_err());
+        assert!(validate_forward_source_item(&sample_timeline_item(
+            TimelinePayload::UnableToDecrypt {
+                session_id: Some("sess".to_owned()),
+            },
+            DeliveryState::Sent,
+        ))
+        .is_err());
+        assert!(validate_forward_source_item(&sample_timeline_item(
+            TimelinePayload::Text {
+                body: "   ".to_owned(),
+                inline_emotes: BTreeMap::new(),
+            },
+            DeliveryState::Sent,
+        ))
+        .is_err());
+        assert!(validate_forward_source_item(&sample_timeline_item(
+            TimelinePayload::Text {
+                body: "sending".to_owned(),
+                inline_emotes: BTreeMap::new(),
+            },
+            DeliveryState::Sending {
+                client_txn_id: "txn1".to_owned(),
+            },
+        ))
+        .is_err());
+        assert!(validate_forward_source_item(&sample_timeline_item(
+            TimelinePayload::Text {
+                body: "failed".to_owned(),
+                inline_emotes: BTreeMap::new(),
+            },
+            DeliveryState::Failed {
+                error: "timeout".to_owned(),
+            },
+        ))
+        .is_err());
+        assert!(validate_forward_source_item(&sample_timeline_item(
+            TimelinePayload::SystemPinNotice {
+                target_event_id: "$ev0:matrix.org".to_owned(),
+            },
+            DeliveryState::Sent,
+        ))
+        .is_err());
+
+        // Forwarded text payload preserves both plain and HTML cleanly and rejects blank.
+        let p = build_forwarded_text_payload("hello *world*", Some("hello <em>world</em>"))
+            .expect("valid text payload");
+        assert_eq!(p.body, "hello *world*");
+        assert_eq!(p.formatted_html.as_deref(), Some("hello <em>world</em>"));
+        assert!(build_forwarded_text_payload("   ", None).is_err());
+
+        // Media strategy always re-encrypts for encrypted targets and uploads fresh plaintext for unencrypted targets.
+        assert_eq!(
+            classify_media_forward_strategy(false, true),
+            MediaForwardStrategy::ReencryptForEncryptedTarget
+        );
+        assert_eq!(
+            classify_media_forward_strategy(true, true),
+            MediaForwardStrategy::ReencryptForEncryptedTarget
+        );
+        assert_eq!(
+            classify_media_forward_strategy(true, false),
+            MediaForwardStrategy::ReuploadPlaintextForUnencryptedTarget
+        );
+        assert_eq!(
+            classify_media_forward_strategy(false, false),
+            MediaForwardStrategy::ReuploadPlaintextForUnencryptedTarget
+        );
+    }
+
+    #[test]
+    fn public_rooms_server_normalization_handles_local_federated_and_invalid_inputs() {
+        assert_eq!(normalize_public_rooms_server(None).unwrap(), None);
+        assert_eq!(normalize_public_rooms_server(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_public_rooms_server(Some("  https://Matrix.Org/ ")).unwrap(),
+            Some("matrix.org".to_owned())
+        );
+        assert_eq!(
+            normalize_public_rooms_server(Some("http://localhost:8008/")).unwrap(),
+            Some("localhost:8008".to_owned())
+        );
+        assert!(normalize_public_rooms_server(Some("matrix.org/rooms")).is_err());
+        assert!(normalize_public_rooms_server(Some("bad server")).is_err());
+        assert!(normalize_public_rooms_server(Some("@user:matrix.org")).is_err());
+    }
+
+    #[test]
+    fn room_key_backup_validation_rejects_empty_passphrase_oversized_file_and_enforces_0600() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let export_file = dir.path().join("keys.txt");
+        let empty_pass = SecretString::new("   ");
+        let valid_pass = SecretString::new("correct-horse-battery-staple");
+
+        assert!(validate_room_key_export_request(&export_file, &empty_pass).is_err());
+        assert!(validate_room_key_export_request(std::path::Path::new(""), &valid_pass).is_err());
+        assert!(validate_room_key_export_request(&export_file, &valid_pass).is_ok());
+
+        // Missing file & empty file rejected for import.
+        assert!(validate_room_key_import_request(&export_file, &valid_pass).is_err());
+        std::fs::write(&export_file, b"").expect("write empty file");
+        assert!(validate_room_key_import_request(&export_file, &valid_pass).is_err());
+
+        // Non-empty file accepted with valid passphrase, rejected with empty passphrase.
+        std::fs::write(&export_file, b"encrypted-payload").expect("write small file");
+        assert!(validate_room_key_import_request(&export_file, &empty_pass).is_err());
+        assert_eq!(
+            validate_room_key_import_request(&export_file, &valid_pass).unwrap(),
+            17
+        );
+
+        // Oversized file (> 64 MiB) rejected without loading into RAM.
+        let oversized = dir.path().join("oversized.txt");
+        let f = std::fs::File::create(&oversized).expect("create oversized");
+        f.set_len(MAX_ROOM_KEY_IMPORT_BYTES + 1)
+            .expect("sparse oversized len");
+        let err = validate_room_key_import_request(&oversized, &valid_pass)
+            .expect_err("oversized file must be rejected");
+        assert!(err.contains("64 MiB"));
+
+        // Linux 0600 permission enforcement.
+        enforce_private_key_file_permissions(&export_file).expect("enforce permissions");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&export_file)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

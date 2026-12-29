@@ -3063,6 +3063,52 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::ExportRoomKeys { path, passphrase } => {
+                let display_path = path.display().to_string();
+                tracing::info!("Exporting E2EE room keys");
+                match backend.export_room_keys(path, passphrase).await {
+                    Ok(()) => {
+                        tracing::info!("E2EE room key export completed");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomKeysExported { path: display_path })
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "E2EE room key export failed");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomKeyBackupFailed {
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::ImportRoomKeys { path, passphrase } => {
+                tracing::info!("Importing E2EE room keys");
+                match backend.import_room_keys(path, passphrase).await {
+                    Ok((imported_count, total_count)) => {
+                        tracing::info!(
+                            imported_count,
+                            total_count,
+                            "E2EE room key import completed"
+                        );
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomKeysImported {
+                                imported_count,
+                                total_count,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "E2EE room key import failed");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomKeyBackupFailed {
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
             BackendEffect::BootstrapCrossSigning { password } => {
                 tracing::info!(has_password = password.is_some(), "Bootstrapping cross-signing");
                 match backend.bootstrap_cross_signing(password).await {
@@ -3337,6 +3383,60 @@ fn spawn_backend_effect<B: MatrixBackend>(
                             .send_async(BackendEvent::Error {
                                 scope: "unpin_message".to_owned(),
                                 message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::ForwardMessage {
+                source_room_id,
+                event_id,
+                target_room_id,
+            } => {
+                match backend
+                    .forward_message(&source_room_id, &event_id, &target_room_id)
+                    .await
+                {
+                    Ok(new_event_id) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::MessageForwarded {
+                                source_room_id,
+                                event_id,
+                                target_room_id,
+                                new_event_id,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::MessageForwardFailed {
+                                source_room_id,
+                                event_id,
+                                target_room_id,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::FetchPublicRooms {
+                server,
+                search_term,
+                since,
+            } => {
+                match backend
+                    .fetch_public_rooms(server, search_term, since)
+                    .await
+                {
+                    Ok(page) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::PublicRoomsLoaded(page))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::PublicRoomsFailed {
+                                error: err.to_string(),
                             })
                             .await;
                     }

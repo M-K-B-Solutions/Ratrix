@@ -23,6 +23,7 @@ use crate::{
     lightbox::render_lightbox_overlay,
     modals::{
         dm_modal::render_dm_modal,
+        forward_modal::render_forward_modal,
         gpu_setup_modal::render_gpu_setup_modal,
         pack_manager_modal::render_pack_manager_modal,
         quick_jump_modal::render_quick_jump_modal,
@@ -182,6 +183,7 @@ impl Render for RatrixShell {
             Some(ActiveModal::PackManager) => Some(render_pack_manager_modal(self, cx)),
             Some(ActiveModal::DualGpuSetup) => Some(render_gpu_setup_modal(self, cx)),
             Some(ActiveModal::RoomManager) => Some(render_room_modal(self, cx)),
+            Some(ActiveModal::ForwardMessage) => Some(render_forward_modal(self, cx)),
             Some(ActiveModal::DirectMessage) => Some(render_dm_modal(self, cx)),
             Some(ActiveModal::CreateSpace) => Some(render_create_space_modal(self, cx)),
             Some(ActiveModal::SpaceInvite) => Some(render_space_invite_modal(self, cx)),

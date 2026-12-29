@@ -1,6 +1,7 @@
 //! Sharp Neo-Brutalist modal overlays (Settings, Quick-Jump, Verification, Pack Manager, Dual-GPU Setup, Room Create/Join, Space Create/Join, Space Settings).
 
 pub mod dm_modal;
+pub mod forward_modal;
 pub mod gpu_setup_modal;
 pub mod pack_manager_modal;
 pub mod power_levels_editor;

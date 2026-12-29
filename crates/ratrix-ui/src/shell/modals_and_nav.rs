@@ -3149,13 +3149,20 @@ impl RatrixShell {
                 }
                 self.keybind_recorder.clear_all();
                 self.clear_sensitive_recovery_inputs(cx);
+                self.dispatch(CoreCommand::ClearRoomKeyBackupStatus);
                 self.account_settings_form.reset(cx);
             }
             Some(ActiveModal::CreateSpace) => {
                 self.create_space_form.reset(cx);
             }
             Some(ActiveModal::RoomManager) => {
+                self.public_rooms_debounce_gen = self.public_rooms_debounce_gen.wrapping_add(1);
                 self.room_modal_form.reset(cx);
+                self.dispatch(CoreCommand::ClearPublicRooms);
+            }
+            Some(ActiveModal::ForwardMessage) => {
+                self.forward_modal_form.reset(cx);
+                self.dispatch(CoreCommand::ClearForwardState);
             }
             Some(ActiveModal::DirectMessage) => {
                 self.dm_modal_form.reset(cx);
@@ -3493,6 +3500,201 @@ impl RatrixShell {
         self.dispatch(CoreCommand::RequestDeviceVerification {
             user_id: target_user,
             device_id: target_device,
+        });
+        cx.notify();
+    }
+
+    pub fn open_forward_modal(
+        &mut self,
+        target: crate::modals::forward_modal::ForwardMessageTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cleanup_modal_on_close(cx);
+        self.dispatch(CoreCommand::ClearForwardState);
+        self.forward_modal_form.open_for(target, cx);
+        self.active_modal = Some(ActiveModal::ForwardMessage);
+        self.forward_modal_form.focus_filter(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_explore_public_rooms_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.room_modal_form.tab = crate::modals::room_modal::RoomModalTab::Explore;
+        self.room_modal_form.validation_error = None;
+        self.room_modal_form.focus_active_tab(window, cx);
+        if self.state.public_rooms.rooms.is_empty() && !self.state.public_rooms.loading {
+            self.fetch_public_rooms_now(None, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn schedule_public_rooms_search(&mut self, cx: &mut Context<Self>) {
+        self.public_rooms_debounce_gen = self.public_rooms_debounce_gen.wrapping_add(1);
+        let gen = self.public_rooms_debounce_gen;
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(std::time::Duration::from_millis(
+                crate::modals::room_modal::PUBLIC_ROOMS_SEARCH_DEBOUNCE_MS,
+            ))
+            .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.public_rooms_debounce_gen != gen {
+                    return;
+                }
+                if shell.active_modal != Some(ActiveModal::RoomManager)
+                    || shell.room_modal_form.tab != crate::modals::room_modal::RoomModalTab::Explore
+                {
+                    return;
+                }
+                shell.fetch_public_rooms_now(None, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn fetch_public_rooms_now(&mut self, since: Option<String>, cx: &mut Context<Self>) {
+        self.public_rooms_debounce_gen = self.public_rooms_debounce_gen.wrapping_add(1);
+        let server_raw = self
+            .room_modal_form
+            .explore_server_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let search_raw = self
+            .room_modal_form
+            .explore_search_input
+            .read(cx)
+            .text()
+            .to_owned();
+        self.dispatch(crate::modals::room_modal::build_public_rooms_fetch_command(
+            &server_raw,
+            &search_raw,
+            since,
+        ));
+        cx.notify();
+    }
+
+    pub fn prompt_export_room_keys_path(&mut self, cx: &mut Context<Self>) {
+        let default_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let save_rx = cx.prompt_for_new_path(&default_dir, Some("ratrix-room-keys.txt"));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = save_rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.room_key_backup_form.export_path = Some(path);
+                    shell.room_key_backup_form.local_validation_error = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn prompt_import_room_keys_path(&mut self, cx: &mut Context<Self>) {
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Matrix Room Keys Backup".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = paths_rx.await {
+                if let Some(path) = paths.pop() {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.room_key_backup_form.import_path = Some(path);
+                        shell.room_key_backup_form.local_validation_error = None;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn submit_export_room_keys(&mut self, cx: &mut Context<Self>) {
+        if self.state.room_key_backup.busy {
+            return;
+        }
+        let path = self.room_key_backup_form.export_path.clone();
+        let passphrase = self
+            .room_key_backup_form
+            .export_passphrase_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let confirm = self
+            .room_key_backup_form
+            .export_confirm_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Err(err) = crate::modals::settings_modal::validate_export_key_form(
+            path.as_deref(),
+            &passphrase,
+            &confirm,
+        ) {
+            self.room_key_backup_form.local_validation_error = Some(err);
+            cx.notify();
+            return;
+        }
+        let Some(export_path) = path else {
+            return;
+        };
+        self.room_key_backup_form.local_validation_error = None;
+        self.room_key_backup_form
+            .export_passphrase_input
+            .update(cx, |inp, cx| {
+                inp.set_masked(true, cx);
+                inp.clear(cx);
+            });
+        self.room_key_backup_form
+            .export_confirm_input
+            .update(cx, |inp, cx| {
+                inp.set_masked(true, cx);
+                inp.clear(cx);
+            });
+        self.room_key_backup_form.export_revealed = false;
+        self.dispatch(CoreCommand::ExportRoomKeys {
+            path: export_path,
+            passphrase: SecretString::new(passphrase),
+        });
+        cx.notify();
+    }
+
+    pub fn submit_import_room_keys(&mut self, cx: &mut Context<Self>) {
+        if self.state.room_key_backup.busy {
+            return;
+        }
+        let path = self.room_key_backup_form.import_path.clone();
+        let passphrase = self
+            .room_key_backup_form
+            .import_passphrase_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Err(err) =
+            crate::modals::settings_modal::validate_import_key_form(path.as_deref(), &passphrase)
+        {
+            self.room_key_backup_form.local_validation_error = Some(err);
+            cx.notify();
+            return;
+        }
+        let Some(import_path) = path else {
+            return;
+        };
+        self.room_key_backup_form.local_validation_error = None;
+        self.room_key_backup_form
+            .import_passphrase_input
+            .update(cx, |inp, cx| {
+                inp.set_masked(true, cx);
+                inp.clear(cx);
+            });
+        self.room_key_backup_form.import_revealed = false;
+        self.dispatch(CoreCommand::ImportRoomKeys {
+            path: import_path,
+            passphrase: SecretString::new(passphrase),
         });
         cx.notify();
     }
