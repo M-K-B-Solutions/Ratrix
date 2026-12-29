@@ -29,7 +29,7 @@ use crate::{
     },
     timeline_state::{
         classify_row_date_divider_in_slice, classify_row_grouping_with_divider,
-        derive_monogram_initials, should_show_unread_divider_before,
+        derive_monogram_initials, should_show_unread_divider_before, LoadOlderControlState,
     },
     views::{
         call_stage::{
@@ -490,6 +490,12 @@ pub fn render_room_chat_pane(
         .room_timeline(&active_room_id)
         .map(|tl| (tl.has_more_back, tl.loading_back))
         .unwrap_or((false, false));
+    let load_older_control = LoadOlderControlState::from_room_state(
+        &active_room_id,
+        is_invited,
+        has_more_back,
+        loading_back,
+    );
 
     let reply_banner = state.active_reply_to_id.as_ref().map(|reply_id| {
         let found = state
@@ -1288,9 +1294,9 @@ pub fn render_room_chat_pane(
                             .child(sb_el),
                     )
                 })
-                // Optional backward pagination strip
+                // Compact sharp monochrome manual backward pagination control
                 .when(
-                    !active_room_id.is_empty() && (has_more_back || loading_back),
+                    load_older_control != LoadOlderControlState::Hidden,
                     |this| {
                         this.child(
                             div()
@@ -1301,28 +1307,29 @@ pub fn render_room_chat_pane(
                                 .border_color(mono_rgb(palette::BORDER_SUBTLE))
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                                        .child(if loading_back {
-                                            "Loading earlier messages..."
-                                        } else {
-                                            "Earlier history available"
-                                        }),
-                                )
-                                .when(!loading_back, |strip| {
-                                    strip.child(
-                                        mono_ghost_button("timeline-load-older-btn", "Load Older")
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                this.dispatch(CoreCommand::PaginateBack {
-                                                    room_id: room_id_for_paginate.clone(),
-                                                    limit: 50,
-                                                });
-                                            })),
+                                .justify_center()
+                                .child(match load_older_control {
+                                    LoadOlderControlState::Loading => mono_disabled_button(
+                                        "timeline-load-older-loading",
+                                        LoadOlderControlState::Loading
+                                            .label()
+                                            .unwrap_or("LOADING OLDER MESSAGES..."),
                                     )
+                                    .into_any_element(),
+                                    LoadOlderControlState::Ready => mono_ghost_button(
+                                        "timeline-load-older-btn",
+                                        LoadOlderControlState::Ready
+                                            .label()
+                                            .unwrap_or("[LOAD OLDER MESSAGES]"),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.dispatch(CoreCommand::PaginateBack {
+                                            room_id: room_id_for_paginate.clone(),
+                                            limit: 50,
+                                        });
+                                    }))
+                                    .into_any_element(),
+                                    LoadOlderControlState::Hidden => div().into_any_element(),
                                 }),
                         )
                     },

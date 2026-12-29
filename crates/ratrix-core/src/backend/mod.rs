@@ -672,6 +672,15 @@ pub trait MatrixBackend: Send + Sync + 'static {
         limit: u16,
     ) -> impl Future<Output = Result<PaginatedBatch, BackendError>> + Send;
 
+    fn paginate_back_anchored(
+        &self,
+        room_id: &str,
+        limit: u16,
+        _anchor: crate::pagination::BackfillAnchor,
+    ) -> impl Future<Output = Result<PaginatedBatch, BackendError>> + Send {
+        self.paginate_back(room_id, limit)
+    }
+
     fn send_message(
         &self,
         req: SendMessageRequest,

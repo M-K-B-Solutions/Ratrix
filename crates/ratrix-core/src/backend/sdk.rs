@@ -179,6 +179,11 @@ use crate::{
         oauth_state_matches, parse_http_callback_request, resolve_oauth_client_uri,
         CallbackOutcome, CallbackParseResult, MAX_CALLBACK_REQUEST_BYTES, OAUTH_CLIENT_NAME,
     },
+    pagination::{
+        compute_next_cursor, page_has_items_older_than_anchor, plan_backfill_start,
+        resolve_fallback_backfill_token, run_backfill_page_loop, BackfillAnchor, BackfillStartPlan,
+        BoundedBackPaginationCursors, RawBackfillPage, MAX_CONSECUTIVE_EMPTY_BACKFILL_PAGES,
+    },
     protocol::BackendEvent,
     session_envelope::{
         read_encrypted_session_file, PersistedAuthSession, PersistedSessionMeta,
@@ -818,6 +823,8 @@ struct SdkRuntimeMaps {
     observed_dm_peer_joined: HashMap<(String, String), Instant>,
     /// Per-room cooldown timestamps throttling silent `room.sync_members()` self-heal requests.
     dm_member_refresh_at: HashMap<String, Instant>,
+    /// Bounded per-room backward pagination cursors preserving `/messages` `end` tokens across pages.
+    room_back_pagination_cursors: BoundedBackPaginationCursors,
     /// Wakes the active sync loop to emit a throttled topology snapshot after live DM/member events.
     topology_notify: Arc<Notify>,
     watcher_aborts: Vec<AbortHandle>,
@@ -5718,6 +5725,16 @@ impl MatrixBackend for MatrixSdkBackend {
         room_id: &str,
         limit: u16,
     ) -> Result<PaginatedBatch, BackendError> {
+        self.paginate_back_anchored(room_id, limit, BackfillAnchor::default())
+            .await
+    }
+
+    async fn paginate_back_anchored(
+        &self,
+        room_id: &str,
+        limit: u16,
+        anchor: BackfillAnchor,
+    ) -> Result<PaginatedBatch, BackendError> {
         let room_id_owned = room_id.to_owned();
         self.with_client(|client, maps, evt_tx, _hs| async move {
             let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
@@ -5742,306 +5759,74 @@ impl MatrixBackend for MatrixSdkBackend {
                 }
             }
 
-            let mut opts = MessagesOptions::backward();
-            opts.limit = limit.into();
-            let resp = room
-                .messages(opts)
-                .await
-                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let cached_cursor = lock_maps(&maps)
+                .room_back_pagination_cursors
+                .get(&room_id_owned)
+                .cloned();
+            let start_plan = plan_backfill_start(cached_cursor.as_ref(), &anchor);
+            let (initial_from, strictly_before_anchor, used_cached_cursor) = match start_plan {
+                BackfillStartPlan::AlreadyExhausted => {
+                    return Ok(PaginatedBatch {
+                        items: Vec::new(),
+                        has_more_back: false,
+                    });
+                }
+                BackfillStartPlan::CachedCursor(tok) => (Some(tok), true, true),
+                BackfillStartPlan::ResolveFreshAnchor => {
+                    let resolved = resolve_room_backfill_token(&room, &anchor).await;
+                    (resolved.from_token, resolved.strictly_before_anchor, false)
+                }
+            };
 
-            let mut items: Vec<TimelineEventItem> = Vec::new();
-            let mut msc4075_notifications: Vec<ParsedCallNotification> = Vec::new();
-            let mut msc4310_declines: BTreeMap<String, ParsedCallDecline> = BTreeMap::new();
-            let mut member_name_cache: HashMap<OwnedUserId, Option<String>> = HashMap::new();
-            // `backward()` returns newest-first; reverse so prepended slice is chronological.
-            for tl_event in resp.chunk.into_iter().rev() {
-                let is_encrypted = tl_event.encryption_info().is_some();
-                match tl_event.raw().deserialize() {
-                    Ok(AnySyncTimelineEvent::MessageLike(
-                        AnySyncMessageLikeEvent::RoomMessage(SyncRoomMessageEvent::Original(orig)),
-                    )) => {
-                        if let Some(Relation::Replacement(repl)) = &orig.content.relates_to {
-                            if let Some((new_body, inline_emotes)) =
-                                extract_replacement_body(&repl.new_content.msgtype)
-                            {
-                                let target_id = repl.event_id.to_string();
-                                let edit_ts = u64::from(orig.origin_server_ts.0);
-                                let sender_str = orig.sender.to_string();
-                                if let Some(target_item) =
-                                    items.iter_mut().find(|it| it.event_id == target_id)
-                                {
-                                    if target_item.sender == sender_str
-                                        && !matches!(target_item.payload, TimelinePayload::Redacted)
-                                        && target_item
-                                            .latest_edit_ts_ms
-                                            .is_none_or(|prev| edit_ts >= prev)
-                                    {
-                                        target_item.payload = TimelinePayload::Text {
-                                            body: new_body,
-                                            inline_emotes,
-                                        };
-                                        target_item.is_edited = true;
-                                        target_item.latest_edit_ts_ms = Some(edit_ts);
-                                    }
-                                } else {
-                                    let _ = evt_tx
-                                        .send_async(BackendEvent::MessageEdited {
-                                            room_id: room_id_owned.clone(),
-                                            target_event_id: target_id,
-                                            edit_event_id: orig.event_id.to_string(),
-                                            sender: sender_str,
-                                            new_body,
-                                            inline_emotes,
-                                            edited_ts_ms: edit_ts,
-                                        })
-                                        .await;
-                                }
-                            }
-                        } else {
-                            let sender_display_name = resolve_member_display_name_cached(
-                                Some(&room),
-                                &orig.sender,
-                                &mut member_name_cache,
-                                &maps,
-                            )
-                            .await;
-                            let summary_item = serde_json::from_str::<serde_json::Value>(
-                                tl_event.raw().json().get(),
-                            )
-                            .ok()
-                            .and_then(|val| parse_call_summary_from_json(&val))
-                            .map(|summary| {
-                                build_call_notice_timeline_item(
-                                    orig.event_id.to_string(),
-                                    room_id_owned.clone(),
-                                    orig.sender.to_string(),
-                                    sender_display_name.clone(),
-                                    u64::from(orig.origin_server_ts.0),
-                                    summary.kind,
-                                    summary.caller_mxid,
-                                    sender_display_name.clone(),
-                                    summary.duration_secs,
-                                    None,
-                                )
-                            });
-                            if let Some(item) = summary_item.or_else(|| {
-                                convert_timeline_message(
-                                    &room_id_owned,
-                                    orig.event_id.as_str(),
-                                    orig.sender.as_str(),
-                                    sender_display_name,
-                                    u64::from(orig.origin_server_ts.0),
-                                    &orig.content,
-                                    is_encrypted,
-                                    &maps,
-                                )
-                            }) {
-                                items.push(item);
-                            }
-                        }
-                    }
-                    Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Sticker(
-                        SyncStickerEvent::Original(orig),
-                    ))) => {
-                        let sender_display_name = resolve_member_display_name_cached(
-                            Some(&room),
-                            &orig.sender,
-                            &mut member_name_cache,
-                            &maps,
-                        )
-                        .await;
-                        if let Some(item) = convert_sticker_message(
-                            &room_id_owned,
-                            orig.event_id.as_str(),
-                            orig.sender.as_str(),
-                            sender_display_name,
-                            u64::from(orig.origin_server_ts.0),
-                            &orig.content,
-                            is_encrypted,
-                        ) {
-                            items.push(item);
-                        }
-                    }
-                    Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Reaction(
-                        SyncReactionEvent::Original(orig),
-                    ))) => {
-                        let target_id = orig.content.relates_to.event_id.to_string();
-                        let key = orig.content.relates_to.key.clone();
-                        let sender = orig.sender.to_string();
-                        {
-                            let mut guard = lock_maps(&maps);
-                            guard.reaction_by_event_id.insert(
-                                (room_id_owned.clone(), orig.event_id.to_string()),
-                                (target_id.clone(), sender.clone(), key.clone()),
-                            );
-                            if client.user_id().is_some_and(|me| me == orig.sender) {
-                                guard.own_reactions.insert(
-                                    (room_id_owned.clone(), target_id.clone(), key.clone()),
-                                    orig.event_id.clone(),
-                                );
-                            }
-                        }
-                        if let Some(target_item) =
-                            items.iter_mut().find(|it| it.event_id == target_id)
-                        {
-                            upsert_reaction_group(&mut target_item.reactions, &key, &sender);
-                        } else {
-                            let _ = evt_tx
-                                .send_async(BackendEvent::ReactionUpserted {
-                                    room_id: room_id_owned.clone(),
-                                    target_event_id: target_id,
-                                    sender,
-                                    key,
-                                })
-                                .await;
-                        }
-                    }
-                    Ok(AnySyncTimelineEvent::MessageLike(
-                        AnySyncMessageLikeEvent::RoomRedaction(SyncRoomRedactionEvent::Original(
-                            orig,
-                        )),
-                    )) => {
-                        if let Some(redacted_id) = orig.content.redacts.or(orig.redacts) {
-                            let redacted_str = redacted_id.to_string();
-                            let removed_reaction = {
-                                let mut guard = lock_maps(&maps);
-                                let rx = guard
-                                    .reaction_by_event_id
-                                    .remove(&(room_id_owned.clone(), redacted_str.clone()));
-                                if let Some((ref target_id, ref sender, ref key)) = rx {
-                                    if client.user_id().is_some_and(|me| me.as_str() == sender) {
-                                        guard.own_reactions.remove(&(
-                                            room_id_owned.clone(),
-                                            target_id.clone(),
-                                            key.clone(),
-                                        ));
-                                    }
-                                }
-                                rx
-                            };
-                            if let Some((target_event_id, sender, key)) = removed_reaction {
-                                if let Some(target_item) =
-                                    items.iter_mut().find(|it| it.event_id == target_event_id)
-                                {
-                                    remove_reaction_from_groups(
-                                        &mut target_item.reactions,
-                                        &key,
-                                        &sender,
-                                    );
-                                } else {
-                                    let _ = evt_tx
-                                        .send_async(BackendEvent::ReactionRemoved {
-                                            room_id: room_id_owned.clone(),
-                                            target_event_id,
-                                            sender,
-                                            key,
-                                        })
-                                        .await;
-                                }
-                            } else if let Some(target_item) =
-                                items.iter_mut().find(|it| it.event_id == redacted_str)
-                            {
-                                target_item.payload = TimelinePayload::Redacted;
-                                target_item.reactions.clear();
-                            } else {
-                                let _ = evt_tx
-                                    .send_async(BackendEvent::EventRedacted {
-                                        room_id: room_id_owned.clone(),
-                                        target_event_id: redacted_str,
-                                    })
-                                    .await;
-                            }
-                        }
-                    }
-                    Ok(AnySyncTimelineEvent::MessageLike(
-                        AnySyncMessageLikeEvent::RoomEncrypted(_),
-                    )) => {
-                        let raw_enc = tl_event
-                            .raw()
-                            .clone()
-                            .cast_unchecked::<OriginalSyncRoomEncryptedEvent>();
-                        let sender_display_name = match extract_raw_encrypted_sender(&raw_enc)
-                            .and_then(|s| UserId::parse(&s).ok())
-                        {
-                            Some(uid) => {
-                                resolve_member_display_name_cached(
-                                    Some(&room),
-                                    &uid,
-                                    &mut member_name_cache,
-                                    &maps,
-                                )
-                                .await
-                            }
-                            None => None,
-                        };
-                        if let Some(item) =
-                            utd_from_raw(&room_id_owned, raw_enc, sender_display_name, &maps)
-                        {
-                            items.push(item);
-                        }
-                    }
-                    _ => {
-                        if let Ok(val) =
-                            serde_json::from_str::<serde_json::Value>(tl_event.raw().json().get())
-                        {
-                            if let Some(parsed) = parse_incoming_call_notification_json(&val) {
-                                msc4075_notifications.push(parsed);
-                            } else if let Some(decline) = parse_call_decline_json(&val) {
-                                msc4310_declines
-                                    .insert(decline.notification_event_id.clone(), decline);
-                            }
-                        }
-                    }
-                }
-            }
+            let loop_res = execute_sdk_backfill_loop(
+                &client,
+                &room,
+                &room_id_owned,
+                limit,
+                &anchor,
+                initial_from,
+                strictly_before_anchor,
+                &maps,
+                &evt_tx,
+            )
+            .await;
 
-            if !msc4075_notifications.is_empty() {
-                let mut resolved_names: HashMap<String, Option<String>> = HashMap::new();
-                for notif in &msc4075_notifications {
-                    if !resolved_names.contains_key(&notif.sender) {
-                        let name = match UserId::parse(&notif.sender) {
-                            Ok(uid) => {
-                                resolve_member_display_name_cached(
-                                    Some(&room),
-                                    &uid,
-                                    &mut member_name_cache,
-                                    &maps,
-                                )
-                                .await
-                            }
-                            Err(_) => None,
-                        };
-                        resolved_names.insert(notif.sender.clone(), name);
-                    }
+            let outcome = match loop_res {
+                Ok(out) => out,
+                Err(_err) if used_cached_cursor => {
+                    // Cached token may be stale/expired after a homeserver restart or sync reset;
+                    // drop the cached cursor and retry once from a freshly resolved anchor.
+                    lock_maps(&maps)
+                        .room_back_pagination_cursors
+                        .remove(&room_id_owned);
+                    let resolved = resolve_room_backfill_token(&room, &anchor).await;
+                    execute_sdk_backfill_loop(
+                        &client,
+                        &room,
+                        &room_id_owned,
+                        limit,
+                        &anchor,
+                        resolved.from_token,
+                        resolved.strictly_before_anchor,
+                        &maps,
+                        &evt_tx,
+                    )
+                    .await?
                 }
-                for decline in msc4310_declines.values() {
-                    if !resolved_names.contains_key(&decline.sender) {
-                        let name = match UserId::parse(&decline.sender) {
-                            Ok(uid) => {
-                                resolve_member_display_name_cached(
-                                    Some(&room),
-                                    &uid,
-                                    &mut member_name_cache,
-                                    &maps,
-                                )
-                                .await
-                            }
-                            Err(_) => None,
-                        };
-                        resolved_names.insert(decline.sender.clone(), name);
-                    }
-                }
-                let synthesized = synthesize_call_notices_from_history(
-                    &room_id_owned,
-                    &items,
-                    &msc4075_notifications,
-                    &msc4310_declines,
-                    current_unix_ms(),
-                    &resolved_names,
-                );
-                items.extend(synthesized);
-                items.sort_by_key(|it| it.timestamp_ms);
-            }
+                Err(err) => return Err(err),
+            };
+
+            let next_cursor = compute_next_cursor(
+                &anchor,
+                &outcome.items,
+                outcome.next_from_token,
+                outcome.has_more_back,
+            );
+            lock_maps(&maps)
+                .room_back_pagination_cursors
+                .insert(room_id_owned.clone(), next_cursor);
+
+            let items = outcome.items;
 
             let fully_read_eid = room
                 .account_data_static::<FullyReadEventContent>()
@@ -6080,7 +5865,7 @@ impl MatrixBackend for MatrixSdkBackend {
 
             Ok(PaginatedBatch {
                 items,
-                has_more_back: resp.end.is_some(),
+                has_more_back: outcome.has_more_back,
             })
         })
         .await
@@ -8008,6 +7793,377 @@ impl MatrixBackend for MatrixSdkBackend {
             }
         }
     }
+}
+
+async fn resolve_room_backfill_token(
+    room: &Room,
+    anchor: &BackfillAnchor,
+) -> crate::pagination::ResolvedBackfillToken {
+    let context_prev_batch = if let Some(ref oldest_eid_str) = anchor.oldest_event_id {
+        if let Ok(parsed_eid) = EventId::parse(oldest_eid_str) {
+            room.event_with_context(&parsed_eid, true, UInt::from(0u32), None)
+                .await
+                .ok()
+                .and_then(|ctx| ctx.prev_batch_token)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    resolve_fallback_backfill_token(anchor, context_prev_batch, room.last_prev_batch())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_sdk_backfill_loop(
+    client: &Client,
+    room: &Room,
+    room_id: &str,
+    limit: u16,
+    anchor: &BackfillAnchor,
+    initial_from: Option<String>,
+    strictly_before_anchor: bool,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) -> Result<crate::pagination::BackfillLoopOutcome<TimelineEventItem>, BackendError> {
+    let anchor_clone = anchor.clone();
+    run_backfill_page_loop(
+        initial_from,
+        MAX_CONSECUTIVE_EMPTY_BACKFILL_PAGES,
+        move |page_items| {
+            if strictly_before_anchor {
+                !page_items.is_empty()
+            } else {
+                page_has_items_older_than_anchor(page_items, &anchor_clone)
+            }
+        },
+        |from_token| {
+            let client = client.clone();
+            let room = room.clone();
+            let room_id_owned = room_id.to_owned();
+            let maps = Arc::clone(maps);
+            let evt_tx = evt_tx.clone();
+            async move {
+                let mut opts = MessagesOptions::backward();
+                opts.limit = limit.into();
+                opts.from = from_token;
+                let resp = room
+                    .messages(opts)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+                let raw_chunk_len = resp.chunk.len();
+                let end_token = resp.end;
+                let mut items: Vec<TimelineEventItem> = Vec::new();
+                let mut msc4075_notifications: Vec<ParsedCallNotification> = Vec::new();
+                let mut msc4310_declines: BTreeMap<String, ParsedCallDecline> = BTreeMap::new();
+                let mut member_name_cache: HashMap<OwnedUserId, Option<String>> = HashMap::new();
+
+                // `backward()` returns newest-first; reverse so prepended slice is chronological.
+                for tl_event in resp.chunk.into_iter().rev() {
+                    let is_encrypted = tl_event.encryption_info().is_some();
+                    match tl_event.raw().deserialize() {
+                        Ok(AnySyncTimelineEvent::MessageLike(
+                            AnySyncMessageLikeEvent::RoomMessage(SyncRoomMessageEvent::Original(
+                                orig,
+                            )),
+                        )) => {
+                            if let Some(Relation::Replacement(repl)) = &orig.content.relates_to {
+                                if let Some((new_body, inline_emotes)) =
+                                    extract_replacement_body(&repl.new_content.msgtype)
+                                {
+                                    let target_id = repl.event_id.to_string();
+                                    let edit_ts = u64::from(orig.origin_server_ts.0);
+                                    let sender_str = orig.sender.to_string();
+                                    if let Some(target_item) =
+                                        items.iter_mut().find(|it| it.event_id == target_id)
+                                    {
+                                        if target_item.sender == sender_str
+                                            && !matches!(
+                                                target_item.payload,
+                                                TimelinePayload::Redacted
+                                            )
+                                            && target_item
+                                                .latest_edit_ts_ms
+                                                .is_none_or(|prev| edit_ts >= prev)
+                                        {
+                                            target_item.payload = TimelinePayload::Text {
+                                                body: new_body,
+                                                inline_emotes,
+                                            };
+                                            target_item.is_edited = true;
+                                            target_item.latest_edit_ts_ms = Some(edit_ts);
+                                        }
+                                    } else {
+                                        let _ = evt_tx
+                                            .send_async(BackendEvent::MessageEdited {
+                                                room_id: room_id_owned.clone(),
+                                                target_event_id: target_id,
+                                                edit_event_id: orig.event_id.to_string(),
+                                                sender: sender_str,
+                                                new_body,
+                                                inline_emotes,
+                                                edited_ts_ms: edit_ts,
+                                            })
+                                            .await;
+                                    }
+                                }
+                            } else {
+                                let sender_display_name = resolve_member_display_name_cached(
+                                    Some(&room),
+                                    &orig.sender,
+                                    &mut member_name_cache,
+                                    &maps,
+                                )
+                                .await;
+                                let summary_item = serde_json::from_str::<serde_json::Value>(
+                                    tl_event.raw().json().get(),
+                                )
+                                .ok()
+                                .and_then(|val| parse_call_summary_from_json(&val))
+                                .map(|summary| {
+                                    build_call_notice_timeline_item(
+                                        orig.event_id.to_string(),
+                                        room_id_owned.clone(),
+                                        orig.sender.to_string(),
+                                        sender_display_name.clone(),
+                                        u64::from(orig.origin_server_ts.0),
+                                        summary.kind,
+                                        summary.caller_mxid,
+                                        sender_display_name.clone(),
+                                        summary.duration_secs,
+                                        None,
+                                    )
+                                });
+                                if let Some(item) = summary_item.or_else(|| {
+                                    convert_timeline_message(
+                                        &room_id_owned,
+                                        orig.event_id.as_str(),
+                                        orig.sender.as_str(),
+                                        sender_display_name,
+                                        u64::from(orig.origin_server_ts.0),
+                                        &orig.content,
+                                        is_encrypted,
+                                        &maps,
+                                    )
+                                }) {
+                                    items.push(item);
+                                }
+                            }
+                        }
+                        Ok(AnySyncTimelineEvent::MessageLike(
+                            AnySyncMessageLikeEvent::Sticker(SyncStickerEvent::Original(orig)),
+                        )) => {
+                            let sender_display_name = resolve_member_display_name_cached(
+                                Some(&room),
+                                &orig.sender,
+                                &mut member_name_cache,
+                                &maps,
+                            )
+                            .await;
+                            if let Some(item) = convert_sticker_message(
+                                &room_id_owned,
+                                orig.event_id.as_str(),
+                                orig.sender.as_str(),
+                                sender_display_name,
+                                u64::from(orig.origin_server_ts.0),
+                                &orig.content,
+                                is_encrypted,
+                            ) {
+                                items.push(item);
+                            }
+                        }
+                        Ok(AnySyncTimelineEvent::MessageLike(
+                            AnySyncMessageLikeEvent::Reaction(SyncReactionEvent::Original(orig)),
+                        )) => {
+                            let target_id = orig.content.relates_to.event_id.to_string();
+                            let key = orig.content.relates_to.key.clone();
+                            let sender = orig.sender.to_string();
+                            {
+                                let mut guard = lock_maps(&maps);
+                                guard.reaction_by_event_id.insert(
+                                    (room_id_owned.clone(), orig.event_id.to_string()),
+                                    (target_id.clone(), sender.clone(), key.clone()),
+                                );
+                                if client.user_id().is_some_and(|me| me == orig.sender) {
+                                    guard.own_reactions.insert(
+                                        (room_id_owned.clone(), target_id.clone(), key.clone()),
+                                        orig.event_id.clone(),
+                                    );
+                                }
+                            }
+                            if let Some(target_item) =
+                                items.iter_mut().find(|it| it.event_id == target_id)
+                            {
+                                upsert_reaction_group(&mut target_item.reactions, &key, &sender);
+                            } else {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::ReactionUpserted {
+                                        room_id: room_id_owned.clone(),
+                                        target_event_id: target_id,
+                                        sender,
+                                        key,
+                                    })
+                                    .await;
+                            }
+                        }
+                        Ok(AnySyncTimelineEvent::MessageLike(
+                            AnySyncMessageLikeEvent::RoomRedaction(
+                                SyncRoomRedactionEvent::Original(orig),
+                            ),
+                        )) => {
+                            if let Some(redacted_id) = orig.content.redacts.or(orig.redacts) {
+                                let redacted_str = redacted_id.to_string();
+                                let removed_reaction = {
+                                    let mut guard = lock_maps(&maps);
+                                    let rx = guard
+                                        .reaction_by_event_id
+                                        .remove(&(room_id_owned.clone(), redacted_str.clone()));
+                                    if let Some((ref target_id, ref sender, ref key)) = rx {
+                                        if client.user_id().is_some_and(|me| me.as_str() == sender)
+                                        {
+                                            guard.own_reactions.remove(&(
+                                                room_id_owned.clone(),
+                                                target_id.clone(),
+                                                key.clone(),
+                                            ));
+                                        }
+                                    }
+                                    rx
+                                };
+                                if let Some((target_event_id, sender, key)) = removed_reaction {
+                                    if let Some(target_item) =
+                                        items.iter_mut().find(|it| it.event_id == target_event_id)
+                                    {
+                                        remove_reaction_from_groups(
+                                            &mut target_item.reactions,
+                                            &key,
+                                            &sender,
+                                        );
+                                    } else {
+                                        let _ = evt_tx
+                                            .send_async(BackendEvent::ReactionRemoved {
+                                                room_id: room_id_owned.clone(),
+                                                target_event_id,
+                                                sender,
+                                                key,
+                                            })
+                                            .await;
+                                    }
+                                } else if let Some(target_item) =
+                                    items.iter_mut().find(|it| it.event_id == redacted_str)
+                                {
+                                    target_item.payload = TimelinePayload::Redacted;
+                                    target_item.reactions.clear();
+                                } else {
+                                    let _ = evt_tx
+                                        .send_async(BackendEvent::EventRedacted {
+                                            room_id: room_id_owned.clone(),
+                                            target_event_id: redacted_str,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        Ok(AnySyncTimelineEvent::MessageLike(
+                            AnySyncMessageLikeEvent::RoomEncrypted(_),
+                        )) => {
+                            let raw_enc = tl_event
+                                .raw()
+                                .clone()
+                                .cast_unchecked::<OriginalSyncRoomEncryptedEvent>();
+                            let sender_display_name = match extract_raw_encrypted_sender(&raw_enc)
+                                .and_then(|s| UserId::parse(&s).ok())
+                            {
+                                Some(uid) => {
+                                    resolve_member_display_name_cached(
+                                        Some(&room),
+                                        &uid,
+                                        &mut member_name_cache,
+                                        &maps,
+                                    )
+                                    .await
+                                }
+                                None => None,
+                            };
+                            if let Some(item) =
+                                utd_from_raw(&room_id_owned, raw_enc, sender_display_name, &maps)
+                            {
+                                items.push(item);
+                            }
+                        }
+                        _ => {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(
+                                tl_event.raw().json().get(),
+                            ) {
+                                if let Some(parsed) = parse_incoming_call_notification_json(&val) {
+                                    msc4075_notifications.push(parsed);
+                                } else if let Some(decline) = parse_call_decline_json(&val) {
+                                    msc4310_declines
+                                        .insert(decline.notification_event_id.clone(), decline);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !msc4075_notifications.is_empty() {
+                    let mut resolved_names: HashMap<String, Option<String>> = HashMap::new();
+                    for notif in &msc4075_notifications {
+                        if !resolved_names.contains_key(&notif.sender) {
+                            let name = match UserId::parse(&notif.sender) {
+                                Ok(uid) => {
+                                    resolve_member_display_name_cached(
+                                        Some(&room),
+                                        &uid,
+                                        &mut member_name_cache,
+                                        &maps,
+                                    )
+                                    .await
+                                }
+                                Err(_) => None,
+                            };
+                            resolved_names.insert(notif.sender.clone(), name);
+                        }
+                    }
+                    for decline in msc4310_declines.values() {
+                        if !resolved_names.contains_key(&decline.sender) {
+                            let name = match UserId::parse(&decline.sender) {
+                                Ok(uid) => {
+                                    resolve_member_display_name_cached(
+                                        Some(&room),
+                                        &uid,
+                                        &mut member_name_cache,
+                                        &maps,
+                                    )
+                                    .await
+                                }
+                                Err(_) => None,
+                            };
+                            resolved_names.insert(decline.sender.clone(), name);
+                        }
+                    }
+                    let synthesized = synthesize_call_notices_from_history(
+                        &room_id_owned,
+                        &items,
+                        &msc4075_notifications,
+                        &msc4310_declines,
+                        current_unix_ms(),
+                        &resolved_names,
+                    );
+                    items.extend(synthesized);
+                    items.sort_by_key(|it| it.timestamp_ms);
+                }
+
+                Ok(RawBackfillPage {
+                    raw_chunk_len,
+                    visible_items: items,
+                    end_token,
+                })
+            }
+        },
+    )
+    .await
 }
 
 async fn fetch_newest_room_event_id(room: &Room) -> Option<OwnedEventId> {
@@ -10900,6 +11056,7 @@ async fn emit_topology_snapshot(
                 let mut guard = lock_maps(maps);
                 guard.remove_pending_direct_room(&left_id);
                 guard.clear_dm_peer_proven_joined_for_room(&left_id);
+                guard.room_back_pagination_cursors.remove(&left_id);
             }
             continue;
         }

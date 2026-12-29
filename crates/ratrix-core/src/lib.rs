@@ -13,6 +13,7 @@ pub mod domain;
 pub mod image_pack;
 pub mod markdown;
 pub mod oauth_callback;
+pub mod pagination;
 pub mod people_search;
 pub mod protocol;
 pub mod session_envelope;
@@ -107,6 +108,13 @@ pub use oauth_callback::{
     oauth_state_matches, parse_http_callback_request, resolve_oauth_client_uri, CallbackOutcome,
     CallbackParseResult, DEFAULT_OAUTH_CLIENT_URI, MAX_CALLBACK_REQUEST_BYTES, OAUTH_CALLBACK_PATH,
     OAUTH_CLIENT_NAME,
+};
+pub use pagination::{
+    compute_next_cursor, extract_backfill_anchor, is_server_context_event_id,
+    page_has_items_older_than_anchor, plan_backfill_start, resolve_fallback_backfill_token,
+    run_backfill_page_loop, BackfillAnchor, BackfillLoopOutcome, BackfillStartPlan,
+    BoundedBackPaginationCursors, RawBackfillPage, ResolvedBackfillToken, RoomBackPaginationCursor,
+    MAX_CONSECUTIVE_EMPTY_BACKFILL_PAGES, MAX_ROOM_BACK_PAGINATION_CURSORS,
 };
 pub use people_search::{
     build_people_exclude_set, collect_local_known_people, is_fuzzy_subsequence,

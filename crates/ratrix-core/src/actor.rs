@@ -1062,6 +1062,39 @@ async fn publish_outcome<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::PaginateBack { room_id, limit } => {
+                let anchor = state
+                    .room_timeline(&room_id)
+                    .map(|tl| crate::pagination::extract_backfill_anchor(&tl.items))
+                    .unwrap_or_default();
+                let backend = Arc::clone(backend);
+                let evt_tx = backend_evt_tx.clone();
+                effect_tasks.spawn(async move {
+                    match backend
+                        .paginate_back_anchored(&room_id, limit, anchor)
+                        .await
+                    {
+                        Ok(batch) => {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::TimelineDiff {
+                                    room_id,
+                                    items: batch.items,
+                                    prepend_history: true,
+                                    has_more_back: Some(batch.has_more_back),
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::Error {
+                                    scope: "paginate_back".to_owned(),
+                                    message: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
             other => {
                 spawn_backend_effect(
                     effect_tasks,

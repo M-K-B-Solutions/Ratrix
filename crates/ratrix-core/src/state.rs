@@ -53,6 +53,9 @@ pub const REMOTE_TYPING_EXPIRY_TTL: Duration = Duration::from_secs(35);
 /// Maximum number of events retained in the active room's live timeline before
 /// trimming the oldest non-protected items from the front.
 pub const MAX_ACTIVE_TIMELINE_ITEMS: usize = 1000;
+/// Generous active-room retention cap when the user has explicitly paginated backward
+/// into older history so newly requested history pages are not immediately evicted.
+pub const MAX_ACTIVE_HISTORY_BROWSE_ITEMS: usize = 5_000;
 /// Number of recently visited inactive rooms whose trimmed timelines stay warm.
 pub const MAX_WARM_INACTIVE_TIMELINES: usize = 5;
 /// Number of newest items retained when trimming an inactive warm timeline.
@@ -555,6 +558,10 @@ pub struct AppState {
     /// Rooms whose cached timeline was evicted and must reload on next selection.
     #[serde(default, skip)]
     evicted_timeline_rooms: BTreeSet<String>,
+    /// Active rooms where the user explicitly paginated backward into older history,
+    /// allowing retention up to `MAX_ACTIVE_HISTORY_BROWSE_ITEMS` until room switch/eviction.
+    #[serde(default, skip)]
+    history_browse_rooms: BTreeSet<String>,
 }
 
 impl Default for AppState {
@@ -649,6 +656,7 @@ impl AppState {
             typing_updated_at: BTreeMap::new(),
             room_lru: Vec::new(),
             evicted_timeline_rooms: BTreeSet::new(),
+            history_browse_rooms: BTreeSet::new(),
         }
     }
 
@@ -905,6 +913,7 @@ impl AppState {
             typing_updated_at: BTreeMap::new(),
             room_lru: vec!["room-general".to_owned()],
             evicted_timeline_rooms: BTreeSet::new(),
+            history_browse_rooms: BTreeSet::new(),
         }
     }
 
@@ -3974,6 +3983,9 @@ impl AppState {
                     return ReduceOutcome::noop();
                 }
                 tl.loading_back = true;
+                if self.active_room_id == room_id {
+                    self.history_browse_rooms.insert(room_id.clone());
+                }
                 self.timeline_loading_room_id = Some(room_id.clone());
                 if self.active_room_id == room_id {
                     self.loading_toast_dismissed = false;
@@ -5667,6 +5679,7 @@ impl AppState {
                 Arc::make_mut(&mut self.timelines).clear();
                 self.room_lru.clear();
                 self.evicted_timeline_rooms.clear();
+                self.history_browse_rooms.clear();
                 Arc::make_mut(&mut self.room_image_packs).clear();
                 Arc::make_mut(&mut self.account_image_packs).clear();
                 self.account_pack_rooms.clear();
@@ -5795,6 +5808,7 @@ impl AppState {
                 self.room_notification_modes.clear();
                 self.room_lru.clear();
                 self.evicted_timeline_rooms.clear();
+                self.history_browse_rooms.clear();
                 // Preserve persisted `room_drafts` when login/restore fails so drafts on disk are never wiped.
                 self.account_profile = None;
                 self.account_avatar_last_error = None;
@@ -8366,6 +8380,19 @@ impl AppState {
                         tl.loading_back = false;
                     }
                 }
+                if scope == "paginate_back" {
+                    let stuck_rooms: Vec<String> = self
+                        .timelines
+                        .iter()
+                        .filter(|(_, tl)| tl.loading_back)
+                        .map(|(rid, _)| rid.clone())
+                        .collect();
+                    for rid in stuck_rooms {
+                        if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &rid) {
+                            tl.loading_back = false;
+                        }
+                    }
+                }
                 self.reconcile_loading_toast();
                 if scope != "recovery" {
                     self.last_error = Some(formatted.clone());
@@ -8439,6 +8466,7 @@ impl AppState {
                 if room_id == active_room_id {
                     continue;
                 }
+                self.history_browse_rooms.remove(&room_id);
                 if warm_rooms.contains(&room_id) {
                     if let Some(tl_arc) = map.get_mut(&room_id) {
                         let tl = Arc::make_mut(tl_arc);
@@ -8486,11 +8514,23 @@ impl AppState {
         if self.evicted_timeline_rooms.remove(new_room_id) {
             let tl = Self::timeline_or_default_mut_in(&mut self.timelines, new_room_id);
             tl.loading_back = true;
+            tl.has_more_back = true;
             self.timeline_loading_room_id = Some(new_room_id.to_owned());
             effects.push(BackendEffect::PaginateBack {
                 room_id: new_room_id.to_owned(),
                 limit: EVICTED_TIMELINE_RELOAD_LIMIT,
             });
+        } else if !self.timelines.contains_key(new_room_id)
+            && self
+                .rooms
+                .iter()
+                .any(|r| r.id == new_room_id && !r.is_invited)
+        {
+            // Newly selected joined room with no hydrated timeline yet (e.g. older DM whose
+            // initial Sliding Sync window had zero visible messages): keep backward history
+            // reachable until `/messages` confirms terminal start-of-room.
+            let tl = Self::timeline_or_default_mut_in(&mut self.timelines, new_room_id);
+            tl.has_more_back = true;
         }
         if prev_room_id != new_room_id {
             self.enforce_inactive_timeline_bounds();
@@ -8593,6 +8633,19 @@ impl AppState {
         }
         if incoming.reactions.is_empty() && !existing.reactions.is_empty() {
             incoming.reactions = existing.reactions.clone();
+        }
+        // Never downgrade an already-decrypted or redacted item to UTD/unredacted during fallback overlap.
+        if matches!(existing.payload, TimelinePayload::Redacted)
+            && !matches!(incoming.payload, TimelinePayload::Redacted)
+        {
+            incoming.payload = TimelinePayload::Redacted;
+            incoming.reactions.clear();
+        } else if !matches!(existing.payload, TimelinePayload::UnableToDecrypt { .. })
+            && matches!(incoming.payload, TimelinePayload::UnableToDecrypt { .. })
+        {
+            incoming.payload = existing.payload.clone();
+            incoming.is_edited = existing.is_edited;
+            incoming.latest_edit_ts_ms = existing.latest_edit_ts_ms;
         }
         if existing.is_edited
             && existing.sender == incoming.sender
@@ -8844,6 +8897,15 @@ impl AppState {
                 })?
             });
         let is_active_room = self.active_room_id == room_id;
+        let is_new_timeline = !self.timelines.contains_key(room_id);
+        if prepend_history && is_active_room && !incoming.is_empty() {
+            self.history_browse_rooms.insert(room_id.to_owned());
+        }
+        let active_cap = if self.history_browse_rooms.contains(room_id) {
+            MAX_ACTIVE_HISTORY_BROWSE_ITEMS
+        } else {
+            MAX_ACTIVE_TIMELINE_ITEMS
+        };
         let tl = Self::timeline_or_default_mut_in(&mut self.timelines, room_id);
         let mut changed = false;
 
@@ -8859,7 +8921,7 @@ impl AppState {
                 }
             }
 
-            let mut prepended = Vec::new();
+            let mut prepended: Vec<TimelineEventItem> = Vec::new();
             for mut item in incoming {
                 Self::apply_pending_edit_if_any(&mut item, &mut tl.pending_edits);
                 if let Some(existing) = tl.items.iter_mut().find(|e| e.event_id == item.event_id) {
@@ -8867,6 +8929,12 @@ impl AppState {
                     if *existing != merged {
                         *existing = merged;
                         changed = true;
+                    }
+                } else if let Some(dup) = prepended.iter_mut().find(|e| e.event_id == item.event_id)
+                {
+                    let merged = Self::merge_timeline_item(dup, item);
+                    if *dup != merged {
+                        *dup = merged;
                     }
                 } else {
                     prepended.push(item);
@@ -8876,6 +8944,7 @@ impl AppState {
             if !prepended.is_empty() {
                 prepended.append(&mut tl.items);
                 tl.items = prepended;
+                Self::ensure_chronological_timeline_order(&mut tl.items);
             }
         } else {
             if let Some(more) = has_more_back {
@@ -8883,6 +8952,11 @@ impl AppState {
                     tl.has_more_back = more;
                     changed = true;
                 }
+            } else if is_new_timeline && !tl.has_more_back {
+                // First live/Sliding-Sync hydration for a room without an explicit pagination
+                // bound: keep backward history reachable until `/messages` confirms start-of-room.
+                tl.has_more_back = true;
+                changed = true;
             }
             for mut item in incoming {
                 Self::apply_pending_edit_if_any(&mut item, &mut tl.pending_edits);
@@ -8897,11 +8971,11 @@ impl AppState {
                     changed = true;
                 }
             }
-            if is_active_room && tl.items.len() > MAX_ACTIVE_TIMELINE_ITEMS {
+            if is_active_room && tl.items.len() > active_cap {
                 let pending_ids: BTreeSet<&str> =
                     tl.pending_edits.keys().map(String::as_str).collect();
                 let before = tl.items.len();
-                let mut to_drop = before - MAX_ACTIVE_TIMELINE_ITEMS;
+                let mut to_drop = before - active_cap;
                 let mut dropped = 0usize;
                 let mut kept = Vec::with_capacity(before);
                 for item in tl.items.drain(..) {
@@ -8927,6 +9001,30 @@ impl AppState {
             Self::rebuild_room_relations(&mut tl.items);
         }
         changed
+    }
+
+    /// Ensures delivered timeline items remain in strict non-decreasing chronological order
+    /// across prepended history batches while keeping optimistic (`Sending`/`Failed`) items at
+    /// the tail in their original relative order.
+    fn ensure_chronological_timeline_order(items: &mut [TimelineEventItem]) {
+        let mut prev_key: Option<(bool, u64)> = None;
+        let mut needs_sort = false;
+        for item in items.iter() {
+            let key = (Self::timeline_item_is_optimistic(item), item.timestamp_ms);
+            if let Some(prev) = prev_key {
+                if key < prev {
+                    needs_sort = true;
+                    break;
+                }
+            }
+            prev_key = Some(key);
+        }
+        if needs_sort {
+            items.sort_by_key(|item| {
+                let is_opt = Self::timeline_item_is_optimistic(item);
+                (is_opt, if is_opt { 0 } else { item.timestamp_ms })
+            });
+        }
     }
 
     fn backfill_sender_display_names(
@@ -16184,6 +16282,164 @@ mod tests {
             .iter()
             .any(|i| i.event_id == format!("$e{}", cap + 24)));
         assert!(!tl.items.iter().any(|i| i.event_id == "$e0"));
+    }
+
+    #[test]
+    fn multi_page_backward_pagination_retains_history_above_live_cap_while_room_switch_evicts() {
+        let mut state = timeline_state_for_test(&["!dm:matrix.org", "!other:matrix.org"]);
+        state.reduce_command(CoreCommand::SelectRoom("!dm:matrix.org".to_owned()));
+
+        // Newly selected joined DM with 0 hydrated items starts with `has_more_back = true`.
+        assert!(state
+            .room_timeline("!dm:matrix.org")
+            .is_some_and(|tl| tl.has_more_back && !tl.loading_back));
+
+        // Initial Sliding Sync window arrives with `has_more_back: None` (15 recent messages).
+        let cap = crate::state::MAX_ACTIVE_TIMELINE_ITEMS;
+        let initial_start = cap + 185;
+        let initial_items: Vec<TimelineEventItem> = (initial_start..initial_start + 15)
+            .map(|i| seed_event("!dm:matrix.org", i, DeliveryState::Sent))
+            .collect();
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:matrix.org".to_owned(),
+            items: initial_items,
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(state.room_timeline("!dm:matrix.org").unwrap().has_more_back);
+
+        // User paginates backward in multiple pages totaling > MAX_ACTIVE_TIMELINE_ITEMS (1200 items).
+        let mut cursor = initial_start;
+        while cursor > 0 {
+            let next_start = cursor.saturating_sub(200);
+            state.reduce_command(CoreCommand::PaginateBack {
+                room_id: "!dm:matrix.org".to_owned(),
+                limit: 200,
+            });
+            let mut page: Vec<TimelineEventItem> = (next_start..cursor)
+                .map(|i| seed_event("!dm:matrix.org", i, DeliveryState::Sent))
+                .collect();
+            // Inject an overlapping duplicate event from the previous page to verify deduplication.
+            page.push(seed_event("!dm:matrix.org", cursor, DeliveryState::Sent));
+            state.reduce_backend_event(BackendEvent::TimelineDiff {
+                room_id: "!dm:matrix.org".to_owned(),
+                items: page,
+                prepend_history: true,
+                has_more_back: Some(next_start > 0),
+            });
+            cursor = next_start;
+        }
+
+        // Terminal start-of-room sets `has_more_back = false`, and ALL 1200 items are retained
+        // in strict chronological order without eviction under `MAX_ACTIVE_TIMELINE_ITEMS`.
+        let tl = state.room_timeline("!dm:matrix.org").expect("dm timeline");
+        assert!(!tl.has_more_back);
+        assert!(!tl.loading_back);
+        assert_eq!(tl.items.len(), initial_start + 15);
+        assert_eq!(tl.items.first().unwrap().event_id, "$e0");
+        assert_eq!(
+            tl.items.last().unwrap().event_id,
+            format!("$e{}", initial_start + 14)
+        );
+        assert!(tl
+            .items
+            .windows(2)
+            .all(|w| w[0].timestamp_ms <= w[1].timestamp_ms));
+
+        // Incoming live message while actively browsing history MUST NOT evict the older messages.
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:matrix.org".to_owned(),
+            items: vec![seed_event(
+                "!dm:matrix.org",
+                initial_start + 15,
+                DeliveryState::Sent,
+            )],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        let tl_after_live = state.room_timeline("!dm:matrix.org").expect("dm timeline");
+        assert_eq!(tl_after_live.items.len(), initial_start + 16);
+        assert_eq!(tl_after_live.items.first().unwrap().event_id, "$e0");
+
+        // Switching to another room immediately trims the now-inactive DM back to INACTIVE_TIMELINE_KEEP_ITEMS
+        // and restores `has_more_back = true` so RAM stays tight.
+        state.reduce_command(CoreCommand::SelectRoom("!other:matrix.org".to_owned()));
+        let tl_trimmed = state
+            .room_timeline("!dm:matrix.org")
+            .expect("warm trimmed dm");
+        assert_eq!(
+            tl_trimmed.items.len(),
+            crate::state::INACTIVE_TIMELINE_KEEP_ITEMS
+        );
+        assert!(tl_trimmed.has_more_back);
+    }
+
+    #[test]
+    fn prepend_dedup_chronological_order_and_utd_protection() {
+        let mut state = timeline_state_for_test(&["!dm:matrix.org"]);
+        state.reduce_command(CoreCommand::SelectRoom("!dm:matrix.org".to_owned()));
+
+        // Existing decrypted message $e20 + optimistic sending message at tail.
+        let mut decrypted_e20 = seed_event("!dm:matrix.org", 20, DeliveryState::Sent);
+        decrypted_e20.timestamp_ms = 20_000;
+        let mut optimistic = seed_event(
+            "!dm:matrix.org",
+            999,
+            DeliveryState::Sending {
+                client_txn_id: "txn-1".to_owned(),
+            },
+        );
+        optimistic.event_id = "local-txn-1".to_owned();
+        optimistic.timestamp_ms = 0;
+
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:matrix.org".to_owned(),
+            items: vec![decrypted_e20, optimistic],
+            prepend_history: false,
+            has_more_back: None,
+        });
+
+        // Prepend batch containing an older message, an out-of-order timestamp, a duplicate within
+        // the batch, and a UTD duplicate of already-decrypted $e20.
+        let mut e10 = seed_event("!dm:matrix.org", 10, DeliveryState::Sent);
+        e10.timestamp_ms = 10_000;
+        let mut e15 = seed_event("!dm:matrix.org", 15, DeliveryState::Sent);
+        e15.timestamp_ms = 15_000;
+        let mut utd_dup_e20 = seed_event("!dm:matrix.org", 20, DeliveryState::Sent);
+        utd_dup_e20.timestamp_ms = 20_000;
+        utd_dup_e20.payload = TimelinePayload::UnableToDecrypt {
+            session_id: Some("sess-1".to_owned()),
+        };
+
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:matrix.org".to_owned(),
+            items: vec![e15.clone(), e10, e15, utd_dup_e20],
+            prepend_history: true,
+            has_more_back: Some(true),
+        });
+
+        let tl = state.room_timeline("!dm:matrix.org").expect("timeline");
+        let ids: Vec<&str> = tl.items.iter().map(|i| i.event_id.as_str()).collect();
+        assert_eq!(ids, vec!["$e10", "$e15", "$e20", "local-txn-1"]);
+        // Already-decrypted $e20 was NOT downgraded to UTD.
+        assert!(matches!(tl.items[2].payload, TimelinePayload::Text { .. }));
+    }
+
+    #[test]
+    fn paginate_back_error_clears_loading_back_even_after_room_switch() {
+        let mut state = timeline_state_for_test(&["!r1:hs", "!r2:hs"]);
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+        state.reduce_command(CoreCommand::PaginateBack {
+            room_id: "!r1:hs".to_owned(),
+            limit: 50,
+        });
+        assert!(state.room_timeline("!r1:hs").unwrap().loading_back);
+        state.reduce_command(CoreCommand::SelectRoom("!r2:hs".to_owned()));
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "paginate_back".to_owned(),
+            message: "network timeout".to_owned(),
+        });
+        assert!(!state.room_timeline("!r1:hs").unwrap().loading_back);
     }
 
     #[test]

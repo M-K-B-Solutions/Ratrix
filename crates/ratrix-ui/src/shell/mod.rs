@@ -97,7 +97,8 @@ use crate::{
     timeline_state::{
         compute_row_date_dividers, compute_row_groupings_with_dividers,
         compute_row_groupings_with_dividers_and_unread, format_read_receipts_summary,
-        should_show_unread_divider_before, TimelineRowFingerprint,
+        should_show_unread_divider_before, should_trigger_scroll_top_paginate,
+        TimelineRowFingerprint,
     },
     typing_idle::TypingIdleTimer,
     views::{
@@ -163,6 +164,7 @@ struct TimelineSyncState {
     last_seen_verification_flow_id: Option<String>,
     auto_read_generation: u64,
     auto_read_last_dispatched: Option<(String, String)>,
+    initial_short_backfill_rooms: HashSet<String>,
 }
 
 struct ToastAndUpdateState {
@@ -466,12 +468,16 @@ impl RatrixShell {
                 } else if !was_scrolled {
                     shell.cancel_auto_mark_room_read();
                 }
-                if event.is_scrolled && event.visible_range.start == 0 {
-                    let room_id = shell.state.active_room_id.clone();
-                    if let Some(tl) = shell.state.room_timeline(&room_id) {
-                        if tl.has_more_back && !tl.loading_back {
-                            shell.dispatch(CoreCommand::PaginateBack { room_id, limit: 50 });
-                        }
+                let room_id = shell.state.active_room_id.clone();
+                if let Some(tl) = shell.state.room_timeline(&room_id) {
+                    if should_trigger_scroll_top_paginate(
+                        tl.has_more_back,
+                        tl.loading_back,
+                        event.is_scrolled,
+                        &event.visible_range,
+                        event.count,
+                    ) {
+                        shell.dispatch(CoreCommand::PaginateBack { room_id, limit: 50 });
                     }
                 }
                 if was_scrolled != shell.main_timeline_scrolled_up {
@@ -1452,6 +1458,7 @@ impl RatrixShell {
                 last_seen_verification_flow_id,
                 auto_read_generation: 0,
                 auto_read_last_dispatched: None,
+                initial_short_backfill_rooms: HashSet::new(),
             },
             toasts_and_updates: ToastAndUpdateState {
                 error_toast: ErrorToastState::default(),

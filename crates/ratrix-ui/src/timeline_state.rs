@@ -16,6 +16,15 @@ use ratrix_core::{
 /// Consecutive messages from the same sender within 5 minutes share a sender header.
 pub const MESSAGE_GROUP_WINDOW_MS: u64 = 5 * 60 * 1_000;
 
+/// Top visible-row index threshold that dispatches backward pagination during scrolling so
+/// scroll-top momentum prefetches seamlessly without dead-stopping.
+pub const SCROLL_TOP_PAGINATE_THRESHOLD: usize = 2;
+
+/// Rendered main-timeline item threshold below which opening a joined room with
+/// `has_more_back == true` automatically triggers one initial backfill page (covering short
+/// Sliding Sync `timeline_limit(15)` windows that have no scrollbar overflow yet).
+pub const SHORT_TIMELINE_AUTO_BACKFILL_THRESHOLD: usize = 20;
+
 const SECS_PER_DAY: i64 = 86_400;
 const MONTH_ABBREVS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -829,6 +838,88 @@ pub fn reconcile_timeline_scroll_anchor(
     }
 }
 
+/// Pure decision for whether a `ListScrollEvent` should dispatch backward pagination.
+///
+/// Re-arms automatically whenever `loading_back` returns to `false` while `has_more_back == true`,
+/// and covers both overflowing lists scrolled near index `0` (`visible_range.start <= 2`) and
+/// short timelines that fit completely inside the viewport (`!is_scrolled`, `0..total_count`).
+pub fn should_trigger_scroll_top_paginate(
+    has_more_back: bool,
+    loading_back: bool,
+    is_scrolled: bool,
+    visible_range: &Range<usize>,
+    total_count: usize,
+) -> bool {
+    if !has_more_back || loading_back {
+        return false;
+    }
+    if is_scrolled {
+        return visible_range.start <= SCROLL_TOP_PAGINATE_THRESHOLD;
+    }
+    total_count > 0 && visible_range.start == 0 && visible_range.end >= total_count
+}
+
+/// Pure decision for whether viewing a joined room with a short initial timeline (fewer items
+/// than viewport height, no scrollbar overflow yet) should dispatch a one-shot initial backfill.
+pub fn should_auto_backfill_short_timeline(
+    room_id: &str,
+    is_invited: bool,
+    has_more_back: bool,
+    loading_back: bool,
+    rendered_item_count: usize,
+    already_auto_backfilled: bool,
+) -> bool {
+    !room_id.trim().is_empty()
+        && !is_invited
+        && has_more_back
+        && !loading_back
+        && !already_auto_backfilled
+        && rendered_item_count < SHORT_TIMELINE_AUTO_BACKFILL_THRESHOLD
+}
+
+/// Visual & interactive state for the top-of-timeline manual backward pagination fallback control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadOlderControlState {
+    /// Hidden (no active room, unjoined invite, or terminal start-of-room reached).
+    Hidden,
+    /// Ready to manually trigger backward pagination (`[LOAD OLDER MESSAGES]`).
+    Ready,
+    /// Backward pagination request currently in flight (`LOADING OLDER MESSAGES...`).
+    Loading,
+}
+
+impl LoadOlderControlState {
+    pub fn from_room_state(
+        active_room_id: &str,
+        is_invited: bool,
+        has_more_back: bool,
+        loading_back: bool,
+    ) -> Self {
+        if active_room_id.trim().is_empty() || is_invited {
+            return Self::Hidden;
+        }
+        if loading_back {
+            Self::Loading
+        } else if has_more_back {
+            Self::Ready
+        } else {
+            Self::Hidden
+        }
+    }
+
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Hidden => None,
+            Self::Ready => Some("[LOAD OLDER MESSAGES]"),
+            Self::Loading => Some("LOADING OLDER MESSAGES..."),
+        }
+    }
+
+    pub const fn is_clickable(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
 /// Resolves the `ListState` item index of `target_event_id` in the rendered timeline slice.
 pub fn resolve_timeline_jump_target_index(
     items: &[&TimelineEventItem],
@@ -1619,5 +1710,186 @@ mod tests {
             Some("@me:hs"),
         );
         assert_eq!(res_remote.unread_while_scrolled, 1);
+    }
+
+    #[test]
+    fn scroll_anchor_preserves_visual_position_across_multi_page_backward_prepends() {
+        // Initial loaded slice: [$e5, $e6]
+        let page0 = vec![fp("$e5", "five"), fp("$e6", "six")];
+        // Prepend page 1: [$e3, $e4, $e5, $e6] while user is scrolled up reading history
+        let page1 = vec![
+            fp("$e3", "three"),
+            fp("$e4", "four"),
+            fp("$e5", "five"),
+            fp("$e6", "six"),
+        ];
+        let ops1 = compute_timeline_sync_ops("!dm:matrix.org", "!dm:matrix.org", &page0, &page1);
+        assert_eq!(
+            ops1,
+            vec![TimelineSyncOp::Splice {
+                range: 0..0,
+                new_count: 2
+            }]
+        );
+        let anchor1 = super::reconcile_timeline_scroll_anchor(
+            false,
+            true,
+            3,
+            &page0,
+            &page1,
+            false,
+            false,
+            Some("@me:matrix.org"),
+        );
+        assert_eq!(
+            anchor1.action,
+            super::TimelineScrollAnchorAction::PreservePosition
+        );
+        assert!(anchor1.scrolled_up);
+        assert_eq!(anchor1.unread_while_scrolled, 3);
+
+        // Prepend page 2 while on a short initial timeline (was_scrolled_up == false):
+        // tail did not change -> PreservePosition without jumping.
+        let page2 = vec![
+            fp("$e1", "one"),
+            fp("$e2", "two"),
+            fp("$e3", "three"),
+            fp("$e4", "four"),
+            fp("$e5", "five"),
+            fp("$e6", "six"),
+        ];
+        let anchor2 = super::reconcile_timeline_scroll_anchor(
+            false,
+            false,
+            0,
+            &page1,
+            &page2,
+            false,
+            false,
+            Some("@me:matrix.org"),
+        );
+        assert_eq!(
+            anchor2.action,
+            super::TimelineScrollAnchorAction::PreservePosition
+        );
+        assert!(!anchor2.scrolled_up);
+        assert_eq!(anchor2.unread_while_scrolled, 0);
+    }
+
+    #[test]
+    fn scroll_top_trigger_short_timeline_auto_backfill_and_load_older_button_gating() {
+        use super::{
+            should_auto_backfill_short_timeline, should_trigger_scroll_top_paginate,
+            LoadOlderControlState, SCROLL_TOP_PAGINATE_THRESHOLD,
+            SHORT_TIMELINE_AUTO_BACKFILL_THRESHOLD,
+        };
+
+        // 1. Overflowing timeline scrolled near top (index <= 2) triggers and re-arms after loading_back resets.
+        assert!(should_trigger_scroll_top_paginate(
+            true,
+            false,
+            true,
+            &(0..15),
+            100
+        ));
+        assert!(should_trigger_scroll_top_paginate(
+            true,
+            false,
+            true,
+            &(SCROLL_TOP_PAGINATE_THRESHOLD..18),
+            100
+        ));
+        assert!(!should_trigger_scroll_top_paginate(
+            true,
+            true, // in-flight blocks duplicate dispatch
+            true,
+            &(0..15),
+            100
+        ));
+        assert!(!should_trigger_scroll_top_paginate(
+            false, // start-of-room reached
+            false,
+            true,
+            &(0..15),
+            100
+        ));
+        // At bottom of overflowing timeline (`!is_scrolled`, `visible_range.start > 0`): must NOT trigger.
+        assert!(!should_trigger_scroll_top_paginate(
+            true,
+            false,
+            false,
+            &(80..100),
+            100
+        ));
+
+        // 2. Short initial timeline (no scrollbar overflow yet, `!is_scrolled`, entire range `0..5` visible)
+        //    STILL dispatches pagination on scroll interaction.
+        assert!(should_trigger_scroll_top_paginate(
+            true,
+            false,
+            false,
+            &(0..5),
+            5
+        ));
+
+        // 3. One-shot short-timeline auto-backfill on room open.
+        assert!(should_auto_backfill_short_timeline(
+            "!dm:matrix.org",
+            false,
+            true,
+            false,
+            5,
+            false
+        ));
+        assert!(!should_auto_backfill_short_timeline(
+            "!dm:matrix.org",
+            false,
+            true,
+            false,
+            5,
+            true // already backfilled once
+        ));
+        assert!(!should_auto_backfill_short_timeline(
+            "!dm:matrix.org",
+            true, // invited room
+            true,
+            false,
+            0,
+            false
+        ));
+        assert!(!should_auto_backfill_short_timeline(
+            "!dm:matrix.org",
+            false,
+            true,
+            false,
+            SHORT_TIMELINE_AUTO_BACKFILL_THRESHOLD,
+            false
+        ));
+
+        // 4. `[LOAD OLDER MESSAGES]` button / `LOADING OLDER MESSAGES...` indicator gating.
+        let ready = LoadOlderControlState::from_room_state("!dm:matrix.org", false, true, false);
+        assert_eq!(ready, LoadOlderControlState::Ready);
+        assert_eq!(ready.label(), Some("[LOAD OLDER MESSAGES]"));
+        assert!(ready.is_clickable());
+
+        let loading = LoadOlderControlState::from_room_state("!dm:matrix.org", false, true, true);
+        assert_eq!(loading, LoadOlderControlState::Loading);
+        assert_eq!(loading.label(), Some("LOADING OLDER MESSAGES..."));
+        assert!(!loading.is_clickable());
+
+        let exhausted =
+            LoadOlderControlState::from_room_state("!dm:matrix.org", false, false, false);
+        assert_eq!(exhausted, LoadOlderControlState::Hidden);
+        assert_eq!(exhausted.label(), None);
+        assert!(!exhausted.is_clickable());
+
+        assert_eq!(
+            LoadOlderControlState::from_room_state("!dm:matrix.org", true, true, false),
+            LoadOlderControlState::Hidden
+        );
+        assert_eq!(
+            LoadOlderControlState::from_room_state("", false, true, false),
+            LoadOlderControlState::Hidden
+        );
     }
 }

@@ -18,8 +18,8 @@ use crate::{
         compute_row_groupings_with_dividers_and_unread, compute_timeline_sync_ops,
         format_read_receipts_summary, reconcile_timeline_scroll_anchor,
         resolve_timeline_jump_target_index, resolve_unread_divider_target_index,
-        should_show_unread_divider_before, TimelineRowFingerprint, TimelineRowGrouping,
-        TimelineScrollAnchorAction, TimelineSyncOp,
+        should_auto_backfill_short_timeline, should_show_unread_divider_before,
+        TimelineRowFingerprint, TimelineRowGrouping, TimelineScrollAnchorAction, TimelineSyncOp,
     },
     views::call_stage::CallStageOverride,
 };
@@ -720,6 +720,34 @@ impl RatrixShell {
             self.drop_lightbox_state(Some(window), cx);
         }
         self.sync_timeline_lists();
+        let active_room_for_backfill = self.state.active_room_id.clone();
+        let is_active_invited = self.state.active_room().is_some_and(|r| r.is_invited);
+        let (active_has_more_back, active_loading_back) = self
+            .state
+            .room_timeline(&active_room_for_backfill)
+            .map(|tl| (tl.has_more_back, tl.loading_back))
+            .unwrap_or((false, false));
+        let active_main_item_count = self.state.main_timeline_for_active_room().len();
+        let already_auto_backfilled = self
+            .timeline_sync
+            .initial_short_backfill_rooms
+            .contains(&active_room_for_backfill);
+        if should_auto_backfill_short_timeline(
+            &active_room_for_backfill,
+            is_active_invited,
+            active_has_more_back,
+            active_loading_back,
+            active_main_item_count,
+            already_auto_backfilled,
+        ) {
+            self.timeline_sync
+                .initial_short_backfill_rooms
+                .insert(active_room_for_backfill.clone());
+            self.dispatch(CoreCommand::PaginateBack {
+                room_id: active_room_for_backfill,
+                limit: 50,
+            });
+        }
         if let Some((jump_room, jump_ev)) = self.pending_jump_event.clone() {
             if self.state.active_room_id == jump_room {
                 let items = self.state.main_timeline_for_active_room();
@@ -814,6 +842,7 @@ impl RatrixShell {
             self.timeline_sync.auto_read_generation =
                 self.timeline_sync.auto_read_generation.wrapping_add(1);
             self.timeline_sync.auto_read_last_dispatched = None;
+            self.timeline_sync.initial_short_backfill_rooms.clear();
             self.composer_runtime.local_typing_room_id = None;
             self.composer_runtime.last_typing_sent_at = None;
             self.composer_runtime.typing_idle.cancel();
