@@ -491,6 +491,15 @@ mod tests {
 
     static THEME_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    fn write_with_future_mtime(path: &Path, contents: &str, offset_secs: u64) {
+        use std::io::Write as _;
+        let mut file = File::create(path).expect("create temp theme");
+        file.write_all(contents.as_bytes())
+            .expect("write temp theme");
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(offset_secs))
+            .expect("set future mtime");
+    }
+
     #[test]
     fn visible_hot_reload_same_length_edit_and_removal_revert() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -544,13 +553,13 @@ mod tests {
             assert_eq!(probe_rx.recv().await, Some(LoopProbe::Checked));
             assert!(evt_rx.try_recv().is_err());
 
-            // 3. Same-length atomic replacement (new inode/ctime) -> detected and reloaded.
+            // 3. Same-length atomic replacement (new inode/ctime + bumped mtime for NTFS) -> detected.
             let tmp_b = dir.path().join("colors.tmp.b");
-            std::fs::write(
+            write_with_future_mtime(
                 &tmp_b,
                 "[colors]\nsurface = \"#0f1419\"\nprimary = \"#ffb454\"\n",
-            )
-            .expect("write theme b");
+                2,
+            );
             std::fs::rename(&tmp_b, &path).expect("rename theme b");
             tick_tx.send(()).expect("tick 3");
             assert_eq!(probe_rx.recv().await, Some(LoopProbe::Checked));
@@ -621,11 +630,11 @@ mod tests {
             assert_eq!(probe_rx.recv().await, Some(LoopProbe::Paused));
 
             let tmp = dir.path().join("colors.tmp");
-            std::fs::write(
+            write_with_future_mtime(
                 &tmp,
                 "[colors]\nsurface = \"#223344\"\nprimary = \"#ffb454\"\n",
-            )
-            .expect("write updated theme");
+                2,
+            );
             std::fs::rename(&tmp, &path).expect("rename updated theme");
 
             // While paused, no reload happens even if ticks are queued.
@@ -712,13 +721,14 @@ mod tests {
             .enable_all()
             .build()
             .expect("tokio test runtime");
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let handle = rt.spawn(async move {
             let _tx = tx;
             std::future::pending::<()>().await;
         });
         let guard = ThemeWatcherGuard(handle);
         drop(guard);
-        assert!(rt.block_on(async { rx.try_recv() }).is_err());
+        let res = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), rx).await });
+        assert!(matches!(res, Ok(Err(_))));
     }
 }

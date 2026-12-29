@@ -42,9 +42,9 @@ use crate::{
     },
     rtc_bridge::UiCallTakeoverPrompt,
     style::{
-        modal_scrim_bg, mono_cta_button, mono_e2ee_clickable_badge, mono_ghost_button, mono_rgb,
-        mono_toggle_button, render_connection_health_pill, semantic_danger_button, semantic_rgb,
-        tactile_hard_shadow,
+        inverted_active_bg, inverted_hover_bg, modal_scrim_bg, mono_cta_button,
+        mono_e2ee_clickable_badge, mono_ghost_button, mono_rgb, mono_toggle_button,
+        render_connection_health_pill, semantic_danger_button, semantic_rgb, tactile_hard_shadow,
     },
     views::{
         call_stage::{
@@ -1166,10 +1166,8 @@ impl Render for RatrixShell {
                                                     .font_family(typography::FONT_TABULAR_MONO)
                                                     .text_size(px(typography::TEXT_2XS))
                                                     .font_weight(FontWeight::BOLD)
-                                                    .hover(|s| {
-                                                        s.bg(mono_rgb(palette::TEXT_PRIMARY))
-                                                    })
-                                                    .active(|s| s.bg(mono_rgb(palette::TEXT_SECONDARY)))
+                                                    .hover(|s| s.bg(inverted_hover_bg()))
+                                                    .active(|s| s.bg(inverted_active_bg()))
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         cx.stop_propagation();
                                                         this.handle_audio_device_toast_action(

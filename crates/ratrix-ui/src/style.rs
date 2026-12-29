@@ -31,6 +31,36 @@ pub fn mono_hsla(color: MonoColor) -> Hsla {
     mono_rgb(color).into()
 }
 
+fn blend_rgb_u32(fg: u32, bg: u32, fg_weight: f32) -> u32 {
+    let w = fg_weight.clamp(0.0, 1.0);
+    let inv = 1.0 - w;
+    let ch = |shift: u32| -> u32 {
+        let f = ((fg >> shift) & 0xFF) as f32;
+        let b = ((bg >> shift) & 0xFF) as f32;
+        (f * w + b * inv).round().clamp(0.0, 255.0) as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// Hover background for inverted (`PURE_WHITE` / `INVERT_FG`) buttons, derived by blending
+/// `PURE_WHITE` toward `INVERT_FG` so contrast holds across dark, mid-tone, and light palettes.
+/// On the locked monochrome default (`#FFFFFF` / `#000000`) this resolves to exact `#F2F2F2`.
+#[inline]
+pub(crate) fn inverted_hover_bg() -> Rgba {
+    let bg = ratrix_theme::resolve_mono(palette::PURE_WHITE);
+    let fg = ratrix_theme::resolve_mono(palette::INVERT_FG);
+    rgb(blend_rgb_u32(bg, fg, 0.95))
+}
+
+/// Active/pressed background for inverted (`PURE_WHITE` / `INVERT_FG`) buttons, derived by
+/// blending `PURE_WHITE` toward `INVERT_FG` so contrast holds across all palettes.
+#[inline]
+pub(crate) fn inverted_active_bg() -> Rgba {
+    let bg = ratrix_theme::resolve_mono(palette::PURE_WHITE);
+    let fg = ratrix_theme::resolve_mono(palette::INVERT_FG);
+    rgb(blend_rgb_u32(bg, fg, 0.85))
+}
+
 /// Converts a verified [`SemanticColor`] into a `gpui::Rgba`, applying any active runtime theme
 /// override.
 #[inline]
@@ -323,10 +353,10 @@ pub fn mono_cta_button(
             .text_color(mono_rgb(palette::INVERT_FG))
             .border_color(mono_rgb(palette::BORDER_BRIGHT))
             .shadow(tactile_hard_shadow(palette::BORDER_STRONG))
-            .hover(|s| s.bg(mono_rgb(palette::TEXT_PRIMARY)))
+            .hover(|s| s.bg(inverted_hover_bg()))
             .active(|s| {
-                s.bg(mono_rgb(palette::TEXT_SECONDARY))
-                    .border_color(mono_rgb(palette::TEXT_SECONDARY))
+                s.bg(inverted_active_bg())
+                    .border_color(inverted_active_bg())
                     .shadow(Vec::new())
             })
             .child(mono_button_label(
@@ -398,10 +428,10 @@ pub fn mono_toggle_button(
             .text_color(mono_rgb(palette::INVERT_FG))
             .border_color(mono_rgb(palette::BORDER_BRIGHT))
             .shadow(tactile_hard_shadow(palette::BORDER_STRONG))
-            .hover(|s| s.bg(mono_rgb(palette::TEXT_PRIMARY)))
+            .hover(|s| s.bg(inverted_hover_bg()))
             .active(|s| {
-                s.bg(mono_rgb(palette::TEXT_SECONDARY))
-                    .border_color(mono_rgb(palette::TEXT_SECONDARY))
+                s.bg(inverted_active_bg())
+                    .border_color(inverted_active_bg())
                     .shadow(Vec::new())
             })
             .child(mono_button_label(
@@ -722,8 +752,8 @@ pub fn mono_composer_action(
     if is_active {
         base.bg(mono_rgb(palette::PURE_WHITE))
             .text_color(mono_rgb(palette::INVERT_FG))
-            .hover(|s| s.bg(mono_rgb(palette::TEXT_PRIMARY)))
-            .active(|s| s.bg(mono_rgb(palette::TEXT_SECONDARY)))
+            .hover(|s| s.bg(inverted_hover_bg()))
+            .active(|s| s.bg(inverted_active_bg()))
             .child(mono_button_label(
                 label,
                 typography::TEXT_XS,
@@ -1026,7 +1056,7 @@ pub fn mono_inline_audio_badge(
     let interactive = if clickable {
         styled.cursor_pointer().hover(move |s| {
             if inverted {
-                s.bg(mono_rgb(palette::TEXT_PRIMARY))
+                s.bg(inverted_hover_bg())
             } else {
                 s.bg(mono_rgb(palette::BG_HOVER))
             }
@@ -1174,6 +1204,8 @@ mod tests {
         assert_eq!(pill.active(), None);
     }
 
+    static STYLE_THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn modal_scrim_bg_follows_runtime_theme_override() {
         struct ResetGuard;
@@ -1182,6 +1214,7 @@ mod tests {
                 ratrix_theme::reset_runtime_theme();
             }
         }
+        let _lock = STYLE_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = ResetGuard;
         let custom =
             ratrix_theme::ThemeOverridePalette::parse_toml("[colors]\nsurface = \"#12162b\"\n");
@@ -1193,5 +1226,59 @@ mod tests {
             scrim,
             gpui::rgba((ratrix_theme::palette::BG_VOID.as_u32() << 8) | 0xCC)
         );
+    }
+
+    #[test]
+    fn inverted_hover_and_active_bg_preserve_contrast_across_palettes() {
+        fn luma(c: gpui::Rgba) -> f64 {
+            fn ch(v: f32) -> f64 {
+                let x = f64::from(v.clamp(0.0, 1.0));
+                if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+        }
+        fn contrast(a: gpui::Rgba, b: gpui::Rgba) -> f64 {
+            let la = luma(a);
+            let lb = luma(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                ratrix_theme::reset_runtime_theme();
+            }
+        }
+        let _lock = STYLE_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetGuard;
+
+        // 1. Locked monochrome default: hover stays exact #F2F2F2.
+        ratrix_theme::reset_runtime_theme();
+        assert_eq!(super::inverted_hover_bg(), gpui::rgb(0xF2F2F2));
+        let fg = super::mono_rgb(ratrix_theme::palette::INVERT_FG);
+        assert!(contrast(super::inverted_hover_bg(), fg) >= 4.5);
+        assert!(contrast(super::inverted_active_bg(), fg) >= 3.5);
+
+        // 2. Dark theme with mid-tone primary (#677de4).
+        let midtone = ratrix_theme::ThemeOverridePalette::parse_toml(
+            "[colors]\nsurface = \"#12162b\"\nprimary = \"#677de4\"\n",
+        );
+        ratrix_theme::apply_runtime_theme(&midtone);
+        let fg = super::mono_rgb(ratrix_theme::palette::INVERT_FG);
+        assert!(contrast(super::inverted_hover_bg(), fg) >= 4.5);
+        assert!(contrast(super::inverted_active_bg(), fg) >= 3.5);
+
+        // 3. Light theme with dark primary (#181818).
+        let light = ratrix_theme::ThemeOverridePalette::parse_toml(
+            "[colors]\nsurface = \"#f6f7fb\"\nprimary = \"#181818\"\n",
+        );
+        ratrix_theme::apply_runtime_theme(&light);
+        let fg = super::mono_rgb(ratrix_theme::palette::INVERT_FG);
+        assert!(contrast(super::inverted_hover_bg(), fg) >= 4.5);
+        assert!(contrast(super::inverted_active_bg(), fg) >= 3.5);
     }
 }

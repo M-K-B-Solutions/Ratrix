@@ -14,8 +14,8 @@ use crate::{
     components::text_input::{InputEvent, MonoTextInput},
     shell::RatrixShell,
     style::{
-        modal_scrim_bg, mono_cta_button, mono_ghost_button, mono_hairline_h, mono_modal_header,
-        mono_rgb, mono_section_overline,
+        inverted_active_bg, inverted_hover_bg, modal_scrim_bg, mono_cta_button, mono_ghost_button,
+        mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
     },
 };
 
@@ -534,8 +534,8 @@ fn render_add_space_tab_button(
     if is_active {
         base.bg(mono_rgb(palette::PURE_WHITE))
             .text_color(mono_rgb(palette::INVERT_FG))
-            .hover(|s| s.bg(mono_rgb(palette::TEXT_PRIMARY)))
-            .active(|s| s.bg(mono_rgb(palette::TEXT_SECONDARY)))
+            .hover(|s| s.bg(inverted_hover_bg()))
+            .active(|s| s.bg(inverted_active_bg()))
             .child(
                 div()
                     .font_family(typography::FONT_TABULAR_MONO)

@@ -98,7 +98,6 @@ pub(crate) const S_DANGER_BORDER: usize = 9;
 pub(crate) const S_DANGER_BG: usize = 10;
 pub(crate) const S_DANGER_BG_HOVER: usize = 11;
 
-const LIGHT_SURFACE_LUMINANCE_THRESHOLD: f64 = 0.35;
 const MIN_TEXT_PRIMARY_CONTRAST: f64 = 7.0;
 const MIN_TEXT_SECONDARY_CONTRAST: f64 = 4.5;
 const MIN_TEXT_MUTED_CONTRAST: f64 = 3.0;
@@ -281,7 +280,7 @@ impl ThemeOverridePalette {
         // Pass 2: apply standard Material 3 palette mapping with elevation/contrast derivation.
         let surface_anchor = surface.or(surface_container_low).or(surface_container);
         if let Some(anchor) = surface_anchor {
-            let is_light = srgb_luminance(anchor) > LIGHT_SURFACE_LUMINANCE_THRESHOLD;
+            let is_light = prefers_dark_fg(anchor);
             let lift = if is_light { 0x000000 } else { 0xFFFFFF };
 
             let bg_void = surface.unwrap_or(anchor);
@@ -397,12 +396,11 @@ impl ThemeOverridePalette {
         if let Some(v) = on_primary {
             out.mono[M_INVERT_FG] = v;
         } else if primary.is_some() || surface_anchor.is_some() {
-            out.mono[M_INVERT_FG] =
-                if srgb_luminance(out.mono[M_PURE_WHITE]) > LIGHT_SURFACE_LUMINANCE_THRESHOLD {
-                    0x000000
-                } else {
-                    0xFFFFFF
-                };
+            out.mono[M_INVERT_FG] = if prefers_dark_fg(out.mono[M_PURE_WHITE]) {
+                0x000000
+            } else {
+                0xFFFFFF
+            };
         }
 
         // Pass 3: direct Ratrix token overrides always win verbatim.
@@ -553,11 +551,15 @@ fn contrast_ratio(a: u32, b: u32) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+fn prefers_dark_fg(bg: u32) -> bool {
+    contrast_ratio(0x000000, bg) >= contrast_ratio(0xFFFFFF, bg)
+}
+
 fn ensure_contrast(fg: u32, bg: u32, min_ratio: f64) -> u32 {
     if contrast_ratio(fg, bg) >= min_ratio {
         return fg;
     }
-    let target = if srgb_luminance(bg) > LIGHT_SURFACE_LUMINANCE_THRESHOLD {
+    let target = if prefers_dark_fg(bg) {
         0x000000
     } else {
         0xFFFFFF
@@ -856,6 +858,11 @@ broken line without equals
         // Dark primary without on_primary derives white INVERT_FG.
         let dark_primary = ThemeOverridePalette::parse_toml("[colors]\nprimary = \"#102030\"\n");
         assert_eq!(dark_primary.mono[M_INVERT_FG], 0xFFFFFF);
+
+        // Mid-tone primary (#677de4) without on_primary picks black via WCAG crossover (>= 4.58:1).
+        let midtone_primary = ThemeOverridePalette::parse_toml("[colors]\nprimary = \"#677de4\"\n");
+        assert_eq!(midtone_primary.mono[M_INVERT_FG], 0x000000);
+        assert!(contrast_ratio(midtone_primary.mono[M_INVERT_FG], 0x677DE4) >= 4.58);
     }
 
     #[test]

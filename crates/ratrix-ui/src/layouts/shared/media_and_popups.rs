@@ -12,9 +12,9 @@ use crate::{
     rtc_bridge::RtcViewCommand,
     shell::RatrixShell,
     style::{
-        call_connection_semantic_hue, classify_call_quality, mono_avatar_tile, mono_rgb,
-        mono_toggle_button, render_status_square, semantic_danger_button,
-        semantic_danger_toggle_button, semantic_rgb, tactile_hard_shadow,
+        call_connection_semantic_hue, classify_call_quality, inverted_active_bg, inverted_hover_bg,
+        mono_avatar_tile, mono_rgb, mono_toggle_button, render_status_square,
+        semantic_danger_button, semantic_danger_toggle_button, semantic_rgb, tactile_hard_shadow,
     },
     timeline_state::derive_monogram_initials,
     views::{
@@ -293,10 +293,10 @@ pub fn render_bottom_user_bar(
                                         .bg(mono_rgb(palette::PURE_WHITE))
                                         .text_color(mono_rgb(palette::INVERT_FG))
                                         .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                                        .hover(|s| s.bg(mono_rgb(palette::TEXT_PRIMARY)))
+                                        .hover(|s| s.bg(inverted_hover_bg()))
                                         .active(|s| {
-                                            s.bg(mono_rgb(palette::TEXT_SECONDARY))
-                                                .border_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            s.bg(inverted_active_bg())
+                                                .border_color(inverted_active_bg())
                                         })
                                 } else if let Some(hue) = quality_hue {
                                     let tone = semantic::tone(hue);
