@@ -132,6 +132,9 @@ pub enum DesktopCommand {
     OpenPath {
         path: PathBuf,
     },
+    SetAnyWindowVisible {
+        visible: bool,
+    },
     Shutdown,
 }
 

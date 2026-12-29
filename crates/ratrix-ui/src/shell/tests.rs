@@ -2065,3 +2065,13 @@ fn tray_tooltip_reflects_call_mute_deafen_and_disconnect_state() {
     rtc.connection = UiCallConnectionState::Idle;
     assert_eq!(build_tray_tooltip_with_rtc(&state, &rtc), idle_tip);
 }
+
+#[test]
+fn compute_any_window_visible_keeps_true_while_popout_remains_open() {
+    use super::coordinator::compute_any_window_visible;
+
+    assert!(!compute_any_window_visible(false, false));
+    assert!(compute_any_window_visible(true, false));
+    assert!(compute_any_window_visible(false, true));
+    assert!(compute_any_window_visible(true, true));
+}
