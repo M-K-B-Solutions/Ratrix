@@ -27,6 +27,7 @@ use crate::{
         gpu_setup_modal::render_gpu_setup_modal,
         pack_manager_modal::render_pack_manager_modal,
         quick_jump_modal::render_quick_jump_modal,
+        quick_share_modal::render_quick_share_modal,
         room_modal::render_room_modal,
         room_settings_modal::render_room_settings_modal,
         settings_modal::render_settings_modal,
@@ -197,6 +198,9 @@ impl Render for RatrixShell {
         };
         let encoder_rack_overlay =
             (is_logged_in && self.encoder_rack_open).then(|| render_encoder_rack_overlay(self, cx));
+        let quick_share_modal_overlay = self
+            .quick_share_modal_open
+            .then(|| render_quick_share_modal(self, cx));
         let screenshare_audio_popover_overlay = is_logged_in
             .then(|| render_screenshare_audio_filter_popover(self, cx))
             .flatten();
@@ -1460,6 +1464,8 @@ impl Render for RatrixShell {
             .children(screenshare_audio_popover_overlay)
             // Optional sharp Neo-Brutalist modal overlay
             .children(modal_overlay)
+            // Quick-Share Defaults overlay (floats cleanly above Settings or Encoder Rack)
+            .children(quick_share_modal_overlay)
             // Optional compact monochrome User Profile Card overlay
             .children(user_profile_overlay)
             // Optional monochrome right-click context menu for local screenshare preview

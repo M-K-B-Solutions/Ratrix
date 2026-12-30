@@ -3226,6 +3226,10 @@ impl RatrixShell {
     }
 
     pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_share_modal_open {
+            self.close_quick_share_config_modal(cx);
+            return;
+        }
         if self.rtc_state.pending_takeover_prompt.is_some() {
             self.cancel_takeover_call(cx);
             self.restore_workspace_focus(window, cx);

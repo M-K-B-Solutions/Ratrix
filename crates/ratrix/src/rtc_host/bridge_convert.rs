@@ -61,6 +61,7 @@ pub(super) fn merge_core_rtc_state(
         .map(from_resolved_screenshare_plan);
     ui.local_screenshare_audio_active = core.local_screenshare_audio_active;
     ui.screenshare_audio_filter = from_screenshare_audio_filter(&core.screenshare_audio_filter);
+    ui.quick_share = prefs.quick_share.sanitized();
     ui.local_testing_mic = core.local_testing_mic;
     ui.participants = core
         .participants

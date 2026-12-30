@@ -44,6 +44,10 @@ pub(super) struct CaptureSelectionState {
     pub(super) audio_filter: ScreenshareAudioFilter,
     pub(super) restore_token: Option<String>,
     pub(super) reuse_restore_token_once: bool,
+    /// Set for one capture launch when triggered by the Quick-Share keybind (entire-screen only).
+    pub(super) quick_share_monitor_only: bool,
+    /// Persisted Wayland `persist_mode = 2` monitor-only restore token for Quick-Share.
+    pub(super) quick_share_restore_token: Option<String>,
     pub(super) synthetic_capture: Option<SyntheticCaptureConfig>,
     pub(super) capture_targets: Vec<CaptureTargetDescriptor>,
     pub(super) audio_targets: Vec<AppAudioTargetDescriptor>,
@@ -88,6 +92,7 @@ pub(super) fn needs_lazy_target_discovery(selection: &StdMutex<CaptureSelectionS
 pub(super) struct PlatformScreenshareProvider {
     screen_capture: PlatformScreenCapture,
     selection: Arc<StdMutex<CaptureSelectionState>>,
+    quick_share_token_tx: flume::Sender<Option<String>>,
 }
 
 struct PlatformScreenshareVideoStopper {
@@ -373,10 +378,14 @@ impl ScreenshareCaptureStopper for PlatformScreenshareAudioStopper {
 }
 
 impl PlatformScreenshareProvider {
-    pub(super) fn new(selection: Arc<StdMutex<CaptureSelectionState>>) -> Self {
+    pub(super) fn new(
+        selection: Arc<StdMutex<CaptureSelectionState>>,
+        quick_share_token_tx: flume::Sender<Option<String>>,
+    ) -> Self {
         Self {
             screen_capture: PlatformScreenCapture,
             selection,
+            quick_share_token_tx,
         }
     }
 
@@ -405,8 +414,46 @@ impl PlatformScreenshareProvider {
         Ok((rx, handle))
     }
 
-    pub(super) fn resolve_video_target(&self) -> (ScreenCaptureTarget, Option<String>) {
+    pub(super) fn resolve_video_target(&self) -> (ScreenCaptureTarget, Option<String>, bool) {
         let mut guard = lock_unpoisoned(&self.selection);
+        let is_quick_share = std::mem::take(&mut guard.quick_share_monitor_only);
+        if is_quick_share {
+            let monitor_target = guard
+                .capture_target_id
+                .as_deref()
+                .and_then(|sel_id| {
+                    guard
+                        .capture_targets
+                        .iter()
+                        .find(|t| t.kind == CaptureTargetKind::Monitor && t.id == sel_id)
+                        .map(|desc| ScreenCaptureTarget::MonitorId(desc.id.clone()))
+                        .or_else(|| {
+                            (sel_id.starts_with("monitor:") || sel_id.starts_with("x11:monitor:"))
+                                .then(|| ScreenCaptureTarget::MonitorId(sel_id.to_owned()))
+                        })
+                })
+                .or_else(|| {
+                    guard
+                        .capture_targets
+                        .iter()
+                        .find(|t| t.kind == CaptureTargetKind::Monitor)
+                        .map(|desc| ScreenCaptureTarget::MonitorId(desc.id.clone()))
+                });
+            if let Some(mon) = monitor_target {
+                return (mon, None, true);
+            }
+            // Wayland monitor-only portal picker using persisted quick-share restore token.
+            let token = guard.quick_share_restore_token.clone();
+            return (
+                ScreenCaptureTarget::PortalPicker {
+                    allow_monitors: true,
+                    allow_windows: false,
+                },
+                token,
+                true,
+            );
+        }
+
         let target = match guard.capture_target_id.as_deref() {
             Some(sel_id) => guard
                 .capture_targets
@@ -425,7 +472,7 @@ impl PlatformScreenshareProvider {
         } else {
             None
         };
-        (target, restore_token)
+        (target, restore_token, false)
     }
 
     fn resolve_audio_target(&self) -> AppAudioTarget {
@@ -548,7 +595,7 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
                     RtcError::Transport(format!("synthetic capture start failed: {err}"))
                 })?
             } else {
-                let (target, restore_token) = self.resolve_video_target();
+                let (target, restore_token, is_quick_share) = self.resolve_video_target();
                 let had_restore_token = restore_token.is_some();
                 let video_req = ScreenCaptureRequest {
                     target: target.clone(),
@@ -565,9 +612,15 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
                     Err(err) if had_restore_token && !matches!(err, MediaError::Cancelled) => {
                         tracing::warn!(
                             %err,
+                            is_quick_share,
                             "Screen capture failed with cached portal restore_token; retrying with fresh picker"
                         );
-                        clear_portal_restore_token(&self.selection);
+                        if is_quick_share {
+                            lock_unpoisoned(&self.selection).quick_share_restore_token = None;
+                            let _ = self.quick_share_token_tx.try_send(None);
+                        } else {
+                            clear_portal_restore_token(&self.selection);
+                        }
                         let retry_req = ScreenCaptureRequest {
                             target,
                             cursor_mode: CursorMode::Embedded,
@@ -592,6 +645,11 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
                 };
 
                 if let Some(tok) = sess.metadata().restore_token.clone() {
+                    if is_quick_share {
+                        lock_unpoisoned(&self.selection).quick_share_restore_token =
+                            Some(tok.clone());
+                        let _ = self.quick_share_token_tx.try_send(Some(tok.clone()));
+                    }
                     lock_unpoisoned(&self.selection).restore_token = Some(tok);
                 }
                 sess
@@ -763,6 +821,7 @@ pub(crate) fn view_command_needs_runtime_encoders(cmd: &RtcViewCommand) -> bool 
             | RtcViewCommand::UpdateScreenshare(_)
             | RtcViewCommand::RefreshCaptureTargets
             | RtcViewCommand::ProbeRuntimeEncoders
+            | RtcViewCommand::TriggerKeybindAction(ratrix_ui::KeybindAction::ToggleScreenshare)
     )
 }
 

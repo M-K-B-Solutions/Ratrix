@@ -108,6 +108,25 @@ pub(crate) async fn request_screencast_portal_multi(
     open_screencast_portal_inner(req, true).await
 }
 
+/// Opens a one-shot monitor-only (`allow_monitors: true, allow_windows: false`) XDG ScreenCast
+/// portal picker with `persist_mode = 2` (`PersistMode::ExplicitlyRevoked`), extracts the
+/// resulting `restore_token`, and immediately closes the portal session without spawning PipeWire.
+pub async fn pick_wayland_monitor_restore_token() -> Result<Option<String>, MediaError> {
+    let req = ScreenCaptureRequest {
+        target: ScreenCaptureTarget::PortalPicker {
+            allow_monitors: true,
+            allow_windows: false,
+        },
+        persist_restore_token: true,
+        restore_token: None,
+        ..Default::default()
+    };
+    let lease = open_screencast_portal(&req).await?;
+    let token = lease.metadata.restore_token.clone();
+    let _ = lease.session.close().await;
+    Ok(token)
+}
+
 async fn open_screencast_portal_inner(
     req: &ScreenCaptureRequest,
     multiple: bool,

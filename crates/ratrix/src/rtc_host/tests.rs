@@ -906,25 +906,27 @@ fn portal_restore_token_cleared_on_fresh_start_and_stop_but_preserved_for_update
         reuse_restore_token_once: false,
         ..Default::default()
     }));
-    let provider = PlatformScreenshareProvider::new(Arc::clone(&selection));
+    let (tok_tx, _tok_rx) = flume::bounded(4);
+    let provider = PlatformScreenshareProvider::new(Arc::clone(&selection), tok_tx);
 
     // 1. Fresh StartScreenshare (reuse_restore_token_once == false) must NOT reuse stale token
     //    so the Wayland portal picker opens for window <-> monitor switching.
-    let (_, tok_fresh) = provider.resolve_video_target();
+    let (_, tok_fresh, is_qs) = provider.resolve_video_target();
     assert_eq!(tok_fresh, None);
+    assert!(!is_qs);
 
     // 2. Mid-share UpdateScreenshare arms reuse_restore_token_once -> consumes token once.
     lock_unpoisoned(&selection).reuse_restore_token_once = true;
-    let (_, tok_update) = provider.resolve_video_target();
+    let (_, tok_update, _) = provider.resolve_video_target();
     assert_eq!(tok_update.as_deref(), Some("tok-window-1"));
     // Subsequent resolve without re-arming returns None.
-    let (_, tok_after) = provider.resolve_video_target();
+    let (_, tok_after, _) = provider.resolve_video_target();
     assert_eq!(tok_after, None);
 
     // 3. Explicit StopScreenshare / external portal detach clears cached token completely.
     lock_unpoisoned(&selection).reuse_restore_token_once = true;
     clear_portal_restore_token(&selection);
-    let (_, tok_cleared) = provider.resolve_video_target();
+    let (_, tok_cleared, _) = provider.resolve_video_target();
     assert_eq!(tok_cleared, None);
     assert!(lock_unpoisoned(&selection).restore_token.is_none());
 }
@@ -1274,7 +1276,8 @@ async fn platform_screenshare_provider_uses_synthetic_capture_when_armed_and_sto
             queue_capacity: 4,
         },
     );
-    let provider = PlatformScreenshareProvider::new(Arc::clone(&selection));
+    let (tok_tx, _tok_rx) = flume::bounded(4);
+    let provider = PlatformScreenshareProvider::new(Arc::clone(&selection), tok_tx);
 
     let plan = ResolvedScreensharePlan {
         config: ScreenshareConfig {
@@ -1374,7 +1377,8 @@ async fn synthetic_1080p60_configures_true_1920x1080_preserve_resolution_and_tel
             queue_capacity: 2,
         },
     );
-    let provider = PlatformScreenshareProvider::new(Arc::clone(&selection));
+    let (tok_tx, _tok_rx) = flume::bounded(4);
+    let provider = PlatformScreenshareProvider::new(Arc::clone(&selection), tok_tx);
     let mut streams = provider
         .start_capture(&plan)
         .await
@@ -1964,4 +1968,142 @@ async fn global_hotkeys_zero_active_bindings_fast_path_reconfigure_and_conflict_
     assert!(session.is_none());
     assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
     assert_eq!(status, GlobalHotkeysStatus::Inactive);
+}
+
+#[test]
+fn toggle_screenshare_keybind_directly_starts_monitor_only_quick_share_or_stops_active_share() {
+    use ratrix_media::{CaptureTargetDescriptor, CaptureTargetKind, ScreenCaptureTarget};
+    use ratrix_ui::{
+        QuickShareDefaults, UiCaptureTarget, UiFrameRatePreset, UiHardwareCapabilities,
+        UiResolutionPreset,
+    };
+
+    let targets = vec![
+        UiCaptureTarget {
+            id: "monitor:0:DP-1".to_owned(),
+            name: "DP-1".to_owned(),
+            kind_tag: "MONITOR".to_owned(),
+            resolution_label: Some("2560x1440".to_owned()),
+        },
+        UiCaptureTarget {
+            id: "monitor:1:HDMI-1".to_owned(),
+            name: "HDMI-1".to_owned(),
+            kind_tag: "MONITOR".to_owned(),
+            resolution_label: Some("1920x1080".to_owned()),
+        },
+        UiCaptureTarget {
+            id: "window:55:Firefox".to_owned(),
+            name: "Firefox".to_owned(),
+            kind_tag: "WINDOW".to_owned(),
+            resolution_label: None,
+        },
+    ];
+    let hw = UiHardwareCapabilities::default();
+    let qs = QuickShareDefaults {
+        resolution: UiResolutionPreset::P1080,
+        fps: UiFrameRatePreset::Fps60,
+        bitrate_kbps: None,
+        include_system_audio: true,
+        codec: None,
+        encoder_backend: None,
+        default_monitor_id: Some("monitor:1:HDMI-1".to_owned()),
+        wayland_quick_share_restore_token: Some("tok-wl-mon".to_owned()),
+    };
+
+    // 1. Not in call -> no-op.
+    assert_eq!(
+        resolve_toggle_screenshare_decision(false, false, &qs, &hw, &targets),
+        None
+    );
+
+    // 2. In call & not sharing -> Start entire-screen share directly with QuickShareDefaults.
+    match resolve_toggle_screenshare_decision(true, false, &qs, &hw, &targets) {
+        Some(QuickShareToggleDecision::Start(cfg)) => {
+            assert_eq!(cfg.resolution, UiResolutionPreset::P1080);
+            assert_eq!(cfg.fps, UiFrameRatePreset::Fps60);
+            assert_eq!(cfg.max_bitrate_bps, 6_000_000);
+            assert!(cfg.include_system_audio);
+            assert!(!cfg.dual_share.enabled);
+            assert_eq!(
+                cfg.selected_capture_target_id.as_deref(),
+                Some("monitor:1:HDMI-1")
+            );
+        }
+        other => panic!("expected direct Start decision, got {other:?}"),
+    }
+
+    // 3. In call & already sharing -> Stop immediately.
+    assert_eq!(
+        resolve_toggle_screenshare_decision(true, true, &qs, &hw, &targets),
+        Some(QuickShareToggleDecision::Stop)
+    );
+
+    // 4. PlatformScreenshareProvider resolves Quick-Share monitor-only on X11/Windows AND
+    //    monitor-only portal (allow_monitors: true, allow_windows: false) + saved token on Wayland.
+    let selection = Arc::new(StdMutex::new(CaptureSelectionState {
+        capture_targets: vec![
+            CaptureTargetDescriptor {
+                id: "monitor:0:DP-1".to_owned(),
+                name: "DP-1".to_owned(),
+                kind: CaptureTargetKind::Monitor,
+                width: Some(2560),
+                height: Some(1440),
+            },
+            CaptureTargetDescriptor {
+                id: "monitor:1:HDMI-1".to_owned(),
+                name: "HDMI-1".to_owned(),
+                kind: CaptureTargetKind::Monitor,
+                width: Some(1920),
+                height: Some(1080),
+            },
+        ],
+        capture_target_id: Some("monitor:1:HDMI-1".to_owned()),
+        quick_share_monitor_only: true,
+        quick_share_restore_token: Some("tok-wl-mon".to_owned()),
+        ..Default::default()
+    }));
+    let (tok_tx, _tok_rx) = flume::bounded(4);
+    let provider = PlatformScreenshareProvider::new(Arc::clone(&selection), tok_tx);
+
+    // Direct multi-monitor host -> selects MonitorId with zero portal token.
+    let (target_x11, tok_x11, is_qs_x11) = provider.resolve_video_target();
+    assert!(is_qs_x11);
+    assert_eq!(
+        target_x11,
+        ScreenCaptureTarget::MonitorId("monitor:1:HDMI-1".to_owned())
+    );
+    assert_eq!(tok_x11, None);
+
+    // Wayland portal-only host -> monitor-only PortalPicker + persisted restore token.
+    {
+        let mut guard = lock_unpoisoned(&selection);
+        guard.capture_targets = vec![CaptureTargetDescriptor {
+            id: "xdg-portal-picker".to_owned(),
+            name: "Wayland Portal Picker".to_owned(),
+            kind: CaptureTargetKind::PortalPicker,
+            width: None,
+            height: None,
+        }];
+        guard.capture_target_id = None;
+        guard.quick_share_monitor_only = true;
+    }
+    let (target_wl, tok_wl, is_qs_wl) = provider.resolve_video_target();
+    assert!(is_qs_wl);
+    assert_eq!(
+        target_wl,
+        ScreenCaptureTarget::PortalPicker {
+            allow_monitors: true,
+            allow_windows: false,
+        }
+    );
+    assert_eq!(tok_wl.as_deref(), Some("tok-wl-mon"));
+
+    // Stopping a screenshare (clear_portal_restore_token) NEVER wipes the persisted quick-share token.
+    clear_portal_restore_token(&selection);
+    assert_eq!(
+        lock_unpoisoned(&selection)
+            .quick_share_restore_token
+            .as_deref(),
+        Some("tok-wl-mon")
+    );
 }

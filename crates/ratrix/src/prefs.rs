@@ -19,6 +19,7 @@ use ratrix_rtc::{
     ParticipantVolumeOverride, VoiceInputMode, VoiceProfile, DEFAULT_PARTICIPANT_VOLUME,
     MAX_PARTICIPANT_VOLUME_OVERRIDES,
 };
+pub use ratrix_ui::QuickShareDefaults;
 use ratrix_ui::{KeybindAction, KeybindingsConfig};
 use serde::{Deserialize, Serialize};
 
@@ -212,6 +213,9 @@ pub struct PersistedRtcPrefs {
     /// Configurable in-app keybindings registry (`v0.5.0` M3 Slice 3A).
     #[serde(default = "empty_keybindings_for_upgrade")]
     pub keybindings: KeybindingsConfig,
+    /// Defaults for direct one-keybind entire-screen sharing (`Toggle Screenshare`).
+    #[serde(default)]
+    pub quick_share: QuickShareDefaults,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -249,6 +253,7 @@ impl Default for PersistedRtcPrefs {
             cue_ringtone_enabled: true,
             last_user_status: SelectableUserStatus::Online,
             keybindings: KeybindingsConfig::default(),
+            quick_share: QuickShareDefaults::default(),
         }
     }
 }
@@ -501,6 +506,7 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
             prefs.screenshare_audio_filter.sanitize_in_place();
             prefs.reconcile_voice_auto_sensitivity();
             prefs.sanitize_keybindings();
+            prefs.quick_share.sanitize_in_place();
             let migrated_tray = prefs.migrate_minimize_to_tray_default();
             let migrated_ns = prefs.migrate_noise_suppression_default();
             let migrated_vp = prefs.migrate_voice_profile_balanced_default();
@@ -758,6 +764,36 @@ pub fn coerce_persisted_prefs_for_hardware(
         }
     }
 
+    if let Some(qs_codec) = prefs.quick_share.codec {
+        let core_codec = match qs_codec {
+            ratrix_ui::UiVideoCodec::H264 => VideoCodec::H264,
+            ratrix_ui::UiVideoCodec::Vp8 => VideoCodec::Vp8,
+            ratrix_ui::UiVideoCodec::Vp9 => VideoCodec::Vp9,
+            ratrix_ui::UiVideoCodec::Av1 => VideoCodec::Av1,
+        };
+        if !caps.is_codec_selectable(core_codec) {
+            prefs.quick_share.codec = None;
+            changed = true;
+        }
+    }
+
+    if let Some(qs_backend) = prefs.quick_share.encoder_backend {
+        let core_backend = match qs_backend {
+            ratrix_ui::UiEncoderBackend::Nvenc => EncoderBackend::Nvenc,
+            ratrix_ui::UiEncoderBackend::Vaapi => EncoderBackend::Vaapi,
+            ratrix_ui::UiEncoderBackend::MediaFoundation => EncoderBackend::MediaFoundation,
+            ratrix_ui::UiEncoderBackend::Software => EncoderBackend::Software,
+        };
+        let backend_available = caps
+            .available_encoders()
+            .iter()
+            .any(|e| e.backend == core_backend);
+        if !backend_available {
+            prefs.quick_share.encoder_backend = None;
+            changed = true;
+        }
+    }
+
     changed
 }
 
@@ -826,6 +862,7 @@ mod tests {
             cue_ringtone_enabled: false,
             last_user_status: SelectableUserStatus::DoNotDisturb,
             keybindings: KeybindingsConfig::default(),
+            quick_share: QuickShareDefaults::default(),
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -1204,6 +1241,7 @@ mod tests {
             cue_ringtone_enabled: false,
             last_user_status: SelectableUserStatus::Invisible,
             keybindings: KeybindingsConfig::default(),
+            quick_share: QuickShareDefaults::default(),
         };
 
         prefs.reset_audio_defaults();
@@ -1624,5 +1662,68 @@ mod tests {
             reloaded.keybindings.global_enabled,
             loaded.keybindings.global_enabled
         );
+    }
+
+    #[test]
+    fn quick_share_defaults_backward_compatible_serde_and_roundtrip_persistence() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. Legacy rtc_prefs.json without `quick_share` loads with full defaults.
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            r#"{ "auto_watch_screenshares": true }"#,
+        )
+        .expect("write legacy prefs");
+        let upgraded = load_rtc_prefs(dir.path());
+        assert_eq!(upgraded.quick_share, QuickShareDefaults::default());
+        assert_eq!(
+            upgraded.quick_share.resolution,
+            ratrix_ui::UiResolutionPreset::Native
+        );
+        assert_eq!(
+            upgraded.quick_share.fps,
+            ratrix_ui::UiFrameRatePreset::Fps30
+        );
+        assert_eq!(upgraded.quick_share.bitrate_kbps, None);
+        assert!(upgraded.quick_share.include_system_audio);
+
+        // 2. Partial quick_share JSON with invalid window monitor_id sanitizes cleanly.
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            r#"{
+                "quick_share": {
+                    "resolution": "P1440",
+                    "fps": "Fps60",
+                    "default_monitor_id": "window:99:ForbiddenWindow",
+                    "wayland_quick_share_restore_token": "  tok-wayland-mon-2  "
+                }
+            }"#,
+        )
+        .expect("write partial quick_share");
+        let loaded = load_rtc_prefs(dir.path());
+        assert_eq!(
+            loaded.quick_share.resolution,
+            ratrix_ui::UiResolutionPreset::P1440
+        );
+        assert_eq!(loaded.quick_share.fps, ratrix_ui::UiFrameRatePreset::Fps60);
+        assert_eq!(loaded.quick_share.bitrate_kbps, None);
+        assert_eq!(loaded.quick_share.effective_bitrate_kbps(), 9_500);
+        assert_eq!(loaded.quick_share.default_monitor_id, None);
+        assert_eq!(
+            loaded
+                .quick_share
+                .wayland_quick_share_restore_token
+                .as_deref(),
+            Some("tok-wayland-mon-2")
+        );
+
+        // 3. Round-trip save/load preserves custom monitor ID, bitrate override, and Wayland token.
+        let mut custom = loaded;
+        custom.quick_share.default_monitor_id = Some("monitor:1:DP-2".to_owned());
+        custom.quick_share.bitrate_kbps = Some(8_000);
+        custom.quick_share.include_system_audio = false;
+        save_rtc_prefs(dir.path(), &custom).expect("save custom quick_share");
+        let reloaded = load_rtc_prefs(dir.path());
+        assert_eq!(reloaded.quick_share, custom.quick_share);
     }
 }

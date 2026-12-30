@@ -55,10 +55,11 @@ pub use channel::{
 };
 pub use dual_compositor::{
     aspect_fit_rect, build_dual_share_audio_filter, compute_dual_layout_plan,
-    resolve_slot_audio_app_id, CanvasRect, DualCompositorControl, DualCompositorSession,
-    DualFrameCompositor, DualLayoutGeometry, DualShareAudioPairing, DualShareConfig,
-    DualShareFocusMode, DualShareLayout, DualShareSlot, DualShareSlotStatus, PipCorner, PipScale,
-    SlotRenderPlan, StartedDualCompositor, DUAL_PIP_BORDER_PX, DUAL_PIP_MARGIN_PX,
+    compute_tight_dual_canvas_size, resolve_slot_audio_app_id, CanvasRect, DualCompositorControl,
+    DualCompositorSession, DualFrameCompositor, DualLayoutGeometry, DualShareAudioPairing,
+    DualShareConfig, DualShareFocusMode, DualShareLayout, DualShareSlot, DualShareSlotStatus,
+    PipCorner, PipScale, SlotRenderPlan, StartedDualCompositor, DUAL_CANVAS_ALIGN,
+    DUAL_CANVAS_MAX_HEIGHT, DUAL_CANVAS_MAX_WIDTH, DUAL_PIP_BORDER_PX, DUAL_PIP_MARGIN_PX,
     DUAL_SPLIT_DIVIDER_PX,
 };
 pub use error::{MediaError, MediaValidationError};

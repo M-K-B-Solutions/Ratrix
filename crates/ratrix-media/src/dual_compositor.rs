@@ -44,6 +44,15 @@ pub const DUAL_PIP_BORDER_PX: u32 = 1;
 /// Inset margin in pixels from the outer canvas edge for Picture-in-Picture overlays.
 pub const DUAL_PIP_MARGIN_PX: u32 = 16;
 
+/// Maximum encoder-safe output width for tight-packed Dual-App canvases.
+pub const DUAL_CANVAS_MAX_WIDTH: u32 = 2560;
+
+/// Maximum encoder-safe output height for tight-packed Dual-App canvases.
+pub const DUAL_CANVAS_MAX_HEIGHT: u32 = 2160;
+
+/// Hardware encoder macroblock alignment for Dual-App output canvases (16 px).
+pub const DUAL_CANVAS_ALIGN: u32 = 16;
+
 /// Maximum number of reusable output frame buffers retained by [`DualFrameCompositor`].
 const COMPOSITOR_OUTPUT_POOL_CAP: usize = 3;
 
@@ -558,6 +567,144 @@ pub fn aspect_fit_rect(pane: CanvasRect, src_w: u32, src_h: u32) -> CanvasRect {
     CanvasRect::new(pane.x + offset_x, pane.y + offset_y, fit_w, fit_h)
 }
 
+/// Rounds `v` down to the nearest multiple of [`DUAL_CANVAS_ALIGN`] (minimum `16`).
+#[inline]
+const fn round_down_16(v: u32) -> u32 {
+    let aligned = v & !(DUAL_CANVAS_ALIGN - 1);
+    if aligned < DUAL_CANVAS_ALIGN {
+        DUAL_CANVAS_ALIGN
+    } else {
+        aligned
+    }
+}
+
+/// Rounds `v` up to the nearest multiple of [`DUAL_CANVAS_ALIGN`] (minimum `16`).
+#[inline]
+const fn round_up_16(v: u32) -> u32 {
+    let aligned = v.saturating_add(DUAL_CANVAS_ALIGN - 1) & !(DUAL_CANVAS_ALIGN - 1);
+    if aligned < DUAL_CANVAS_ALIGN {
+        DUAL_CANVAS_ALIGN
+    } else {
+        aligned
+    }
+}
+
+/// Computes tight-packed, 16-pixel-aligned Dual-App output canvas dimensions `(out_w, out_h)`
+/// clamped to encoder-safe bounds (`<= 2560x2160`) and strictly within `target_base_w * target_base_h`.
+///
+/// Eliminates the 42–50% dead letterbox margins caused by forcing split layouts into a rigid 16:9 box:
+/// - `SideBySide` (two 16:9 sources on 1080p preset): `2560x720` (`1279x720` per app).
+/// - `TopBottom` (two 16:9 sources on 1080p preset): `1344x1520` / `1360x1520` (`>= 1344x756` per app).
+/// - `FocusSide` (70/30 on 1080p preset): `2304x896` (tight-packed around Slot A's height).
+/// - `PictureInPicture` / `SoloA` / `SoloB`: standard full target canvas rounded to multiples of 16.
+pub fn compute_tight_dual_canvas_size(
+    target_base_w: u32,
+    target_base_h: u32,
+    layout: DualShareLayout,
+    focus_mode: DualShareFocusMode,
+    swapped: bool,
+    src_a_dims: Option<(u32, u32)>,
+    src_b_dims: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let base_w = target_base_w.max(DUAL_CANVAS_ALIGN);
+    let base_h = target_base_h.max(DUAL_CANVAS_ALIGN);
+    let pixel_budget = u64::from(base_w).saturating_mul(u64::from(base_h));
+
+    if !matches!(focus_mode, DualShareFocusMode::Composite)
+        || matches!(layout, DualShareLayout::PictureInPicture { .. })
+    {
+        return (
+            round_down_16(base_w.min(DUAL_CANVAS_MAX_WIDTH)),
+            round_down_16(base_h.min(DUAL_CANVAS_MAX_HEIGHT)),
+        );
+    }
+
+    let default_dims = (16u32, 9u32);
+    let (dims_p, dims_s) = if swapped {
+        (
+            src_b_dims.unwrap_or(default_dims),
+            src_a_dims.unwrap_or(default_dims),
+        )
+    } else {
+        (
+            src_a_dims.unwrap_or(default_dims),
+            src_b_dims.unwrap_or(default_dims),
+        )
+    };
+    let ar_p = (f64::from(dims_p.0.max(1)) / f64::from(dims_p.1.max(1))).clamp(0.25, 4.0);
+    let ar_s = (f64::from(dims_s.0.max(1)) / f64::from(dims_s.1.max(1))).clamp(0.25, 4.0);
+
+    let target_ar = match layout {
+        DualShareLayout::SideBySide => 2.0 * ar_p.max(ar_s).clamp(0.5, 2.5),
+        DualShareLayout::TopBottom => ar_p.min(ar_s).clamp(0.4, 3.0) / 2.0,
+        DualShareLayout::FocusSide => ar_p.clamp(0.4, 3.0) / 0.70,
+        DualShareLayout::PictureInPicture { .. } => unreachable!(),
+    };
+
+    let ideal_w = (pixel_budget as f64 * target_ar).sqrt();
+    let ideal_h = (pixel_budget as f64 / target_ar).sqrt();
+
+    let (clamped_w, clamped_h) = if ideal_w > f64::from(DUAL_CANVAS_MAX_WIDTH) {
+        let w = f64::from(DUAL_CANVAS_MAX_WIDTH);
+        (w, (w / target_ar).min(f64::from(DUAL_CANVAS_MAX_HEIGHT)))
+    } else if ideal_h > f64::from(DUAL_CANVAS_MAX_HEIGHT) {
+        let h = f64::from(DUAL_CANVAS_MAX_HEIGHT);
+        ((h * target_ar).min(f64::from(DUAL_CANVAS_MAX_WIDTH)), h)
+    } else {
+        (ideal_w, ideal_h)
+    };
+
+    let w_floor = round_down_16((clamped_w.floor() as u32).min(DUAL_CANVAS_MAX_WIDTH));
+    let w_ceil = round_up_16((clamped_w.ceil() as u32).min(DUAL_CANVAS_MAX_WIDTH))
+        .min(DUAL_CANVAS_MAX_WIDTH);
+    let h_floor = round_down_16((clamped_h.floor() as u32).min(DUAL_CANVAS_MAX_HEIGHT));
+    let h_ceil = round_up_16((clamped_h.ceil() as u32).min(DUAL_CANVAS_MAX_HEIGHT))
+        .min(DUAL_CANVAS_MAX_HEIGHT);
+
+    let candidates = [
+        (w_floor, h_floor),
+        (w_ceil, h_floor),
+        (w_floor, h_ceil),
+        (w_ceil, h_ceil),
+    ];
+
+    let mut best: Option<(u32, u32, u64, f64)> = None;
+    for (cw, ch) in candidates {
+        let area = u64::from(cw).saturating_mul(u64::from(ch));
+        if area > pixel_budget {
+            continue;
+        }
+        let ar_err = ((f64::from(cw) / f64::from(ch)) - target_ar).abs();
+        let replace = match best {
+            None => true,
+            Some((_, _, best_area, best_err)) => {
+                area > best_area || (area == best_area && ar_err < best_err)
+            }
+        };
+        if replace {
+            best = Some((cw, ch, area, ar_err));
+        }
+    }
+
+    if let Some((cw, ch, _, _)) = best {
+        return (cw, ch);
+    }
+
+    // Fallback for tiny test budgets where even floor*floor slightly exceeded budget.
+    let mut cw = w_floor;
+    let mut ch = h_floor;
+    while u64::from(cw).saturating_mul(u64::from(ch)) > pixel_budget
+        && (cw > DUAL_CANVAS_ALIGN || ch > DUAL_CANVAS_ALIGN)
+    {
+        if cw >= ch && cw > DUAL_CANVAS_ALIGN {
+            cw -= DUAL_CANVAS_ALIGN;
+        } else if ch > DUAL_CANVAS_ALIGN {
+            ch -= DUAL_CANVAS_ALIGN;
+        }
+    }
+    (cw, ch)
+}
+
 /// Computes exact, deterministic slot panes, aspect-fit destination rects, divider, and PiP border.
 pub fn compute_dual_layout_plan(
     canvas_w: u32,
@@ -858,6 +1005,56 @@ impl SlotFrameState {
     }
 }
 
+/// Fixed-point 1D bilinear interpolation tap (`w1` in `0..=256`, `w0 = 256 - w1`).
+#[derive(Debug, Default, Clone, Copy)]
+struct BilinearTap {
+    i0: u32,
+    i1: u32,
+    w1: u16,
+}
+
+/// Source pixel span `[start, end)` averaged for `> 2x` area-box downscaling.
+#[derive(Debug, Default, Clone, Copy)]
+struct BoxSpan {
+    start: u32,
+    end: u32,
+}
+
+/// Pre-allocated reusable scaling scratch buffers (zero per-frame heap allocations at 60 Hz).
+struct ScalerScratch {
+    x_taps: Vec<BilinearTap>,
+    uv_x_taps: Vec<BilinearTap>,
+    x_spans: Vec<BoxSpan>,
+    row_accum: Vec<[u32; 3]>,
+}
+
+impl ScalerScratch {
+    fn new(max_width: usize) -> Self {
+        let cap = max_width.max(2);
+        Self {
+            x_taps: vec![BilinearTap::default(); cap],
+            uv_x_taps: vec![BilinearTap::default(); cap],
+            x_spans: vec![BoxSpan::default(); cap],
+            row_accum: vec![[0u32; 3]; cap],
+        }
+    }
+
+    fn ensure_len(&mut self, len: usize) {
+        if self.x_taps.len() < len {
+            self.x_taps.resize(len, BilinearTap::default());
+        }
+        if self.uv_x_taps.len() < len {
+            self.uv_x_taps.resize(len, BilinearTap::default());
+        }
+        if self.x_spans.len() < len {
+            self.x_spans.resize(len, BoxSpan::default());
+        }
+        if self.row_accum.len() < len {
+            self.row_accum.resize(len, [0u32; 3]);
+        }
+    }
+}
+
 /// Pre-allocated, zero-allocation steady-state Dual-App video frame compositor.
 ///
 /// Accepts mixed `BGRA`, `NV12`, and `I420` source frames in Slot A and Slot B and emits
@@ -872,8 +1069,8 @@ pub struct DualFrameCompositor {
     output_pool: CompositorOutputPool,
     /// Pre-allocated scratch BGRA canvas used only when `output_format == PixelFormat::I420`.
     scratch_bgra: Vec<u8>,
-    /// Pre-allocated X-coordinate lookup table reused across every scanline blit.
-    x_lut: Vec<u32>,
+    /// Pre-allocated bilinear / area-box LUTs & row accumulator reused across every blit.
+    scaler: ScalerScratch,
     /// Cumulative number of heap allocations performed during `compose_frame` (for diagnostics/tests).
     steady_state_allocations: u64,
 }
@@ -908,7 +1105,7 @@ impl DualFrameCompositor {
         } else {
             Vec::new()
         };
-        let x_lut = vec![0u32; cw as usize];
+        let scaler = ScalerScratch::new(cw as usize);
         Self {
             canvas_width: cw,
             canvas_height: ch,
@@ -917,7 +1114,7 @@ impl DualFrameCompositor {
             slot_b: SlotFrameState::new(now),
             output_pool,
             scratch_bgra,
-            x_lut,
+            scaler,
             steady_state_allocations: 0,
         }
     }
@@ -961,11 +1158,7 @@ impl DualFrameCompositor {
             }
             self.scratch_bgra.resize(needed, 0);
         }
-        if self.x_lut.capacity() < cw as usize {
-            self.x_lut
-                .reserve_exact(cw as usize - self.x_lut.capacity());
-        }
-        self.x_lut.resize(cw as usize, 0);
+        self.scaler.ensure_len(cw as usize);
     }
 
     /// Ingests the latest captured frame for `slot` at timestamp `now`.
@@ -1120,7 +1313,7 @@ impl DualFrameCompositor {
                 ch,
                 plan.content,
                 dim_monochrome,
-                &mut self.x_lut,
+                &mut self.scaler,
             );
         }
 
@@ -1360,7 +1553,16 @@ fn run_compositor_loop(
     status_tx: flume::Sender<(DualShareSlotStatus, DualShareSlotStatus)>,
     control: Arc<DualCompositorControl>,
 ) {
-    let (init_w, init_h) = control.target_size();
+    let (init_base_w, init_base_h) = control.target_size();
+    let (init_w, init_h) = compute_tight_dual_canvas_size(
+        init_base_w,
+        init_base_h,
+        control.layout(),
+        control.focus_mode(),
+        control.swapped(),
+        None,
+        None,
+    );
     let mut compositor = DualFrameCompositor::new(init_w, init_h, PixelFormat::Bgra);
     let mut last_emitted_statuses = (DualShareSlotStatus::Waiting, DualShareSlotStatus::Waiting);
     let mut slot_a_open = true;
@@ -1421,12 +1623,21 @@ fn run_compositor_loop(
             break;
         }
 
-        // 3. Apply live canvas size / layout / focus / swap updates.
-        let (tw, th) = control.target_size();
-        compositor.resize(tw, th);
+        // 3. Apply live tight-packed canvas size / layout / focus / swap updates.
+        let (base_w, base_h) = control.target_size();
         let layout = control.layout();
         let focus_mode = control.focus_mode();
         let swapped = control.swapped();
+        let (tw, th) = compute_tight_dual_canvas_size(
+            base_w,
+            base_h,
+            layout,
+            focus_mode,
+            swapped,
+            compositor.slot_a.dims(),
+            compositor.slot_b.dims(),
+        );
+        compositor.resize(tw, th);
 
         // 4. Composite frame & push into outgoing encode pipeline.
         let (frame, statuses) =
@@ -1597,8 +1808,79 @@ fn draw_diagonal_hatch(canvas: &mut [u8], cw: u32, ch: u32, rect: CanvasRect, co
     }
 }
 
+/// Computes one fixed-point centered bilinear tap (`w1` in `0..=256`) mapping destination
+/// index `dst_idx` in `0..dst_len` to source range `0..src_len`.
+///
+/// At an exact `2x` downscale, produces exact 50/50 weights (`w1 == 128`) on adjacent pixel pairs,
+/// yielding exact 2x2 area-box averaging in 2D.
+#[inline]
+fn compute_bilinear_tap(dst_idx: usize, src_len: usize, dst_len: usize) -> BilinearTap {
+    if src_len <= 1 || dst_len == 0 {
+        return BilinearTap {
+            i0: 0,
+            i1: 0,
+            w1: 0,
+        };
+    }
+    let src_i = src_len as i64;
+    let dst_i = dst_len as i64;
+    // Pixel-center mapping: pos = ((dst_idx + 0.5) * src_len / dst_len) - 0.5
+    let num = (2 * (dst_idx as i64) + 1) * src_i - dst_i;
+    if num <= 0 {
+        return BilinearTap {
+            i0: 0,
+            i1: 0,
+            w1: 0,
+        };
+    }
+    let max_fixed = ((src_len - 1) as i64) << 8;
+    let fixed_q8 = (num * 128 + dst_i / 2) / dst_i;
+    if fixed_q8 >= max_fixed {
+        let last = (src_len - 1) as u32;
+        return BilinearTap {
+            i0: last,
+            i1: last,
+            w1: 0,
+        };
+    }
+    let i0 = (fixed_q8 >> 8) as u32;
+    let i1 = (i0 + 1).min((src_len - 1) as u32);
+    let w1 = (fixed_q8 & 0xFF) as u16;
+    BilinearTap { i0, i1, w1 }
+}
+
+fn fill_bilinear_taps(taps: &mut [BilinearTap], src_len: usize, dst_len: usize) {
+    for (dx, slot) in taps.iter_mut().enumerate().take(dst_len) {
+        *slot = compute_bilinear_tap(dx, src_len, dst_len);
+    }
+}
+
+fn fill_box_spans(spans: &mut [BoxSpan], src_len: usize, dst_len: usize) {
+    if src_len == 0 || dst_len == 0 {
+        return;
+    }
+    for (dx, slot) in spans.iter_mut().enumerate().take(dst_len) {
+        let start = ((dx * src_len) / dst_len).min(src_len - 1);
+        let end = (((dx + 1) * src_len) / dst_len).max(start + 1).min(src_len);
+        *slot = BoxSpan {
+            start: start as u32,
+            end: end as u32,
+        };
+    }
+}
+
+#[inline]
+fn bilinear_u8(p00: u8, p01: u8, p10: u8, p11: u8, wx1: u32, wy1: u32) -> u8 {
+    let wx0 = 256 - wx1;
+    let wy0 = 256 - wy1;
+    let top = u32::from(p00) * wx0 + u32::from(p01) * wx1;
+    let bot = u32::from(p10) * wx0 + u32::from(p11) * wx1;
+    ((top * wy0 + bot * wy1 + 32_768) >> 16) as u8
+}
+
 /// Blits `src` (`BGRA`, `NV12`, or `I420`) scaled into `dst_rect` on the tightly packed BGRA canvas
-/// using pre-allocated `x_lut` with zero heap allocations.
+/// using pre-allocated fixed-point bilinear (`<= 2x` scale) and area-box (`> 2x` downscale)
+/// filters with zero per-frame heap allocations.
 fn blit_scaled_frame_to_bgra(
     src: &RawVideoFrame,
     canvas: &mut [u8],
@@ -1606,7 +1888,7 @@ fn blit_scaled_frame_to_bgra(
     ch: u32,
     dst_rect: CanvasRect,
     dim_monochrome: bool,
-    x_lut: &mut [u32],
+    scaler: &mut ScalerScratch,
 ) {
     let x0 = dst_rect.x.min(cw) as usize;
     let y0 = dst_rect.y.min(ch) as usize;
@@ -1617,11 +1899,15 @@ fn blit_scaled_frame_to_bgra(
     if dst_w == 0 || dst_h == 0 || src.width() == 0 || src.height() == 0 {
         return;
     }
-    let lut_len = dst_w.min(x_lut.len());
+    let lut_len = dst_w.min(scaler.x_taps.len());
     let src_w = src.width() as usize;
     let src_h = src.height() as usize;
-    for (dx, slot) in x_lut[..lut_len].iter_mut().enumerate() {
-        *slot = ((dx * src_w) / dst_w).min(src_w - 1) as u32;
+    let use_area_box = src_w > dst_w.saturating_mul(2) || src_h > dst_h.saturating_mul(2);
+
+    if use_area_box {
+        fill_box_spans(&mut scaler.x_spans[..lut_len], src_w, dst_w);
+    } else {
+        fill_bilinear_taps(&mut scaler.x_taps[..lut_len], src_w, dst_w);
     }
 
     let dst_stride = (cw as usize) * 4;
@@ -1630,32 +1916,132 @@ fn blit_scaled_frame_to_bgra(
         PixelFormat::Bgra => {
             let Some(plane) = src.plane(0) else { return };
             let src_stride = src.stride(0) as usize;
-            let same_width = src_w == lut_len && !dim_monochrome;
-            for dy in 0..dst_h {
-                let sy = ((dy * src_h) / dst_h).min(src_h - 1);
-                let src_row = &plane[sy * src_stride..sy * src_stride + src_w * 4];
-                let dst_row = &mut canvas
-                    [(y0 + dy) * dst_stride + x0 * 4..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
-                if same_width {
-                    dst_row.copy_from_slice(&src_row[..lut_len * 4]);
-                } else if !dim_monochrome {
-                    for (dx, &sx) in x_lut[..lut_len].iter().enumerate() {
-                        let s = (sx as usize) * 4;
-                        let d = dx * 4;
-                        dst_row[d] = src_row[s];
-                        dst_row[d + 1] = src_row[s + 1];
-                        dst_row[d + 2] = src_row[s + 2];
-                        dst_row[d + 3] = 0xFF;
+            if src_w == lut_len && src_h == dst_h && !dim_monochrome {
+                for dy in 0..dst_h {
+                    let src_row = &plane[dy * src_stride..dy * src_stride + lut_len * 4];
+                    let dst_row = &mut canvas[(y0 + dy) * dst_stride + x0 * 4
+                        ..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
+                    dst_row.copy_from_slice(src_row);
+                }
+                return;
+            }
+
+            if use_area_box {
+                let x_spans = &scaler.x_spans[..lut_len];
+                let row_accum = &mut scaler.row_accum[..lut_len];
+                for dy in 0..dst_h {
+                    let sy_start = ((dy * src_h) / dst_h).min(src_h - 1);
+                    let sy_end = (((dy + 1) * src_h) / dst_h).max(sy_start + 1).min(src_h);
+                    let row_count = (sy_end - sy_start) as u32;
+                    for acc in row_accum.iter_mut() {
+                        *acc = [0, 0, 0];
                     }
-                } else {
-                    for (dx, &sx) in x_lut[..lut_len].iter().enumerate() {
-                        let s = (sx as usize) * 4;
+                    for sy in sy_start..sy_end {
+                        let src_row = &plane[sy * src_stride..sy * src_stride + src_w * 4];
+                        for (dx, span) in x_spans.iter().enumerate() {
+                            let mut sb = 0u32;
+                            let mut sg = 0u32;
+                            let mut sr = 0u32;
+                            for sx in (span.start as usize)..(span.end as usize) {
+                                let off = sx * 4;
+                                sb += u32::from(src_row[off]);
+                                sg += u32::from(src_row[off + 1]);
+                                sr += u32::from(src_row[off + 2]);
+                            }
+                            row_accum[dx][0] += sb;
+                            row_accum[dx][1] += sg;
+                            row_accum[dx][2] += sr;
+                        }
+                    }
+                    let dst_row = &mut canvas[(y0 + dy) * dst_stride + x0 * 4
+                        ..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
+                    for (dx, span) in x_spans.iter().enumerate() {
+                        let count = (span.end - span.start) * row_count;
+                        let half = count >> 1;
+                        let b = ((row_accum[dx][0] + half) / count) as u8;
+                        let g = ((row_accum[dx][1] + half) / count) as u8;
+                        let r = ((row_accum[dx][2] + half) / count) as u8;
                         let d = dx * 4;
-                        let luma = dim_mono_luma(src_row[s + 2], src_row[s + 1], src_row[s]);
-                        dst_row[d] = luma;
-                        dst_row[d + 1] = luma;
-                        dst_row[d + 2] = luma;
-                        dst_row[d + 3] = 0xFF;
+                        if dim_monochrome {
+                            let luma = dim_mono_luma(r, g, b);
+                            dst_row[d] = luma;
+                            dst_row[d + 1] = luma;
+                            dst_row[d + 2] = luma;
+                            dst_row[d + 3] = 0xFF;
+                        } else {
+                            dst_row[d] = b;
+                            dst_row[d + 1] = g;
+                            dst_row[d + 2] = r;
+                            dst_row[d + 3] = 0xFF;
+                        }
+                    }
+                }
+            } else {
+                let x_taps = &scaler.x_taps[..lut_len];
+                for dy in 0..dst_h {
+                    let y_tap = compute_bilinear_tap(dy, src_h, dst_h);
+                    let wy1 = u32::from(y_tap.w1);
+                    let row0 = &plane[(y_tap.i0 as usize) * src_stride
+                        ..(y_tap.i0 as usize) * src_stride + src_w * 4];
+                    let row1 = &plane[(y_tap.i1 as usize) * src_stride
+                        ..(y_tap.i1 as usize) * src_stride + src_w * 4];
+                    let dst_row = &mut canvas[(y0 + dy) * dst_stride + x0 * 4
+                        ..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
+                    if !dim_monochrome {
+                        for (dx, tap) in x_taps.iter().enumerate() {
+                            let wx1 = u32::from(tap.w1);
+                            let s0 = (tap.i0 as usize) * 4;
+                            let s1 = (tap.i1 as usize) * 4;
+                            let d = dx * 4;
+                            dst_row[d] =
+                                bilinear_u8(row0[s0], row0[s1], row1[s0], row1[s1], wx1, wy1);
+                            dst_row[d + 1] = bilinear_u8(
+                                row0[s0 + 1],
+                                row0[s1 + 1],
+                                row1[s0 + 1],
+                                row1[s1 + 1],
+                                wx1,
+                                wy1,
+                            );
+                            dst_row[d + 2] = bilinear_u8(
+                                row0[s0 + 2],
+                                row0[s1 + 2],
+                                row1[s0 + 2],
+                                row1[s1 + 2],
+                                wx1,
+                                wy1,
+                            );
+                            dst_row[d + 3] = 0xFF;
+                        }
+                    } else {
+                        for (dx, tap) in x_taps.iter().enumerate() {
+                            let wx1 = u32::from(tap.w1);
+                            let s0 = (tap.i0 as usize) * 4;
+                            let s1 = (tap.i1 as usize) * 4;
+                            let b = bilinear_u8(row0[s0], row0[s1], row1[s0], row1[s1], wx1, wy1);
+                            let g = bilinear_u8(
+                                row0[s0 + 1],
+                                row0[s1 + 1],
+                                row1[s0 + 1],
+                                row1[s1 + 1],
+                                wx1,
+                                wy1,
+                            );
+                            let r = bilinear_u8(
+                                row0[s0 + 2],
+                                row0[s1 + 2],
+                                row1[s0 + 2],
+                                row1[s1 + 2],
+                                wx1,
+                                wy1,
+                            );
+                            let luma = dim_mono_luma(r, g, b);
+                            let d = dx * 4;
+                            dst_row[d] = luma;
+                            dst_row[d + 1] = luma;
+                            dst_row[d + 2] = luma;
+                            dst_row[d + 3] = 0xFF;
+                        }
                     }
                 }
             }
@@ -1666,31 +2052,129 @@ fn blit_scaled_frame_to_bgra(
             };
             let sy_stride = src.stride(0) as usize;
             let suv_stride = src.stride(1) as usize;
-            for dy in 0..dst_h {
-                let sy = ((dy * src_h) / dst_h).min(src_h - 1);
-                let y_row = &y_plane[sy * sy_stride..];
-                let uv_row = &uv_plane[(sy / 2) * suv_stride..];
-                let dst_row = &mut canvas
-                    [(y0 + dy) * dst_stride + x0 * 4..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
-                for (dx, &sx) in x_lut[..lut_len].iter().enumerate() {
-                    let s = sx as usize;
-                    let yv = y_row[s];
-                    let uv_idx = (s & !1).min(suv_stride.saturating_sub(2));
-                    let uv_u = uv_row[uv_idx];
-                    let uv_v = uv_row[uv_idx + 1];
-                    let (b, g, r) = yuv_to_bgr_bt601(yv, uv_u, uv_v);
-                    let d = dx * 4;
-                    if dim_monochrome {
-                        let luma = dim_mono_luma(r, g, b);
-                        dst_row[d] = luma;
-                        dst_row[d + 1] = luma;
-                        dst_row[d + 2] = luma;
-                        dst_row[d + 3] = 0xFF;
-                    } else {
-                        dst_row[d] = b;
-                        dst_row[d + 1] = g;
-                        dst_row[d + 2] = r;
-                        dst_row[d + 3] = 0xFF;
+            let uv_w = (src_w / 2).max(1);
+            let uv_h = (src_h / 2).max(1);
+            if use_area_box {
+                let x_spans = &scaler.x_spans[..lut_len];
+                for dy in 0..dst_h {
+                    let sy_start = ((dy * src_h) / dst_h).min(src_h - 1);
+                    let sy_end = (((dy + 1) * src_h) / dst_h).max(sy_start + 1).min(src_h);
+                    let cy_start = (sy_start / 2).min(uv_h - 1);
+                    let cy_end = sy_end.div_ceil(2).max(cy_start + 1).min(uv_h);
+                    let dst_row = &mut canvas[(y0 + dy) * dst_stride + x0 * 4
+                        ..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
+                    for (dx, span) in x_spans.iter().enumerate() {
+                        let sx_start = span.start as usize;
+                        let sx_end = span.end as usize;
+                        let mut sum_y = 0u32;
+                        for sy in sy_start..sy_end {
+                            let y_row = &y_plane[sy * sy_stride..];
+                            for &yv in &y_row[sx_start..sx_end] {
+                                sum_y += u32::from(yv);
+                            }
+                        }
+                        let y_cnt = ((sy_end - sy_start) * (sx_end - sx_start)) as u32;
+                        let y_avg = ((sum_y + (y_cnt >> 1)) / y_cnt) as u8;
+
+                        let cx_start = (sx_start / 2).min(uv_w - 1);
+                        let cx_end = sx_end.div_ceil(2).max(cx_start + 1).min(uv_w);
+                        let mut sum_u = 0u32;
+                        let mut sum_v = 0u32;
+                        for cy in cy_start..cy_end {
+                            let uv_row = &uv_plane[cy * suv_stride..];
+                            for cx in cx_start..cx_end {
+                                let off = (cx * 2).min(suv_stride.saturating_sub(2));
+                                sum_u += u32::from(uv_row[off]);
+                                sum_v += u32::from(uv_row[off + 1]);
+                            }
+                        }
+                        let uv_cnt = ((cy_end - cy_start) * (cx_end - cx_start)) as u32;
+                        let u_avg = ((sum_u + (uv_cnt >> 1)) / uv_cnt) as u8;
+                        let v_avg = ((sum_v + (uv_cnt >> 1)) / uv_cnt) as u8;
+
+                        let (b, g, r) = yuv_to_bgr_bt601(y_avg, u_avg, v_avg);
+                        let d = dx * 4;
+                        if dim_monochrome {
+                            let luma = dim_mono_luma(r, g, b);
+                            dst_row[d] = luma;
+                            dst_row[d + 1] = luma;
+                            dst_row[d + 2] = luma;
+                            dst_row[d + 3] = 0xFF;
+                        } else {
+                            dst_row[d] = b;
+                            dst_row[d + 1] = g;
+                            dst_row[d + 2] = r;
+                            dst_row[d + 3] = 0xFF;
+                        }
+                    }
+                }
+            } else {
+                fill_bilinear_taps(&mut scaler.uv_x_taps[..lut_len], uv_w, dst_w);
+                let x_taps = &scaler.x_taps[..lut_len];
+                let uv_x_taps = &scaler.uv_x_taps[..lut_len];
+                let max_uv_off = suv_stride.saturating_sub(2);
+                for dy in 0..dst_h {
+                    let y_tap = compute_bilinear_tap(dy, src_h, dst_h);
+                    let wy1 = u32::from(y_tap.w1);
+                    let y_row0 = &y_plane[(y_tap.i0 as usize) * sy_stride..];
+                    let y_row1 = &y_plane[(y_tap.i1 as usize) * sy_stride..];
+
+                    let cy_tap = compute_bilinear_tap(dy, uv_h, dst_h);
+                    let cwy1 = u32::from(cy_tap.w1);
+                    let uv_row0 = &uv_plane[(cy_tap.i0 as usize) * suv_stride..];
+                    let uv_row1 = &uv_plane[(cy_tap.i1 as usize) * suv_stride..];
+
+                    let dst_row = &mut canvas[(y0 + dy) * dst_stride + x0 * 4
+                        ..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
+                    for dx in 0..lut_len {
+                        let yt = x_taps[dx];
+                        let wx1 = u32::from(yt.w1);
+                        let yi0 = yt.i0 as usize;
+                        let yi1 = yt.i1 as usize;
+                        let yv = bilinear_u8(
+                            y_row0[yi0],
+                            y_row0[yi1],
+                            y_row1[yi0],
+                            y_row1[yi1],
+                            wx1,
+                            wy1,
+                        );
+
+                        let uvt = uv_x_taps[dx];
+                        let cwx1 = u32::from(uvt.w1);
+                        let c0 = ((uvt.i0 as usize) * 2).min(max_uv_off);
+                        let c1 = ((uvt.i1 as usize) * 2).min(max_uv_off);
+                        let uv_u = bilinear_u8(
+                            uv_row0[c0],
+                            uv_row0[c1],
+                            uv_row1[c0],
+                            uv_row1[c1],
+                            cwx1,
+                            cwy1,
+                        );
+                        let uv_v = bilinear_u8(
+                            uv_row0[c0 + 1],
+                            uv_row0[c1 + 1],
+                            uv_row1[c0 + 1],
+                            uv_row1[c1 + 1],
+                            cwx1,
+                            cwy1,
+                        );
+
+                        let (b, g, r) = yuv_to_bgr_bt601(yv, uv_u, uv_v);
+                        let d = dx * 4;
+                        if dim_monochrome {
+                            let luma = dim_mono_luma(r, g, b);
+                            dst_row[d] = luma;
+                            dst_row[d + 1] = luma;
+                            dst_row[d + 2] = luma;
+                            dst_row[d + 3] = 0xFF;
+                        } else {
+                            dst_row[d] = b;
+                            dst_row[d + 1] = g;
+                            dst_row[d + 2] = r;
+                            dst_row[d + 3] = 0xFF;
+                        }
                     }
                 }
             }
@@ -1704,29 +2188,118 @@ fn blit_scaled_frame_to_bgra(
             let sy_stride = src.stride(0) as usize;
             let su_stride = src.stride(1) as usize;
             let sv_stride = src.stride(2) as usize;
-            for dy in 0..dst_h {
-                let sy = ((dy * src_h) / dst_h).min(src_h - 1);
-                let y_row = &y_plane[sy * sy_stride..];
-                let u_row = &u_plane[(sy / 2) * su_stride..];
-                let v_row = &v_plane[(sy / 2) * sv_stride..];
-                let dst_row = &mut canvas
-                    [(y0 + dy) * dst_stride + x0 * 4..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
-                for (dx, &sx) in x_lut[..lut_len].iter().enumerate() {
-                    let s = sx as usize;
-                    let cs = s / 2;
-                    let (b, g, r) = yuv_to_bgr_bt601(y_row[s], u_row[cs], v_row[cs]);
-                    let d = dx * 4;
-                    if dim_monochrome {
-                        let luma = dim_mono_luma(r, g, b);
-                        dst_row[d] = luma;
-                        dst_row[d + 1] = luma;
-                        dst_row[d + 2] = luma;
-                        dst_row[d + 3] = 0xFF;
-                    } else {
-                        dst_row[d] = b;
-                        dst_row[d + 1] = g;
-                        dst_row[d + 2] = r;
-                        dst_row[d + 3] = 0xFF;
+            let uv_w = (src_w / 2).max(1);
+            let uv_h = (src_h / 2).max(1);
+            if use_area_box {
+                let x_spans = &scaler.x_spans[..lut_len];
+                for dy in 0..dst_h {
+                    let sy_start = ((dy * src_h) / dst_h).min(src_h - 1);
+                    let sy_end = (((dy + 1) * src_h) / dst_h).max(sy_start + 1).min(src_h);
+                    let cy_start = (sy_start / 2).min(uv_h - 1);
+                    let cy_end = sy_end.div_ceil(2).max(cy_start + 1).min(uv_h);
+                    let dst_row = &mut canvas[(y0 + dy) * dst_stride + x0 * 4
+                        ..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
+                    for (dx, span) in x_spans.iter().enumerate() {
+                        let sx_start = span.start as usize;
+                        let sx_end = span.end as usize;
+                        let mut sum_y = 0u32;
+                        for sy in sy_start..sy_end {
+                            let y_row = &y_plane[sy * sy_stride..];
+                            for &yv in &y_row[sx_start..sx_end] {
+                                sum_y += u32::from(yv);
+                            }
+                        }
+                        let y_cnt = ((sy_end - sy_start) * (sx_end - sx_start)) as u32;
+                        let y_avg = ((sum_y + (y_cnt >> 1)) / y_cnt) as u8;
+
+                        let cx_start = (sx_start / 2).min(uv_w - 1);
+                        let cx_end = sx_end.div_ceil(2).max(cx_start + 1).min(uv_w);
+                        let mut sum_u = 0u32;
+                        let mut sum_v = 0u32;
+                        for cy in cy_start..cy_end {
+                            let u_row = &u_plane[cy * su_stride..];
+                            let v_row = &v_plane[cy * sv_stride..];
+                            for cx in cx_start..cx_end {
+                                sum_u += u32::from(u_row[cx]);
+                                sum_v += u32::from(v_row[cx]);
+                            }
+                        }
+                        let uv_cnt = ((cy_end - cy_start) * (cx_end - cx_start)) as u32;
+                        let u_avg = ((sum_u + (uv_cnt >> 1)) / uv_cnt) as u8;
+                        let v_avg = ((sum_v + (uv_cnt >> 1)) / uv_cnt) as u8;
+
+                        let (b, g, r) = yuv_to_bgr_bt601(y_avg, u_avg, v_avg);
+                        let d = dx * 4;
+                        if dim_monochrome {
+                            let luma = dim_mono_luma(r, g, b);
+                            dst_row[d] = luma;
+                            dst_row[d + 1] = luma;
+                            dst_row[d + 2] = luma;
+                            dst_row[d + 3] = 0xFF;
+                        } else {
+                            dst_row[d] = b;
+                            dst_row[d + 1] = g;
+                            dst_row[d + 2] = r;
+                            dst_row[d + 3] = 0xFF;
+                        }
+                    }
+                }
+            } else {
+                fill_bilinear_taps(&mut scaler.uv_x_taps[..lut_len], uv_w, dst_w);
+                let x_taps = &scaler.x_taps[..lut_len];
+                let uv_x_taps = &scaler.uv_x_taps[..lut_len];
+                for dy in 0..dst_h {
+                    let y_tap = compute_bilinear_tap(dy, src_h, dst_h);
+                    let wy1 = u32::from(y_tap.w1);
+                    let y_row0 = &y_plane[(y_tap.i0 as usize) * sy_stride..];
+                    let y_row1 = &y_plane[(y_tap.i1 as usize) * sy_stride..];
+
+                    let cy_tap = compute_bilinear_tap(dy, uv_h, dst_h);
+                    let cwy1 = u32::from(cy_tap.w1);
+                    let u_row0 = &u_plane[(cy_tap.i0 as usize) * su_stride..];
+                    let u_row1 = &u_plane[(cy_tap.i1 as usize) * su_stride..];
+                    let v_row0 = &v_plane[(cy_tap.i0 as usize) * sv_stride..];
+                    let v_row1 = &v_plane[(cy_tap.i1 as usize) * sv_stride..];
+
+                    let dst_row = &mut canvas[(y0 + dy) * dst_stride + x0 * 4
+                        ..(y0 + dy) * dst_stride + (x0 + lut_len) * 4];
+                    for dx in 0..lut_len {
+                        let yt = x_taps[dx];
+                        let wx1 = u32::from(yt.w1);
+                        let yi0 = yt.i0 as usize;
+                        let yi1 = yt.i1 as usize;
+                        let yv = bilinear_u8(
+                            y_row0[yi0],
+                            y_row0[yi1],
+                            y_row1[yi0],
+                            y_row1[yi1],
+                            wx1,
+                            wy1,
+                        );
+
+                        let uvt = uv_x_taps[dx];
+                        let cwx1 = u32::from(uvt.w1);
+                        let c0 = uvt.i0 as usize;
+                        let c1 = uvt.i1 as usize;
+                        let uv_u =
+                            bilinear_u8(u_row0[c0], u_row0[c1], u_row1[c0], u_row1[c1], cwx1, cwy1);
+                        let uv_v =
+                            bilinear_u8(v_row0[c0], v_row0[c1], v_row1[c0], v_row1[c1], cwx1, cwy1);
+
+                        let (b, g, r) = yuv_to_bgr_bt601(yv, uv_u, uv_v);
+                        let d = dx * 4;
+                        if dim_monochrome {
+                            let luma = dim_mono_luma(r, g, b);
+                            dst_row[d] = luma;
+                            dst_row[d + 1] = luma;
+                            dst_row[d + 2] = luma;
+                            dst_row[d + 3] = 0xFF;
+                        } else {
+                            dst_row[d] = b;
+                            dst_row[d + 1] = g;
+                            dst_row[d + 2] = r;
+                            dst_row[d + 3] = 0xFF;
+                        }
                     }
                 }
             }
@@ -2354,12 +2927,21 @@ mod tests {
             )
         );
 
-        // Compositor keeps emitting frames for the healthy remaining Slot A.
+        // Compositor keeps emitting frames for the healthy remaining Slot A with tight-packed dims.
         let f_after = tokio::time::timeout(Duration::from_secs(2), started.output_frames.recv())
             .await
             .expect("frame after Slot B disconnect")
             .expect("output channel still open");
-        assert_eq!((f_after.width(), f_after.height()), (320, 180));
+        let expected_dims = compute_tight_dual_canvas_size(
+            320,
+            180,
+            DualShareLayout::SideBySide,
+            DualShareFocusMode::Composite,
+            false,
+            Some((160, 90)),
+            Some((160, 90)),
+        );
+        assert_eq!((f_after.width(), f_after.height()), expected_dims);
 
         started.session.stop_async().await;
         drop(tx_a);
@@ -2469,7 +3051,16 @@ mod tests {
             .expect("first composited frame")
             .expect("open channel");
         assert_eq!(f0.format(), PixelFormat::Bgra);
-        assert_eq!((f0.width(), f0.height()), (320, 180));
+        let expected_sbs = compute_tight_dual_canvas_size(
+            320,
+            180,
+            DualShareLayout::SideBySide,
+            DualShareFocusMode::Composite,
+            false,
+            Some((160, 90)),
+            Some((160, 90)),
+        );
+        assert_eq!((f0.width(), f0.height()), expected_sbs);
 
         // Live layout switch + swap + solo update without restarting the compositor thread.
         started.control.update_layout_state(
@@ -2497,15 +3088,306 @@ mod tests {
             .replace_slot_receiver(DualShareSlot::SlotB, rx_b2);
         drop(tx_b);
 
-        let f1 = tokio::time::timeout(Duration::from_secs(2), started.output_frames.recv())
-            .await
-            .expect("frame after slot B replace")
-            .expect("still open");
-        assert_eq!((f1.width(), f1.height()), (320, 180));
+        let expected_pip = compute_tight_dual_canvas_size(
+            320,
+            180,
+            DualShareLayout::PictureInPicture {
+                corner: PipCorner::TopLeft,
+                scale: PipScale::Small,
+            },
+            DualShareFocusMode::Composite,
+            true,
+            Some((160, 90)),
+            Some((160, 90)),
+        );
+        let mut saw_pip_dims = false;
+        for _ in 0..8 {
+            let f1 = tokio::time::timeout(Duration::from_secs(2), started.output_frames.recv())
+                .await
+                .expect("frame after slot B replace")
+                .expect("still open");
+            if (f1.width(), f1.height()) == expected_pip {
+                saw_pip_dims = true;
+                break;
+            }
+        }
+        assert!(
+            saw_pip_dims,
+            "live layout switch to PiP must resize output canvas to {expected_pip:?} with zero restart"
+        );
 
         // Deterministic stop joins the thread cleanly.
         started.session.stop_async().await;
         drop(tx_a);
         drop(tx_b2);
+    }
+
+    #[test]
+    fn bilinear_and_area_box_downscaler_averages_checkerboard_with_zero_steady_state_allocs() {
+        let t0 = Instant::now();
+
+        // Build a 1px black/white checkerboard (0 / 255) in BGRA, NV12, and I420.
+        // Nearest-neighbor downscaling at 2x or 3x aliases to pure 0 or 255; bilinear/area-box
+        // produces smooth averaged grays (~128).
+        let make_checker_bgra = |w: u32, h: u32| -> RawVideoFrame {
+            let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let v = if ((x + y) & 1) == 0 { 0u8 } else { 255u8 };
+                    let off = (y * w as usize + x) * 4;
+                    data[off] = v;
+                    data[off + 1] = v;
+                    data[off + 2] = v;
+                    data[off + 3] = 0xFF;
+                }
+            }
+            RawVideoFrame::new(PixelFormat::Bgra, w, h, [w * 4, 0, 0], data, 1).unwrap()
+        };
+        let make_checker_i420 = |w: u32, h: u32| -> RawVideoFrame {
+            let mut y_plane = vec![0u8; (w * h) as usize];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    y_plane[y * w as usize + x] = if ((x + y) & 1) == 0 { 16u8 } else { 235u8 };
+                }
+            }
+            let u_plane = vec![128u8; ((w / 2) * (h / 2)) as usize];
+            let v_plane = vec![128u8; ((w / 2) * (h / 2)) as usize];
+            RawVideoFrame::from_planes(
+                PixelFormat::I420,
+                w,
+                h,
+                &[(&y_plane, w), (&u_plane, w / 2), (&v_plane, w / 2)],
+                2,
+            )
+            .unwrap()
+        };
+        let make_checker_nv12 = |w: u32, h: u32| -> RawVideoFrame {
+            let mut y_plane = vec![0u8; (w * h) as usize];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    y_plane[y * w as usize + x] = if ((x + y) & 1) == 0 { 16u8 } else { 235u8 };
+                }
+            }
+            let uv_plane = vec![128u8; (w * (h / 2)) as usize];
+            RawVideoFrame::from_planes(PixelFormat::Nv12, w, h, &[(&y_plane, w), (&uv_plane, w)], 3)
+                .unwrap()
+        };
+
+        // 1. 2x bilinear path (320x180 -> ~159x90 per slot on 320x90 canvas):
+        let mut comp_2x = DualFrameCompositor::new_at(320, 90, PixelFormat::Bgra, t0);
+        comp_2x.update_slot_frame(DualShareSlot::SlotA, make_checker_bgra(320, 180), t0);
+        comp_2x.update_slot_frame(DualShareSlot::SlotB, make_checker_nv12(320, 180), t0);
+        let (out_2x, _) = comp_2x.compose_frame(
+            DualShareLayout::SideBySide,
+            DualShareFocusMode::Composite,
+            false,
+            t0,
+            16_666,
+        );
+        let stride_2x = out_2x.width() as usize * 4;
+        // Sample center of Slot A (BGRA) and Slot B (NV12) — must be averaged gray (~128), not 0 or 255.
+        let pa = &out_2x.as_bytes()[45 * stride_2x + 80 * 4..45 * stride_2x + 80 * 4 + 3];
+        let pb = &out_2x.as_bytes()[45 * stride_2x + 240 * 4..45 * stride_2x + 240 * 4 + 3];
+        assert!(
+            (110..=146).contains(&pa[0])
+                && (110..=146).contains(&pa[1])
+                && (110..=146).contains(&pa[2]),
+            "2x bilinear BGRA checkerboard must average near 128, got {pa:?}"
+        );
+        assert!(
+            (110..=146).contains(&pb[0])
+                && (110..=146).contains(&pb[1])
+                && (110..=146).contains(&pb[2]),
+            "2x bilinear NV12 checkerboard must average near 128, got {pb:?}"
+        );
+        drop(out_2x);
+
+        // 2. 3x area-box path (480x270 -> ~159x90 per slot on 320x90 canvas) with I420 + BGRA:
+        comp_2x.update_slot_frame(DualShareSlot::SlotA, make_checker_bgra(480, 270), t0);
+        comp_2x.update_slot_frame(DualShareSlot::SlotB, make_checker_i420(480, 270), t0);
+        for tick in 1..=120u64 {
+            let now = t0 + Duration::from_millis(tick * 16);
+            let (out_3x, _) = comp_2x.compose_frame(
+                DualShareLayout::SideBySide,
+                DualShareFocusMode::Composite,
+                false,
+                now,
+                tick * 16_666,
+            );
+            if tick == 1 {
+                let pa3 = &out_3x.as_bytes()[45 * stride_2x + 80 * 4..45 * stride_2x + 80 * 4 + 3];
+                let pb3 =
+                    &out_3x.as_bytes()[45 * stride_2x + 240 * 4..45 * stride_2x + 240 * 4 + 3];
+                assert!(
+                    (100..=156).contains(&pa3[0]),
+                    "3x area-box BGRA checkerboard must average smoothly, got {pa3:?}"
+                );
+                assert!(
+                    (100..=156).contains(&pb3[0]),
+                    "3x area-box I420 checkerboard must average smoothly, got {pb3:?}"
+                );
+            }
+            drop(out_3x);
+        }
+        assert_eq!(
+            comp_2x.steady_state_allocations(),
+            0,
+            "60 Hz bilinear/area-box compositing must perform ZERO steady-state heap allocations"
+        );
+    }
+
+    #[test]
+    fn tight_packed_dual_canvas_math_respects_budgets_alignment_and_eliminates_letterbox() {
+        let presets = [
+            ("720p", 1280u32, 720u32),
+            ("1080p", 1920u32, 1080u32),
+            ("1440p", 2560u32, 1440u32),
+        ];
+        let src_16_9 = (1920u32, 1080u32);
+
+        for (label, base_w, base_h) in presets {
+            let budget = u64::from(base_w) * u64::from(base_h);
+            for (layout, focus) in [
+                (DualShareLayout::SideBySide, DualShareFocusMode::Composite),
+                (DualShareLayout::TopBottom, DualShareFocusMode::Composite),
+                (DualShareLayout::FocusSide, DualShareFocusMode::Composite),
+                (
+                    DualShareLayout::PictureInPicture {
+                        corner: PipCorner::BottomRight,
+                        scale: PipScale::Medium,
+                    },
+                    DualShareFocusMode::Composite,
+                ),
+                (DualShareLayout::SideBySide, DualShareFocusMode::SoloA),
+                (DualShareLayout::SideBySide, DualShareFocusMode::SoloB),
+            ] {
+                let (cw, ch) = compute_tight_dual_canvas_size(
+                    base_w,
+                    base_h,
+                    layout,
+                    focus,
+                    false,
+                    Some(src_16_9),
+                    Some(src_16_9),
+                );
+                assert_eq!(
+                    cw % DUAL_CANVAS_ALIGN,
+                    0,
+                    "{label} {layout:?}/{focus:?} width {cw} must be multiple of 16"
+                );
+                assert_eq!(
+                    ch % DUAL_CANVAS_ALIGN,
+                    0,
+                    "{label} {layout:?}/{focus:?} height {ch} must be multiple of 16"
+                );
+                assert!(
+                    cw <= DUAL_CANVAS_MAX_WIDTH && ch <= DUAL_CANVAS_MAX_HEIGHT,
+                    "{label} {layout:?}/{focus:?} dims {cw}x{ch} exceed encoder-safe limits"
+                );
+                assert!(
+                    u64::from(cw) * u64::from(ch) <= budget,
+                    "{label} {layout:?}/{focus:?} pixels {}x{} exceed preset budget {budget}",
+                    cw,
+                    ch
+                );
+            }
+        }
+
+        // 1080p SideBySide with two 16:9 sources -> 2560x720 with >= 1260x700 per slot and ~0 dead bars.
+        let (sbs_w, sbs_h) = compute_tight_dual_canvas_size(
+            1920,
+            1080,
+            DualShareLayout::SideBySide,
+            DualShareFocusMode::Composite,
+            false,
+            Some(src_16_9),
+            Some(src_16_9),
+        );
+        assert_eq!((sbs_w, sbs_h), (2560, 720));
+        let sbs_plan = compute_dual_layout_plan(
+            sbs_w,
+            sbs_h,
+            DualShareLayout::SideBySide,
+            DualShareFocusMode::Composite,
+            false,
+            Some(src_16_9),
+            Some(src_16_9),
+        );
+        let sbs_sec = sbs_plan.secondary.expect("secondary slot");
+        assert!(
+            sbs_plan.primary.content.width >= 1260 && sbs_plan.primary.content.height >= 700,
+            "1080p SideBySide Slot A must be >= 1260x700, got {:?}",
+            sbs_plan.primary.content
+        );
+        assert!(
+            sbs_sec.content.width >= 1260 && sbs_sec.content.height >= 700,
+            "1080p SideBySide Slot B must be >= 1260x700, got {:?}",
+            sbs_sec.content
+        );
+        assert!(
+            sbs_plan.primary.pane.height - sbs_plan.primary.content.height <= 4,
+            "SideBySide must eliminate top/bottom black bars"
+        );
+
+        // 1080p TopBottom with two 16:9 sources -> zero large left/right black bars.
+        let (tb_w, tb_h) = compute_tight_dual_canvas_size(
+            1920,
+            1080,
+            DualShareLayout::TopBottom,
+            DualShareFocusMode::Composite,
+            false,
+            Some(src_16_9),
+            Some(src_16_9),
+        );
+        let tb_plan = compute_dual_layout_plan(
+            tb_w,
+            tb_h,
+            DualShareLayout::TopBottom,
+            DualShareFocusMode::Composite,
+            false,
+            Some(src_16_9),
+            Some(src_16_9),
+        );
+        assert!(
+            tb_plan.primary.content.width >= 1260 && tb_plan.primary.content.height >= 700,
+            "1080p TopBottom slots must exceed 1260x700, got {:?}",
+            tb_plan.primary.content
+        );
+        assert!(
+            tb_plan.primary.pane.width - tb_plan.primary.content.width <= 16,
+            "TopBottom must eliminate dead left/right letterbox bars, pane={:?} content={:?}",
+            tb_plan.primary.pane,
+            tb_plan.primary.content
+        );
+
+        // 1080p FocusSide (70/30) with two 16:9 sources -> 2304x896 with zero top/bottom bars on primary.
+        let (fs_w, fs_h) = compute_tight_dual_canvas_size(
+            1920,
+            1080,
+            DualShareLayout::FocusSide,
+            DualShareFocusMode::Composite,
+            false,
+            Some(src_16_9),
+            Some(src_16_9),
+        );
+        assert_eq!((fs_w, fs_h), (2304, 896));
+        let fs_plan = compute_dual_layout_plan(
+            fs_w,
+            fs_h,
+            DualShareLayout::FocusSide,
+            DualShareFocusMode::Composite,
+            false,
+            Some(src_16_9),
+            Some(src_16_9),
+        );
+        assert_eq!(
+            fs_plan.primary.content.height, fs_h,
+            "FocusSide primary pane must fill full vertical height with zero top/bottom black bars"
+        );
+        assert!(
+            fs_plan.primary.content.width >= 1580,
+            "FocusSide primary pane must get substantial pixel upgrade, got {:?}",
+            fs_plan.primary.content
+        );
     }
 }

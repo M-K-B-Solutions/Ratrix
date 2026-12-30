@@ -951,17 +951,50 @@ impl RatrixShell {
             ));
             self.sync_video_viewport_visibility(window, cx);
             cx.notify();
-        } else if self.encoder_rack_open {
-            self.dispatch_rtc(RtcViewCommand::TriggerKeybindAction(
-                crate::keybindings::KeybindAction::ToggleScreenshare,
-            ));
-            self.close_encoder_rack(cx);
         } else {
+            // Direct entire-screen Quick-Share start via persisted QuickShareDefaults
+            // (does NOT open Encoder Rack).
+            self.encoder_rack_open = false;
+            self.quick_share_modal_open = false;
             self.dispatch_rtc(RtcViewCommand::TriggerKeybindAction(
                 crate::keybindings::KeybindAction::ToggleScreenshare,
             ));
-            self.open_encoder_rack(EncoderRackTab::Encoder, cx);
+            cx.notify();
         }
+    }
+
+    pub fn open_quick_share_config_modal(&mut self, cx: &mut Context<Self>) {
+        self.keybind_recorder.cancel();
+        self.quick_share_form
+            .hydrate_from(&self.rtc_state.quick_share, cx);
+        self.quick_share_modal_open = true;
+        self.dispatch_rtc(RtcViewCommand::ProbeRuntimeEncoders);
+        self.dispatch_rtc(RtcViewCommand::RefreshCaptureTargets);
+        cx.notify();
+    }
+
+    pub fn close_quick_share_config_modal(&mut self, cx: &mut Context<Self>) {
+        if self.quick_share_modal_open {
+            self.quick_share_modal_open = false;
+            self.quick_share_form.validation_error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn save_quick_share_defaults(&mut self, cx: &mut Context<Self>) {
+        match self
+            .quick_share_form
+            .build_validated(&self.rtc_state.hardware, cx)
+        {
+            Ok(saved) => {
+                self.dispatch_rtc(RtcViewCommand::SaveQuickShareDefaults(saved));
+                self.quick_share_modal_open = false;
+            }
+            Err(err) => {
+                self.quick_share_form.validation_error = Some(err);
+            }
+        }
+        cx.notify();
     }
 
     pub fn toggle_local_screenshare_audio(&mut self) {
@@ -1016,6 +1049,32 @@ impl RatrixShell {
             .toggle_app(&app_id);
         self.encoder_rack_form.draft.audio_filter = next.clone();
         self.dispatch_rtc(crate::views::encoder_rack::build_update_audio_filter_command(&next));
+        cx.notify();
+    }
+
+    /// Stages audio filter mode changes inside the Encoder Rack draft without dispatching live
+    /// RTC commands until the user clicks `[Apply Changes]`.
+    pub fn stage_encoder_rack_audio_filter_mode(
+        &mut self,
+        mode: crate::rtc_bridge::UiScreenshareAudioFilterMode,
+        cx: &mut Context<Self>,
+    ) {
+        crate::views::encoder_rack::stage_draft_audio_filter_mode(
+            &mut self.encoder_rack_form.draft,
+            &mut self.encoder_rack_form.audio_filter_picker,
+            mode,
+        );
+        cx.notify();
+    }
+
+    /// Stages per-app checkbox toggles inside the Encoder Rack draft without dispatching live
+    /// RTC commands until the user clicks `[Apply Changes]`.
+    pub fn stage_encoder_rack_audio_app(&mut self, app_id: String, cx: &mut Context<Self>) {
+        crate::views::encoder_rack::stage_draft_audio_filter_app(
+            &mut self.encoder_rack_form.draft,
+            &mut self.encoder_rack_form.audio_filter_picker,
+            &app_id,
+        );
         cx.notify();
     }
 
@@ -1135,21 +1194,6 @@ impl RatrixShell {
         }
     }
 
-    pub fn apply_dual_share_audio_pairing(
-        &mut self,
-        pairing: crate::rtc_bridge::UiDualShareAudioPairing,
-        cx: &mut Context<Self>,
-    ) {
-        let next = crate::views::encoder_rack::apply_dual_share_audio_pairing(
-            &mut self.encoder_rack_form.draft,
-            &mut self.encoder_rack_form.audio_filter_picker,
-            pairing,
-            &self.rtc_state.audio_apps,
-        );
-        self.dispatch_rtc(crate::views::encoder_rack::build_update_audio_filter_command(&next));
-        cx.notify();
-    }
-
     pub fn handle_rtc_error(&mut self, scope: &str, message: &str, cx: &mut Context<Self>) {
         if self.screenshare_audio_warning.on_rtc_error(scope, message) {
             cx.notify();
@@ -1180,11 +1224,22 @@ impl RatrixShell {
         let targets_empty =
             self.rtc_state.capture_targets.is_empty() && self.rtc_state.audio_targets.is_empty();
         self.encoder_rack_form.tab = tab;
-        self.encoder_rack_form
-            .audio_filter_picker
-            .sync_from_filter(&self.rtc_state.screenshare_audio_filter);
-        self.encoder_rack_form.draft.audio_filter =
-            self.encoder_rack_form.audio_filter_picker.filter.clone();
+        if opening_drawer {
+            if let Some(active) = self.rtc_state.active_screenshare.as_ref() {
+                self.encoder_rack_form.hydrate_from_active_share(
+                    active,
+                    self.rtc_state.local_screenshare_audio_active,
+                    &self.rtc_state.screenshare_audio_filter,
+                    cx,
+                );
+            } else {
+                self.encoder_rack_form
+                    .audio_filter_picker
+                    .sync_from_filter(&self.rtc_state.screenshare_audio_filter);
+                self.encoder_rack_form.draft.audio_filter =
+                    self.encoder_rack_form.audio_filter_picker.filter.clone();
+            }
+        }
         self.encoder_rack_open = true;
         self.screenshare_audio_popover_open = false;
         if should_refresh_targets_on_encoder_rack_action(
@@ -1217,7 +1272,20 @@ impl RatrixShell {
         ) {
             Ok(cfg) => {
                 if is_update {
-                    self.dispatch_rtc(RtcViewCommand::UpdateScreenshare(cfg));
+                    if let Some(active) = self.rtc_state.active_screenshare.as_ref() {
+                        let cmds = crate::views::encoder_rack::plan_live_screenshare_apply_commands(
+                            active,
+                            self.rtc_state.local_screenshare_audio_active,
+                            &self.rtc_state.screenshare_audio_filter,
+                            &self.rtc_state.hardware,
+                            &cfg,
+                        );
+                        for cmd in cmds {
+                            self.dispatch_rtc(cmd);
+                        }
+                    } else {
+                        self.dispatch_rtc(RtcViewCommand::UpdateScreenshare(cfg));
+                    }
                 } else {
                     self.dispatch_rtc(RtcViewCommand::StartScreenshare(cfg));
                 }
@@ -1969,7 +2037,19 @@ impl RatrixShell {
 
         self.encoder_rack_form
             .coerce_for_hardware(&next_rtc.hardware);
-        if self.rtc_state.screenshare_audio_filter != next_rtc.screenshare_audio_filter {
+        if self.rtc_state.quick_share.wayland_quick_share_restore_token
+            != next_rtc.quick_share.wayland_quick_share_restore_token
+        {
+            self.quick_share_form.sync_wayland_token(
+                next_rtc
+                    .quick_share
+                    .wayland_quick_share_restore_token
+                    .clone(),
+            );
+        }
+        if !self.encoder_rack_open
+            && self.rtc_state.screenshare_audio_filter != next_rtc.screenshare_audio_filter
+        {
             self.encoder_rack_form
                 .audio_filter_picker
                 .sync_from_filter(&next_rtc.screenshare_audio_filter);
@@ -2090,7 +2170,8 @@ impl RatrixShell {
         }
         self.screenshare_audio_warning
             .sync_with_rtc_state(&next_rtc);
-        if is_sharing
+        if !self.encoder_rack_open
+            && is_sharing
             && self.rtc_state.local_screenshare_audio_active
                 != next_rtc.local_screenshare_audio_active
         {

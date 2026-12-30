@@ -45,6 +45,49 @@ impl ResolutionPreset {
         }
     }
 
+    /// Total pixel-area budget for this resolution preset (used by tight-packed Dual-App canvases
+    /// such as `2560x720` or `2304x896` so wide/tall split streams stay crisp without squashing).
+    #[inline]
+    pub const fn pixel_budget(self) -> Option<u64> {
+        match self.max_bounds() {
+            Some((w, h)) => Some((w as u64) * (h as u64)),
+            None => None,
+        }
+    }
+
+    /// Computes aspect-preserving, even-aligned output dimensions without upscaling `src`,
+    /// scaling only when `src_width * src_height` exceeds `max_pixels`.
+    ///
+    /// Preserves tight-packed Dual-App frames (e.g. `2560x720` = `1.84M` px <= `1080p`'s `2.07M` px
+    /// budget) at 1:1 instead of clamping width to `1920` and squashing to `1920x540`.
+    pub fn compute_output_dimensions_for_pixel_budget(
+        src_width: u32,
+        src_height: u32,
+        max_pixels: Option<u64>,
+    ) -> (u32, u32) {
+        let src_w = round_down_even(src_width.max(2));
+        let src_h = round_down_even(src_height.max(2));
+        let Some(budget) = max_pixels.filter(|&b| b >= 4) else {
+            return (src_w, src_h);
+        };
+        let src_pixels = u64::from(src_w).saturating_mul(u64::from(src_h));
+        if src_pixels <= budget {
+            return (src_w, src_h);
+        }
+        let scale = (budget as f64 / src_pixels as f64).sqrt();
+        let mut out_w = round_down_even(((f64::from(src_w) * scale).floor() as u32).max(2));
+        let mut out_h = round_down_even(((f64::from(src_h) * scale).floor() as u32).max(2));
+        while u64::from(out_w).saturating_mul(u64::from(out_h)) > budget && (out_w > 2 || out_h > 2)
+        {
+            if out_w >= out_h && out_w > 2 {
+                out_w -= 2;
+            } else if out_h > 2 {
+                out_h -= 2;
+            }
+        }
+        (out_w, out_h)
+    }
+
     /// Computes aspect-preserving, even-aligned output dimensions without upscaling `src`.
     pub fn compute_output_dimensions(self, src_width: u32, src_height: u32) -> (u32, u32) {
         Self::compute_output_dimensions_for_bounds(src_width, src_height, self.max_bounds())
@@ -1083,6 +1126,41 @@ mod tests {
         assert_eq!(
             classify_screenshare_update(&base_dual, &single),
             ScreenshareUpdateKind::RequiresRestart
+        );
+    }
+
+    #[test]
+    fn pixel_budget_scaling_preserves_tight_packed_dual_canvases_without_squashing() {
+        let p1080_budget = ResolutionPreset::P1080.pixel_budget();
+        assert_eq!(p1080_budget, Some(1920 * 1080));
+
+        // Tight-packed 1080p Dual-App canvases (SideBySide 2560x720, FocusSide 2304x896,
+        // TopBottom 1280x1440) all fit within 1080p's 2.07M pixel budget -> preserved 1:1!
+        assert_eq!(
+            ResolutionPreset::compute_output_dimensions_for_pixel_budget(2560, 720, p1080_budget),
+            (2560, 720)
+        );
+        assert_eq!(
+            ResolutionPreset::compute_output_dimensions_for_pixel_budget(2304, 896, p1080_budget),
+            (2304, 896)
+        );
+        assert_eq!(
+            ResolutionPreset::compute_output_dimensions_for_pixel_budget(1280, 1440, p1080_budget),
+            (1280, 1440)
+        );
+
+        // Oversized input (e.g. 2560x720 on 720p preset budget) scales down cleanly inside budget.
+        let p720_budget = ResolutionPreset::P720.pixel_budget();
+        let (w720, h720) =
+            ResolutionPreset::compute_output_dimensions_for_pixel_budget(2560, 720, p720_budget);
+        assert_eq!(w720 % 2, 0);
+        assert_eq!(h720 % 2, 0);
+        assert!(u64::from(w720) * u64::from(h720) <= p720_budget.unwrap());
+
+        // Single-app direct bounds path remains 100% untouched.
+        assert_eq!(
+            ResolutionPreset::P1080.compute_output_dimensions(2560, 720),
+            (1920, 540)
         );
     }
 }

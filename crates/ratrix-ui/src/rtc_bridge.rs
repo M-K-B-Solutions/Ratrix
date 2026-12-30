@@ -9,6 +9,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use serde::{Deserialize, Serialize};
+
 /// Bounded channel capacity for GPUI foreground -> RTC host commands.
 pub const RTC_VIEW_CMD_CAPACITY: usize = 128;
 
@@ -191,7 +193,7 @@ pub struct UiGpuInfo {
 }
 
 /// Selectable screenshare video codecs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum UiVideoCodec {
     H264,
     Vp8,
@@ -214,7 +216,7 @@ impl UiVideoCodec {
 }
 
 /// Screenshare encoder backend identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UiEncoderBackend {
     Nvenc,
     Vaapi,
@@ -715,7 +717,7 @@ impl Default for UiMicMeter {
 }
 
 /// Screenshare resolution preset.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UiResolutionPreset {
     P720,
     #[default]
@@ -739,7 +741,7 @@ impl UiResolutionPreset {
 }
 
 /// Screenshare frame rate preset.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UiFrameRatePreset {
     Fps15 = 15,
     #[default]
@@ -1039,15 +1041,6 @@ impl UiDualShareSlotStatus {
     }
 }
 
-/// Quick M4 per-app audio pairing preset for Dual-App screenshare.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UiDualShareAudioPairing {
-    AppA,
-    AppB,
-    Both,
-    AllDesktop,
-}
-
 /// Pure UI mirror of Dual-App simultaneous screenshare configuration.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UiDualShareConfig {
@@ -1070,119 +1063,210 @@ impl UiDualShareConfig {
     }
 }
 
-/// Resolves a UI Dual-App slot's target ID or window label to a matching audio app ID
-/// (never returning Ratrix or EasyEffects).
-pub fn resolve_ui_slot_audio_app_id(
-    target_id: Option<&str>,
-    slot_label: Option<&str>,
-    audio_apps: &[UiAudioAppEntry],
-) -> Option<String> {
-    let mut candidates: Vec<String> = Vec::with_capacity(4);
-    for raw in [slot_label, target_id].into_iter().flatten() {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            candidates.push(trimmed.to_ascii_lowercase());
-            if let Some(rest) = trimmed.strip_prefix("window:") {
-                if let Some((_, title)) = rest.split_once(':') {
-                    if !title.trim().is_empty() {
-                        candidates.push(title.trim().to_ascii_lowercase());
-                    }
-                }
-            }
-        }
+/// Resolution-matched auto bitrate (kbps) used when [`QuickShareDefaults::bitrate_kbps`] is `None`.
+#[inline]
+pub const fn quick_share_auto_bitrate_kbps(resolution: UiResolutionPreset) -> u32 {
+    match resolution {
+        UiResolutionPreset::P720 => 3_500,
+        UiResolutionPreset::P1080 => 6_000,
+        UiResolutionPreset::P1440 => 9_500,
+        UiResolutionPreset::Native => 12_000,
     }
-
-    for cand in &candidates {
-        for app in audio_apps {
-            let id_low = app.app_id.to_ascii_lowercase();
-            let disp_low = app.display_name.to_ascii_lowercase();
-            let bin_low = app
-                .binary_name
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            if id_low == "ratrix" || id_low == "easyeffects" || id_low.contains("ratrix-") {
-                continue;
-            }
-            if cand == &id_low
-                || cand == &disp_low
-                || (!bin_low.is_empty() && cand == &bin_low)
-                || (!id_low.is_empty() && cand.contains(&id_low))
-                || (!disp_low.is_empty() && cand.contains(&disp_low))
-                || (!bin_low.is_empty() && cand.contains(&bin_low))
-                || (!cand.is_empty() && disp_low.contains(cand))
-            {
-                return Some(app.app_id.clone());
-            }
-        }
-    }
-
-    for raw in [slot_label, target_id].into_iter().flatten() {
-        let trimmed = raw.trim();
-        let low = trimmed.to_ascii_lowercase();
-        if trimmed.is_empty()
-            || low.starts_with("monitor:")
-            || low.starts_with("x11:monitor:")
-            || low == "xdg-portal-picker"
-            || low.contains("portal picker")
-        {
-            continue;
-        }
-        let tail = trimmed
-            .rsplit(" — ")
-            .next()
-            .and_then(|s| s.rsplit(" - ").next())
-            .unwrap_or(trimmed);
-        let canon = tail
-            .trim()
-            .to_ascii_lowercase()
-            .trim_end_matches(".exe")
-            .trim()
-            .to_owned();
-        if !canon.is_empty()
-            && canon != "ratrix"
-            && canon != "easyeffects"
-            && !canon.contains("ratrix-")
-        {
-            return Some(canon);
-        }
-    }
-
-    None
 }
 
-/// Builds a sanitized M4 [`UiScreenshareAudioFilter`] for Dual-App quick audio pairing
-/// (App A / App B / Both / All Desktop; Ratrix is strictly excluded).
-pub fn build_ui_dual_share_audio_filter(
-    pairing: UiDualShareAudioPairing,
-    slot_a_app_id: Option<&str>,
-    slot_b_app_id: Option<&str>,
-) -> UiScreenshareAudioFilter {
-    match pairing {
-        UiDualShareAudioPairing::AllDesktop => UiScreenshareAudioFilter {
-            mode: UiScreenshareAudioFilterMode::ExcludeApps,
-            app_ids: Vec::new(),
+/// Returns `true` when `id` is a valid monitor-only capture target identifier (rejecting window
+/// and generic portal targets so Quick-Share is strictly locked to entire-screen capture).
+#[inline]
+pub fn is_valid_quick_share_monitor_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    !low.starts_with("window:")
+        && !low.starts_with("x11:window:")
+        && low != "xdg-portal-picker"
+        && !low.contains("portal picker")
+}
+
+/// Persisted defaults for direct one-keybind entire-screen sharing (`Toggle Screenshare`).
+///
+/// Backward-compatible serde defaults guarantee older `rtc_prefs.json` files hydrate cleanly.
+/// Capture mode is strictly locked to entire screen (never single-window or dual-app).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickShareDefaults {
+    #[serde(default = "QuickShareDefaults::default_resolution")]
+    pub resolution: UiResolutionPreset,
+    #[serde(default = "QuickShareDefaults::default_fps")]
+    pub fps: UiFrameRatePreset,
+    /// `None` = Auto (matches resolution: 720p -> 3500, 1080p -> 6000, 1440p -> 9500, Native -> 12000 kbps).
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default = "QuickShareDefaults::default_include_system_audio")]
+    pub include_system_audio: bool,
+    /// `None` = Auto (H.264 default, or first selectable codec).
+    #[serde(default)]
+    pub codec: Option<UiVideoCodec>,
+    /// `None` = Auto (best available hardware encoder: NVENC/VAAPI/MF -> Software fallback).
+    #[serde(default)]
+    pub encoder_backend: Option<UiEncoderBackend>,
+    /// Optional default monitor ID on X11/Windows (strictly monitor-only).
+    #[serde(default)]
+    pub default_monitor_id: Option<String>,
+    /// Persisted Linux Wayland `persist_mode = 2` monitor-only XDG ScreenCast restore token.
+    #[serde(default)]
+    pub wayland_quick_share_restore_token: Option<String>,
+}
+
+impl Default for QuickShareDefaults {
+    fn default() -> Self {
+        Self {
+            resolution: Self::default_resolution(),
+            fps: Self::default_fps(),
+            bitrate_kbps: None,
+            include_system_audio: Self::default_include_system_audio(),
+            codec: None,
+            encoder_backend: None,
+            default_monitor_id: None,
+            wayland_quick_share_restore_token: None,
         }
-        .sanitized(),
-        UiDualShareAudioPairing::AppA => UiScreenshareAudioFilter {
-            mode: UiScreenshareAudioFilterMode::IncludeApps,
-            app_ids: slot_a_app_id.into_iter().map(str::to_owned).collect(),
+    }
+}
+
+impl QuickShareDefaults {
+    #[inline]
+    const fn default_resolution() -> UiResolutionPreset {
+        UiResolutionPreset::Native
+    }
+
+    #[inline]
+    const fn default_fps() -> UiFrameRatePreset {
+        UiFrameRatePreset::Fps30
+    }
+
+    #[inline]
+    const fn default_include_system_audio() -> bool {
+        true
+    }
+
+    /// Returns a sanitized copy with bitrate clamped to valid bounds, non-monitor target IDs
+    /// rejected, and empty restore tokens normalized to `None`.
+    pub fn sanitized(&self) -> Self {
+        let min_kbps = (MIN_BITRATE_BPS / 1_000) as u32;
+        let max_kbps = (MAX_BITRATE_BPS / 1_000) as u32;
+        let bitrate_kbps = self.bitrate_kbps.map(|k| k.clamp(min_kbps, max_kbps));
+        let default_monitor_id = self
+            .default_monitor_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| is_valid_quick_share_monitor_id(id))
+            .map(str::to_owned);
+        let wayland_quick_share_restore_token = self
+            .wayland_quick_share_restore_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        Self {
+            resolution: self.resolution,
+            fps: self.fps,
+            bitrate_kbps,
+            include_system_audio: self.include_system_audio,
+            codec: self.codec,
+            encoder_backend: self.encoder_backend,
+            default_monitor_id,
+            wayland_quick_share_restore_token,
         }
-        .sanitized(),
-        UiDualShareAudioPairing::AppB => UiScreenshareAudioFilter {
-            mode: UiScreenshareAudioFilterMode::IncludeApps,
-            app_ids: slot_b_app_id.into_iter().map(str::to_owned).collect(),
+    }
+
+    #[inline]
+    pub fn sanitize_in_place(&mut self) {
+        *self = self.sanitized();
+    }
+
+    /// Effective bitrate in kbps (explicit override clamped to valid bounds, or resolution-matched Auto).
+    #[inline]
+    pub fn effective_bitrate_kbps(&self) -> u32 {
+        let min_kbps = (MIN_BITRATE_BPS / 1_000) as u32;
+        let max_kbps = (MAX_BITRATE_BPS / 1_000) as u32;
+        match self.bitrate_kbps {
+            Some(kbps) => kbps.clamp(min_kbps, max_kbps),
+            None => quick_share_auto_bitrate_kbps(self.resolution),
         }
-        .sanitized(),
-        UiDualShareAudioPairing::Both => UiScreenshareAudioFilter {
-            mode: UiScreenshareAudioFilterMode::IncludeApps,
-            app_ids: [slot_a_app_id, slot_b_app_id]
-                .into_iter()
-                .flatten()
-                .map(str::to_owned)
-                .collect(),
+    }
+
+    /// Effective bitrate in bps for `UiScreenshareConfig::max_bitrate_bps`.
+    #[inline]
+    pub fn effective_bitrate_bps(&self) -> u64 {
+        u64::from(self.effective_bitrate_kbps()) * 1_000
+    }
+
+    /// Resolves the monitor target ID to capture on X11/Windows, falling back to the primary
+    /// (first enumerated) monitor if `default_monitor_id` is unset or disconnected.
+    /// Strictly ignores `WINDOW` and `PORTAL` targets.
+    pub fn resolve_monitor_target_id<'a>(&self, targets: &'a [UiCaptureTarget]) -> Option<&'a str> {
+        let monitors: Vec<&UiCaptureTarget> =
+            targets.iter().filter(|t| t.kind_tag == "MONITOR").collect();
+        if monitors.is_empty() {
+            return None;
         }
-        .sanitized(),
+        if let Some(saved) = self
+            .default_monitor_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| is_valid_quick_share_monitor_id(id))
+        {
+            if let Some(found) = monitors.iter().find(|m| m.id == saved) {
+                return Some(found.id.as_str());
+            }
+        }
+        Some(monitors[0].id.as_str())
+    }
+
+    /// Builds a validated entire-screen [`UiScreenshareConfig`] from these Quick-Share defaults
+    /// reconciled against host `hardware` and discovered `targets`.
+    pub fn build_screenshare_config(
+        &self,
+        hardware: &UiHardwareCapabilities,
+        targets: &[UiCaptureTarget],
+    ) -> UiScreenshareConfig {
+        let clean = self.sanitized();
+        let selectable = hardware.selectable_codecs();
+        let codec = match clean.codec {
+            Some(c) if hardware.is_codec_selectable(c) || selectable.is_empty() => c,
+            _ => {
+                if selectable.is_empty() || hardware.is_codec_selectable(UiVideoCodec::H264) {
+                    UiVideoCodec::H264
+                } else {
+                    selectable[0]
+                }
+            }
+        };
+        let preferred_backend = clean.encoder_backend.filter(|&backend| {
+            hardware
+                .available_encoders_for_codec(codec)
+                .iter()
+                .any(|e| e.backend == backend)
+        });
+        let selected_capture_target_id =
+            clean.resolve_monitor_target_id(targets).map(str::to_owned);
+
+        UiScreenshareConfig {
+            codec,
+            resolution: clean.resolution,
+            fps: clean.fps,
+            max_bitrate_bps: clean.effective_bitrate_bps(),
+            simulcast: false,
+            preferred_backend,
+            include_system_audio: clean.include_system_audio,
+            selected_capture_target_id,
+            selected_audio_target_id: None,
+            // Quick-share always uses all desktop audio (excluding Ratrix & EasyEffects).
+            audio_filter: UiScreenshareAudioFilter::default(),
+            preserve_resolution: false,
+            // Capture mode is strictly locked to entire screen (never dual-app).
+            dual_share: UiDualShareConfig::default(),
+        }
     }
 }
 
@@ -1592,6 +1676,7 @@ pub struct UiRtcState {
     pub audio_targets: Vec<UiAppAudioTarget>,
     pub audio_apps: Vec<UiAudioAppEntry>,
     pub screenshare_audio_filter: UiScreenshareAudioFilter,
+    pub quick_share: QuickShareDefaults,
     pub soundboard_master_volume: f32,
     pub soundboard_muted_users: BTreeSet<String>,
     pub cue_sounds_volume: f32,
@@ -1640,6 +1725,7 @@ impl Default for UiRtcState {
             audio_targets: Vec::new(),
             audio_apps: Vec::new(),
             screenshare_audio_filter: UiScreenshareAudioFilter::default(),
+            quick_share: QuickShareDefaults::default(),
             soundboard_master_volume: DEFAULT_UI_SOUNDBOARD_VOLUME,
             soundboard_muted_users: BTreeSet::new(),
             cue_sounds_volume: DEFAULT_UI_CUE_SOUNDS_VOLUME,
@@ -2200,6 +2286,13 @@ pub enum RtcViewCommand {
         default_encoder: Option<UiEncoderBackend>,
         mark_prompt_completed: bool,
     },
+    /// Persists Quick-Share keybind defaults (`resolution`, `fps`, `bitrate_kbps`, audio, codec/encoder, default monitor).
+    SaveQuickShareDefaults(QuickShareDefaults),
+    /// Opens a one-shot monitor-only XDG ScreenCast portal picker on Wayland to capture and save
+    /// a `persist_mode = 2` restore token for zero-prompt Quick-Share keybind launches.
+    PickWaylandQuickShareDisplay,
+    /// Clears the saved Wayland Quick-Share portal restore token.
+    ClearWaylandQuickShareToken,
     DismissError,
     Shutdown,
 }

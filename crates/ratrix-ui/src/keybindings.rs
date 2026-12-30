@@ -109,7 +109,9 @@ impl KeybindAction {
             Self::ToggleMute => "Mute or unmute your microphone during an active call.",
             Self::ToggleDeafen => "Deafen or undeafen call audio output and microphone.",
             Self::DisconnectCall => "Leave the active voice/video call immediately.",
-            Self::ToggleScreenshare => "Open the screenshare picker or stop an active share.",
+            Self::ToggleScreenshare => {
+                "Start or stop entire-screen share directly using Quick-Share defaults."
+            }
             Self::ResetStreamZoom => "Reset Call Stage or Popout stream zoom back to 100%.",
             Self::ToggleStreamFullscreen => "Toggle Call Stage or Popout fullscreen mode.",
             Self::PushToTalk => "Synced with Audio Push-to-Talk trigger shortcut.",

@@ -117,6 +117,22 @@ pub(super) fn render_keybindings_tab(
                                 .items_center()
                                 .gap(px(spacing::SPACE_2))
                                 .flex_shrink_0()
+                                .when(action == KeybindAction::ToggleScreenshare, |controls| {
+                                    controls.child(
+                                        mono_ghost_button(
+                                            "settings-kb-configure-quick-share",
+                                            "[CONFIGURE QUICK SHARE]",
+                                        )
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.open_quick_share_config_modal(cx);
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .when(is_global_eligible, |controls| {
                                     controls.child(
                                         mono_toggle_button(

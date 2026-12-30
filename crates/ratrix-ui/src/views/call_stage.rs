@@ -31,7 +31,7 @@ use crate::{
     },
     timeline_state::derive_monogram_initials,
     views::{
-        encoder_rack::{render_audio_app_filter_selector, EncoderRackTab},
+        encoder_rack::{render_audio_app_filter_selector, AudioFilterEditTarget, EncoderRackTab},
         participant_mixer::{
             can_open_participant_mixer, format_remote_screenshare_audio_badge,
             format_remote_voice_override_badge, remote_participants_for_mixer,
@@ -3770,6 +3770,7 @@ pub fn render_screenshare_audio_filter_popover(
         &shell.encoder_rack_form.audio_filter_picker.filter,
         &rtc.audio_apps,
         RtcViewCommand::RefreshAudioApps,
+        AudioFilterEditTarget::LiveImmediate,
         cx,
     );
 

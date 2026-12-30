@@ -58,12 +58,12 @@ pub use perf_control::{
 };
 pub use perf_state::{PerfStateSinkFn, PerfStateSnapshot, PERF_STATE_SCHEMA_V};
 pub use rtc_bridge::{
-    build_ui_dual_share_audio_filter, create_rtc_view_bridge, create_ui_video_slot,
-    is_software_renderer_name, resolve_ui_slot_audio_app_id, ActiveRendererProviderFn,
-    RtcViewBridge, RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiActiveRendererInfo,
-    UiAppAudioTarget, UiAudioAppEntry, UiAudioDeviceInfo, UiCallConnectionState, UiCallE2eeStatus,
-    UiCallTakeoverPrompt, UiCallTelemetry, UiCaptureTarget, UiDualShareAudioPairing,
-    UiDualShareConfig, UiDualShareFocusMode, UiDualShareLayout, UiDualShareSlot,
+    create_rtc_view_bridge, create_ui_video_slot, is_software_renderer_name,
+    is_valid_quick_share_monitor_id, quick_share_auto_bitrate_kbps, ActiveRendererProviderFn,
+    QuickShareDefaults, RtcViewBridge, RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints,
+    UiActiveRendererInfo, UiAppAudioTarget, UiAudioAppEntry, UiAudioDeviceInfo,
+    UiCallConnectionState, UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry,
+    UiCaptureTarget, UiDualShareConfig, UiDualShareFocusMode, UiDualShareLayout, UiDualShareSlot,
     UiDualShareSlotStatus, UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset, UiGpuClass,
     UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities, UiMicMeter,
     UiParticipantAudio, UiParticipantState, UiPipCorner, UiPipScale, UiPixelFormat, UiPttConfig,

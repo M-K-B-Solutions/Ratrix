@@ -231,6 +231,7 @@ pub fn start_rtc_host(
         noise_suppression_enabled: prefs.noise_suppression_enabled,
         auto_watch_screenshares: prefs.auto_watch_screenshares,
         screenshare_audio_filter: from_screenshare_audio_filter(&prefs.screenshare_audio_filter),
+        quick_share: prefs.quick_share.sanitized(),
         mic_input_gain: validate_mic_input_gain(prefs.mic_input_gain),
         soundboard_master_volume: validate_soundboard_volume(prefs.soundboard_master_volume)
             .unwrap_or(DEFAULT_SOUNDBOARD_MASTER_VOLUME),
@@ -289,11 +290,16 @@ async fn run_rtc_host_loop(
     ringtone_settings_tx: tokio::sync::watch::Sender<(f32, bool)>,
 ) {
     let (rtc_bridge, rtc_endpoints) = create_rtc_bridge();
+    let (quick_share_token_tx, quick_share_token_rx) = flume::bounded::<Option<String>>(8);
     let selection = Arc::new(StdMutex::new(CaptureSelectionState {
         audio_filter: prefs.screenshare_audio_filter.sanitized(),
+        quick_share_restore_token: prefs.quick_share.wayland_quick_share_restore_token.clone(),
         ..Default::default()
     }));
-    let screenshare_provider = Arc::new(PlatformScreenshareProvider::new(Arc::clone(&selection)));
+    let screenshare_provider = Arc::new(PlatformScreenshareProvider::new(
+        Arc::clone(&selection),
+        quick_share_token_tx.clone(),
+    ));
     let audio_selection = Arc::new(StdMutex::new(AudioDeviceSelection {
         input_device: prefs.selected_audio_input.clone(),
         output_device: prefs.selected_audio_output.clone(),
@@ -939,17 +945,42 @@ async fn run_rtc_host_loop(
                                         }
                                     }
                                 }
-                                KeybindAction::ToggleScreenshare
+                                KeybindAction::ToggleScreenshare => {
                                     if ui_state.connection.is_active()
-                                        && ui_state.active_screenshare.is_some() =>
-                                {
-                                    clear_portal_restore_token(&selection);
-                                    clear_synthetic_capture(&selection);
-                                    abort_local_preview_forwarder(
-                                        &mut local_preview_forwarder,
-                                        Some(&endpoints.evt_tx),
-                                    );
-                                    rtc_bridge.send(RtcCommand::StopScreenshare);
+                                        && ui_state.active_screenshare.is_none()
+                                        && needs_lazy_target_discovery(&selection)
+                                    {
+                                        refresh_targets(&selection, &mut ui_state).await;
+                                        let _ = endpoints.evt_tx.try_send(
+                                            RtcViewEvent::StateChanged(Arc::new(ui_state.clone())),
+                                        );
+                                    }
+                                    match resolve_toggle_screenshare_decision(
+                                        ui_state.connection.is_active(),
+                                        ui_state.active_screenshare.is_some(),
+                                        &prefs.quick_share,
+                                        &ui_state.hardware,
+                                        &ui_state.capture_targets,
+                                    ) {
+                                        Some(QuickShareToggleDecision::Stop) => {
+                                            clear_portal_restore_token(&selection);
+                                            clear_synthetic_capture(&selection);
+                                            abort_local_preview_forwarder(
+                                                &mut local_preview_forwarder,
+                                                Some(&endpoints.evt_tx),
+                                            );
+                                            rtc_bridge.send(RtcCommand::StopScreenshare);
+                                        }
+                                        Some(QuickShareToggleDecision::Start(ui_cfg)) => {
+                                            dispatch_quick_share_start(
+                                                ui_cfg,
+                                                &prefs,
+                                                &selection,
+                                                &rtc_bridge,
+                                            );
+                                        }
+                                        None => {}
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1346,6 +1377,7 @@ async fn run_rtc_host_loop(
                         }
                         clear_portal_restore_token(&selection);
                         clear_synthetic_capture(&selection);
+                        lock_unpoisoned(&selection).quick_share_monitor_only = false;
                         apply_selection_from_config(&selection, &cfg);
                         let filter = to_screenshare_audio_filter(&cfg.audio_filter);
                         if prefs.screenshare_audio_filter != filter {
@@ -1384,6 +1416,7 @@ async fn run_rtc_host_loop(
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
                         clear_synthetic_capture(&selection);
+                        lock_unpoisoned(&selection).quick_share_monitor_only = false;
                         let same_capture_target = lock_unpoisoned(&selection).capture_target_id
                             == cfg.selected_capture_target_id;
                         apply_selection_from_config(&selection, &cfg);
@@ -1654,6 +1687,61 @@ async fn run_rtc_host_loop(
                             ui_state.graphics_prefs = from_graphics_prefs(&prefs, active_startup_gpu_id.clone());
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
+                    }
+                    RtcViewCommand::SaveQuickShareDefaults(next_qs) => {
+                        let clean = next_qs.sanitized();
+                        prefs.quick_share = clean.clone();
+                        lock_unpoisoned(&selection).quick_share_restore_token =
+                            clean.wayland_quick_share_restore_token.clone();
+                        ui_state.quick_share = clean;
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                scope: "quick_share".to_owned(),
+                                message: err,
+                            });
+                        } else {
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(
+                                ui_state.clone(),
+                            )));
+                        }
+                    }
+                    RtcViewCommand::PickWaylandQuickShareDisplay => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let tok_tx = quick_share_token_tx.clone();
+                            let evt_tx = endpoints.evt_tx.clone();
+                            tokio::spawn(async move {
+                                match ratrix_media::linux::portal::pick_wayland_monitor_restore_token().await {
+                                    Ok(Some(token)) => {
+                                        let _ = tok_tx.send_async(Some(token)).await;
+                                    }
+                                    Ok(None) => {
+                                        let _ = evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                            scope: "quick_share".to_owned(),
+                                            message: "Compositor did not issue a persistent restore token; Quick-Share will open the monitor picker when triggered.".to_owned(),
+                                        });
+                                    }
+                                    Err(ratrix_media::MediaError::Cancelled) => {}
+                                    Err(err) => {
+                                        let _ = evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                            scope: "quick_share".to_owned(),
+                                            message: format!("Failed choosing Wayland default display: {err}"),
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    RtcViewCommand::ClearWaylandQuickShareToken => {
+                        prefs.quick_share.wayland_quick_share_restore_token = None;
+                        lock_unpoisoned(&selection).quick_share_restore_token = None;
+                        ui_state.quick_share.wayland_quick_share_restore_token = None;
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed clearing wayland_quick_share_restore_token");
+                        }
+                        let _ = endpoints
+                            .evt_tx
+                            .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::DismissError => {
                         ui_state.last_error = None;
@@ -2235,16 +2323,62 @@ async fn run_rtc_host_loop(
                                                 }
                                             }
                                             KeybindAction::ToggleScreenshare
-                                                if ui_state.connection.is_active()
-                                                    && ui_state.active_screenshare.is_some() =>
+                                                if ui_state.connection.is_active() =>
                                             {
-                                                clear_portal_restore_token(&selection);
-                                                clear_synthetic_capture(&selection);
-                                                abort_local_preview_forwarder(
-                                                    &mut local_preview_forwarder,
-                                                    Some(&endpoints.evt_tx),
-                                                );
-                                                rtc_bridge.send(RtcCommand::StopScreenshare);
+                                                if ui_state.active_screenshare.is_none() {
+                                                    ensure_runtime_encoders_reconciled(
+                                                        &mut runtime_encoders,
+                                                        RuntimeEncoderReconcileCtx {
+                                                            hardware_caps: &mut hardware_caps,
+                                                            prefs: &mut prefs,
+                                                            ui_state: &mut ui_state,
+                                                            store_dir: &store_dir,
+                                                            active_startup_gpu_id:
+                                                                &active_startup_gpu_id,
+                                                            rtc_bridge: &rtc_bridge,
+                                                            evt_tx: &endpoints.evt_tx,
+                                                        },
+                                                    )
+                                                    .await;
+                                                    if needs_lazy_target_discovery(&selection) {
+                                                        refresh_targets(&selection, &mut ui_state)
+                                                            .await;
+                                                        let _ = endpoints.evt_tx.try_send(
+                                                            RtcViewEvent::StateChanged(Arc::new(
+                                                                ui_state.clone(),
+                                                            )),
+                                                        );
+                                                    }
+                                                }
+                                                match resolve_toggle_screenshare_decision(
+                                                    ui_state.connection.is_active(),
+                                                    ui_state.active_screenshare.is_some(),
+                                                    &prefs.quick_share,
+                                                    &ui_state.hardware,
+                                                    &ui_state.capture_targets,
+                                                ) {
+                                                    Some(QuickShareToggleDecision::Stop) => {
+                                                        clear_portal_restore_token(&selection);
+                                                        clear_synthetic_capture(&selection);
+                                                        abort_local_preview_forwarder(
+                                                            &mut local_preview_forwarder,
+                                                            Some(&endpoints.evt_tx),
+                                                        );
+                                                        rtc_bridge
+                                                            .send(RtcCommand::StopScreenshare);
+                                                    }
+                                                    Some(QuickShareToggleDecision::Start(
+                                                        ui_cfg,
+                                                    )) => {
+                                                        dispatch_quick_share_start(
+                                                            ui_cfg,
+                                                            &prefs,
+                                                            &selection,
+                                                            &rtc_bridge,
+                                                        );
+                                                    }
+                                                    None => {}
+                                                }
                                             }
                                             _ => {}
                                         }
@@ -2407,6 +2541,26 @@ async fn run_rtc_host_loop(
                     }
                 }
             }
+            tok_res = quick_share_token_rx.recv_async() => {
+                if let Ok(token) = tok_res {
+                    let clean_tok = token
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_owned);
+                    if prefs.quick_share.wayland_quick_share_restore_token != clean_tok {
+                        prefs.quick_share.wayland_quick_share_restore_token = clean_tok.clone();
+                        lock_unpoisoned(&selection).quick_share_restore_token = clean_tok;
+                        ui_state.quick_share = prefs.quick_share.sanitized();
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting wayland_quick_share_restore_token");
+                        }
+                        let _ = endpoints
+                            .evt_tx
+                            .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                }
+            }
             meter_res = idle_meter_rx.recv_async() => {
                 if let Ok(meter) = meter_res {
                     let _ = endpoints.evt_tx.try_send(RtcViewEvent::MicLevelUpdated(meter));
@@ -2486,6 +2640,62 @@ async fn run_rtc_host_loop(
     }
 
     let _ = actor_task.await;
+}
+
+/// Decision produced by `Toggle Screenshare` keybind (in-app or global) while in a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuickShareToggleDecision {
+    Stop,
+    Start(ratrix_ui::UiScreenshareConfig),
+}
+
+/// Pure decision helper mapping `(in_call, is_sharing, quick_share_defaults, hardware, targets)`
+/// to either `Stop` or an entire-screen `Start(UiScreenshareConfig)` (or `None` when not in a call).
+pub(crate) fn resolve_toggle_screenshare_decision(
+    in_call: bool,
+    is_sharing: bool,
+    quick_share: &ratrix_ui::QuickShareDefaults,
+    hardware: &ratrix_ui::UiHardwareCapabilities,
+    targets: &[ratrix_ui::UiCaptureTarget],
+) -> Option<QuickShareToggleDecision> {
+    if !in_call {
+        return None;
+    }
+    if is_sharing {
+        Some(QuickShareToggleDecision::Stop)
+    } else {
+        Some(QuickShareToggleDecision::Start(
+            quick_share.build_screenshare_config(hardware, targets),
+        ))
+    }
+}
+
+/// Dispatches an immediate entire-screen `StartScreenshare` using persisted `QuickShareDefaults`.
+fn dispatch_quick_share_start(
+    ui_cfg: ratrix_ui::UiScreenshareConfig,
+    prefs: &PersistedRtcPrefs,
+    selection: &Arc<StdMutex<CaptureSelectionState>>,
+    rtc_bridge: &RtcUiBridge,
+) {
+    clear_portal_restore_token(selection);
+    clear_synthetic_capture(selection);
+    apply_selection_from_config(selection, &ui_cfg);
+    {
+        let mut guard = lock_unpoisoned(selection);
+        guard.quick_share_monitor_only = true;
+        guard.quick_share_restore_token =
+            prefs.quick_share.wayland_quick_share_restore_token.clone();
+    }
+    tracing::info!(
+        resolution = ui_cfg.resolution.label(),
+        fps = ui_cfg.fps.as_u32(),
+        bitrate_kbps = ui_cfg.max_bitrate_bps / 1_000,
+        include_system_audio = ui_cfg.include_system_audio,
+        monitor_id = ?ui_cfg.selected_capture_target_id,
+        has_wayland_token = prefs.quick_share.wayland_quick_share_restore_token.is_some(),
+        "Starting direct Quick-Share entire-screen capture"
+    );
+    rtc_bridge.send(RtcCommand::StartScreenshare(to_screenshare_config(&ui_cfg)));
 }
 
 #[inline]

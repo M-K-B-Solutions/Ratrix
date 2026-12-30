@@ -79,6 +79,7 @@ use crate::{
         forward_modal::ForwardModalFormState,
         gpu_setup_modal::GpuSetupFormState,
         pack_manager_modal::PackManagerFormState,
+        quick_share_modal::QuickShareConfigFormState,
         room_modal::RoomModalFormState,
         room_settings_modal::RoomSettingsModalState,
         settings_modal::{
@@ -222,6 +223,7 @@ pub struct RatrixShell {
     pub account_settings_form: AccountSettingsState,
     pub emoji_picker: EmojiPickerState,
     pub encoder_rack_form: EncoderRackFormState,
+    pub quick_share_form: QuickShareConfigFormState,
     pub gpu_setup_form: GpuSetupFormState,
     pub ptt_shortcut_input: Entity<MonoTextInput>,
     pub recovery_key_input: Entity<MonoTextInput>,
@@ -270,6 +272,7 @@ pub struct RatrixShell {
     active_ringtone: Option<RingtoneKind>,
     incoming_call_timer_gen: u64,
     pub encoder_rack_open: bool,
+    pub quick_share_modal_open: bool,
     pub screenshare_audio_popover_open: bool,
     pub telemetry_hud_expanded: bool,
     pub screenshare_audio_warning: ScreenshareAudioWarningState,
@@ -355,6 +358,7 @@ impl RatrixShell {
             &initial_rtc_state.screenshare_audio_filter,
             cx,
         );
+        let quick_share_form = QuickShareConfigFormState::new(&initial_rtc_state.quick_share, cx);
         let soundboard_panel = SoundboardPanelState::new(cx);
         let gpu_setup_form = GpuSetupFormState::from_hardware(&initial_rtc_state.hardware);
         let ptt_trigger = initial_rtc_state.ptt_config.preferred_trigger.clone();
@@ -1435,6 +1439,7 @@ impl RatrixShell {
             account_settings_form,
             emoji_picker,
             encoder_rack_form,
+            quick_share_form,
             gpu_setup_form,
             ptt_shortcut_input,
             recovery_key_input,
@@ -1483,6 +1488,7 @@ impl RatrixShell {
             active_ringtone: None,
             incoming_call_timer_gen: 0,
             encoder_rack_open: false,
+            quick_share_modal_open: false,
             screenshare_audio_popover_open: false,
             telemetry_hud_expanded: false,
             screenshare_audio_warning: ScreenshareAudioWarningState::default(),

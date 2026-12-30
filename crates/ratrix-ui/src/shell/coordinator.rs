@@ -2542,50 +2542,13 @@ pub fn run_app_with_updater(
                     }
                     RtcViewEvent::GlobalHotkeyTriggered { action } => {
                         cx.update(|cx| {
-                            let (accepted, active_window, in_call, is_sharing) = {
-                                let coord = cx.global_mut::<ForegroundCoordinator>();
-                                let accepted = coord
-                                    .hotkey_dedup
-                                    .should_accept(action, HotkeyTriggerSource::Global);
-                                (
-                                    accepted,
-                                    coord.active_window,
-                                    coord.latest_rtc_state.connection.is_active(),
-                                    coord.latest_rtc_state.active_screenshare.is_some(),
-                                )
-                            };
-                            if !accepted {
-                                return;
-                            }
-                            if action == KeybindAction::ToggleScreenshare && in_call && !is_sharing
-                            {
-                                if let Some(handle) = active_window {
-                                    let _ = handle.update(cx, |shell, _window, cx| {
-                                        if shell.encoder_rack_open {
-                                            shell.close_encoder_rack(cx);
-                                        } else {
-                                            shell.open_encoder_rack(
-                                                crate::views::encoder_rack::EncoderRackTab::Encoder,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                } else {
-                                    // Hidden in tray: restore window so the user can pick a screen.
-                                    open_or_focus_main_window(cx, None);
-                                    if let Some(handle) = cx
-                                        .try_global::<ForegroundCoordinator>()
-                                        .and_then(|c| c.active_window)
-                                    {
-                                        let _ = handle.update(cx, |shell, _window, cx| {
-                                            shell.open_encoder_rack(
-                                                crate::views::encoder_rack::EncoderRackTab::Encoder,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }
-                            }
+                            // Record global trigger timestamp so an overlapping in-app keydown
+                            // within the deduplication window is suppressed. Direct Quick-Share
+                            // start/stop for ToggleScreenshare is executed directly in rtc_host.
+                            let coord = cx.global_mut::<ForegroundCoordinator>();
+                            let _ = coord
+                                .hotkey_dedup
+                                .should_accept(action, HotkeyTriggerSource::Global);
                         });
                     }
                     RtcViewEvent::ErrorOccurred { scope, message } => {

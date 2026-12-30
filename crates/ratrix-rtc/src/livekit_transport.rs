@@ -423,15 +423,24 @@ struct LiveScreenshareTarget {
     max_width: AtomicU32,
     max_height: AtomicU32,
     target_fps: AtomicU32,
+    /// When `true` (Dual-App tight-packed canvases), bounds scaling by total pixel-area budget
+    /// (`max_width * max_height`) rather than clamping width/height independently so `2560x720`
+    /// or `2304x896` passes through at 1:1. Single-app screenshare keeps `false` (untouched path).
+    scale_by_pixel_budget: AtomicBool,
 }
 
 impl LiveScreenshareTarget {
-    fn new(resolution: ResolutionPreset, fps: FrameRatePreset) -> Self {
+    fn new(
+        resolution: ResolutionPreset,
+        fps: FrameRatePreset,
+        scale_by_pixel_budget: bool,
+    ) -> Self {
         let (w, h) = resolution.max_bounds().unwrap_or((0, 0));
         Self {
             max_width: AtomicU32::new(w),
             max_height: AtomicU32::new(h),
             target_fps: AtomicU32::new(fps.as_u32()),
+            scale_by_pixel_budget: AtomicBool::new(scale_by_pixel_budget),
         }
     }
 
@@ -442,12 +451,13 @@ impl LiveScreenshareTarget {
         self.target_fps.store(fps.as_u32(), Ordering::Release);
     }
 
-    fn load_bounds_and_fps(&self) -> (Option<(u32, u32)>, u32) {
+    fn load_bounds_and_fps(&self) -> (Option<(u32, u32)>, u32, bool) {
         let w = self.max_width.load(Ordering::Acquire);
         let h = self.max_height.load(Ordering::Acquire);
         let fps = self.target_fps.load(Ordering::Acquire).max(1);
         let bounds = (w > 0 && h > 0).then_some((w, h));
-        (bounds, fps)
+        let by_budget = self.scale_by_pixel_budget.load(Ordering::Acquire);
+        (bounds, fps, by_budget)
     }
 }
 
@@ -467,9 +477,13 @@ struct ScreenEncodeControl {
 }
 
 impl ScreenEncodeControl {
-    fn new(resolution: ResolutionPreset, fps: FrameRatePreset) -> Self {
+    fn new(
+        resolution: ResolutionPreset,
+        fps: FrameRatePreset,
+        scale_by_pixel_budget: bool,
+    ) -> Self {
         Self {
-            target: LiveScreenshareTarget::new(resolution, fps),
+            target: LiveScreenshareTarget::new(resolution, fps, scale_by_pixel_budget),
             state: StdMutex::new(ScreenEncodeMailboxState {
                 latest_frame: None,
                 refresh_requested: false,
@@ -582,7 +596,7 @@ fn run_screen_encode_thread(
     source: NativeVideoSource,
     capture_stats: Arc<ScreenshareCaptureStats>,
 ) {
-    let (_, initial_fps) = control.target.load_bounds_and_fps();
+    let (_, initial_fps, _) = control.target.load_bounds_and_fps();
     let mut pacer = FrameDeadlinePacer::new(initial_fps);
     let mut timestamper = MonotonicFrameTimestamper::new();
     let mut keepalive = ScreenVideoKeepaliveState::new(
@@ -599,7 +613,8 @@ fn run_screen_encode_thread(
         }
 
         let now = Instant::now();
-        let (target_bounds, target_fps) = control.target.load_bounds_and_fps();
+        let (target_bounds, target_fps, scale_by_pixel_budget) =
+            control.target.load_bounds_and_fps();
         pacer.set_fps(target_fps, now);
 
         if guard.latest_frame.is_some() {
@@ -627,7 +642,8 @@ fn run_screen_encode_thread(
             let src_h = latest.height();
             let src_fmt = latest.format().as_str();
             let convert_started = Instant::now();
-            let i420_opt = convert_raw_frame_to_i420_for_bounds(&latest, target_bounds);
+            let i420_opt =
+                convert_raw_frame_to_i420_for_target(&latest, target_bounds, scale_by_pixel_budget);
             capture_stats.record_convert(convert_started.elapsed(), i420_opt.is_some());
             drop(latest);
 
@@ -1845,7 +1861,20 @@ impl RtcTransportSession for LiveKitSession {
             self.unpublish_screenshare_video().await?;
 
             let cfg = &spec.plan.config;
-            let (init_w, init_h) = cfg.resolution.max_bounds().unwrap_or((1920, 1080));
+            let (base_w, base_h) = cfg.resolution.max_bounds().unwrap_or((1920, 1080));
+            let (init_w, init_h) = if cfg.dual_share.enabled {
+                ratrix_media::compute_tight_dual_canvas_size(
+                    base_w,
+                    base_h,
+                    cfg.dual_share.layout,
+                    cfg.dual_share.focus_mode,
+                    cfg.dual_share.swapped,
+                    None,
+                    None,
+                )
+            } else {
+                (base_w, base_h)
+            };
             let source = NativeVideoSource::new(
                 WebRtcVideoResolution {
                     width: init_w,
@@ -1899,7 +1928,11 @@ impl RtcTransportSession for LiveKitSession {
             let frames = spec.frames;
             self.screenshare_capture_stats.reset();
             let capture_stats = Arc::clone(&self.screenshare_capture_stats);
-            let control = Arc::new(ScreenEncodeControl::new(resolution, fps));
+            let control = Arc::new(ScreenEncodeControl::new(
+                resolution,
+                fps,
+                cfg.dual_share.enabled,
+            ));
 
             let thread_control = Arc::clone(&control);
             let thread_handle = match std::thread::Builder::new()
@@ -2843,18 +2876,28 @@ async fn forward_subscribed_track_async(
 
 #[cfg(test)]
 fn convert_raw_frame_to_i420(raw: &RawVideoFrame, preset: ResolutionPreset) -> Option<I420Buffer> {
-    convert_raw_frame_to_i420_for_bounds(raw, preset.max_bounds())
+    convert_raw_frame_to_i420_for_target(raw, preset.max_bounds(), false)
 }
 
-/// Converts a captured [`RawVideoFrame`] into an `I420Buffer` capped to `max_bounds` using
-/// SIMD `libyuv` helpers (`argb_to_i420` / `nv12_to_i420`) followed by SIMD `I420Buffer::scale`
-/// (`libyuv::I420Scale`) whenever downscaling is required.
+#[cfg(test)]
+fn convert_raw_frame_to_i420_dual_budget(
+    raw: &RawVideoFrame,
+    preset: ResolutionPreset,
+) -> Option<I420Buffer> {
+    convert_raw_frame_to_i420_for_target(raw, preset.max_bounds(), true)
+}
+
+/// Converts a captured [`RawVideoFrame`] into an `I420Buffer` capped to `max_bounds` (or
+/// `max_bounds` total pixel-area budget when `scale_by_pixel_budget` is `true` for tight-packed
+/// Dual-App canvases) using SIMD `libyuv` helpers (`argb_to_i420` / `nv12_to_i420`) followed by
+/// SIMD `I420Buffer::scale` (`libyuv::I420Scale`) whenever downscaling is required.
 ///
 /// A fresh `I420Buffer` is allocated per frame because `NativeVideoSource::capture_frame` passes
 /// the C++ `scoped_refptr` to `libwebrtc` asynchronously.
-fn convert_raw_frame_to_i420_for_bounds(
+fn convert_raw_frame_to_i420_for_target(
     raw: &RawVideoFrame,
     max_bounds: Option<(u32, u32)>,
+    scale_by_pixel_budget: bool,
 ) -> Option<I420Buffer> {
     let src_w = raw.width();
     let src_h = raw.height();
@@ -2863,8 +2906,12 @@ fn convert_raw_frame_to_i420_for_bounds(
     if even_w < 2 || even_h < 2 {
         return None;
     }
-    let (target_w, target_h) =
-        ResolutionPreset::compute_output_dimensions_for_bounds(even_w, even_h, max_bounds);
+    let (target_w, target_h) = if scale_by_pixel_budget {
+        let max_pixels = max_bounds.map(|(w, h)| u64::from(w).saturating_mul(u64::from(h)));
+        ResolutionPreset::compute_output_dimensions_for_pixel_budget(even_w, even_h, max_pixels)
+    } else {
+        ResolutionPreset::compute_output_dimensions_for_bounds(even_w, even_h, max_bounds)
+    };
 
     let mut i420 = I420Buffer::new(even_w, even_h);
     let (dst_sy, dst_su, dst_sv) = i420.strides();
@@ -4923,14 +4970,18 @@ mod tests {
 
     #[test]
     fn live_screenshare_target_updates_resolution_and_fps_atomically_and_clamps_pacer() {
-        let target = LiveScreenshareTarget::new(ResolutionPreset::P1080, FrameRatePreset::Fps15);
-        assert_eq!(target.load_bounds_and_fps(), (Some((1920, 1080)), 15));
+        let target =
+            LiveScreenshareTarget::new(ResolutionPreset::P1080, FrameRatePreset::Fps15, false);
+        assert_eq!(
+            target.load_bounds_and_fps(),
+            (Some((1920, 1080)), 15, false)
+        );
 
         target.update(ResolutionPreset::P720, FrameRatePreset::Fps60);
-        assert_eq!(target.load_bounds_and_fps(), (Some((1280, 720)), 60));
+        assert_eq!(target.load_bounds_and_fps(), (Some((1280, 720)), 60, false));
 
         target.update(ResolutionPreset::Native, FrameRatePreset::Fps30);
-        assert_eq!(target.load_bounds_and_fps(), (None, 30));
+        assert_eq!(target.load_bounds_and_fps(), (None, 30, false));
 
         // Raising FPS from 15 to 60 immediately clamps a slow 66ms pacer deadline down to 16.6ms.
         let t0 = Instant::now();
@@ -5354,5 +5405,28 @@ mod tests {
         assert_eq!(raw.format(), PixelFormat::Nv12);
         assert_eq!((raw.width(), raw.height()), (16, 16));
         assert_eq!(raw.timestamp_us(), 42_000);
+    }
+
+    #[test]
+    fn dual_budget_i420_conversion_preserves_2560x720_and_2304x896_at_1080p() {
+        for (w, h) in [(2560u32, 720u32), (2304u32, 896u32), (1280u32, 1440u32)] {
+            let bgra = vec![0x80u8; (w as usize) * (h as usize) * 4];
+            let raw = RawVideoFrame::new(PixelFormat::Bgra, w, h, [w * 4, 0, 0], bgra, 1).unwrap();
+            let dual_i420 = convert_raw_frame_to_i420_dual_budget(&raw, ResolutionPreset::P1080)
+                .expect("dual budget conversion");
+            assert_eq!(
+                (dual_i420.width(), dual_i420.height()),
+                (w, h),
+                "dual budget conversion must preserve {w}x{h} without squashing"
+            );
+        }
+
+        // Single-app direct path remains untouched (2560x720 clamps width to 1920 -> 1920x540).
+        let bgra = vec![0x80u8; 2560 * 720 * 4];
+        let raw =
+            RawVideoFrame::new(PixelFormat::Bgra, 2560, 720, [2560 * 4, 0, 0], bgra, 1).unwrap();
+        let single_i420 = convert_raw_frame_to_i420(&raw, ResolutionPreset::P1080)
+            .expect("single bounds conversion");
+        assert_eq!((single_i420.width(), single_i420.height()), (1920, 540));
     }
 }
