@@ -1,5 +1,25 @@
 [
   {
+    "version": "0.5.2",
+    "headline": "Custom color themes with live reload",
+    "all": [
+      "Ratrix now supports optional custom color themes via a colors.toml file while keeping the classic sharp monochrome look by default whenever no theme file is present.",
+      "Button and text contrast adjust automatically so labels stay crisp and easy to read across dark, mid-tone, and light palettes.",
+      "Theme edits apply live as soon as you save, pause cleanly when hidden to the system tray, and deleting colors.toml immediately reverts to the default monochrome look.",
+      "Added a theming guide in the repository showing all supported colors, file paths, and ready-to-copy examples."
+    ],
+    "linux": [
+      "Drop a colors.toml file in ~/.config/ratrix/colors.toml (or set RATRIX_THEME_FILE) to match desktop wallpaper and color generators seamlessly."
+    ],
+    "windows": [
+      "Drop a colors.toml file in %APPDATA%\\ratrix\\colors.toml (or set RATRIX_THEME_FILE) with live reload across both main and popout windows."
+    ],
+    "other_os_note": {
+      "for_linux": "Bug fixes and improvements for Windows — no changes needed on Linux.",
+      "for_windows": "Bug fixes and improvements for Linux — no changes needed on Windows."
+    }
+  },
+  {
     "version": "0.5.1",
     "headline": "Sharper split-screen sharing, one-key Quick Share & call moderation fixes",
     "all": [

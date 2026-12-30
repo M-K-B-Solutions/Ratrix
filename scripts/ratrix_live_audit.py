@@ -2958,7 +2958,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     def fmt_secs(val: Optional[float]) -> str:
         return f"{val}s" if val is not None else "N/A"
 
-    print("\n=== Ratrix Live Audit Scorecard (v0.5.1) ===")
+    print("\n=== Ratrix Live Audit Scorecard (v0.5.2) ===")
     print(f"Mode      : {mode}" + (" [local-stack]" if args.local_stack else ""))
     if args.xdg_root:
         print(f"XDG Root  : {Path(args.xdg_root).resolve()}")

@@ -12,7 +12,7 @@ set -euo pipefail
 #             SHA256SUMS.txt, and install from the extracted archive.
 #
 # Test/override environment variables:
-#   RATRIX_VERSION               release tag to install (e.g. v0.5.1); default: latest
+#   RATRIX_VERSION               release tag to install (e.g. v0.5.2); default: latest
 #   RATRIX_RELEASE_API_URL       override the GitHub release metadata JSON URL
 #   RATRIX_RELEASE_ARCHIVE_URL   override the archive URL (skips the API query)
 #   RATRIX_RELEASE_CHECKSUM_URL  override the checksum file URL

@@ -16,7 +16,7 @@ body:
     attributes:
       label: Ratrix Version / Commit
       description: Release tag or `git rev-parse --short HEAD`
-      placeholder: v0.5.1
+      placeholder: v0.5.2
     validations:
       required: true
 

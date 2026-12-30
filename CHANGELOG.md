@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-30
+
+Optional live external theming via `colors.toml` with automatic contrast derivation, zero-CPU tray pause, instant monochrome revert, and user-facing theming documentation.
+
+### Added
+- **Live External Theme Overrides (`colors.toml`) (`f8af4cd`, `a5ae2ac`, `aaddaab`):** (thanks to [@o-qn](https://github.com/o-qn), PR #7) Added optional runtime palette overrides loaded from `~/.config/ratrix/colors.toml` (Linux), `%APPDATA%\ratrix\colors.toml` (Windows), or `$RATRIX_THEME_FILE` with live hot-reload across main and popout windows, automatic WCAG contrast derivation (including inverted button `inverted_hover_bg` / `inverted_active_bg` states), `64 KiB` regular UTF-8 file validation, instant revert to the locked monochrome default on file removal, and zero-CPU watcher pause while hidden to tray.
+- **Theming Guide (`docs/THEMING.md` & `README.md`):** Documented all supported `colors.toml` Material 3 and direct override keys, file paths, automatic contrast behavior, copy-paste examples, safety limits, and revert instructions.
+
 ## [0.5.1] - 2026-12-30
 
 Focused quality and polish release adding one-key Quick-Share defaults, sharper zero-allocation dual-app split scaling, Encoder Rack live audio draft staging, decoupled moderator server-mute handling, DM-only call notices, and a stacked `Toggle Screenshare` keybindings row layout.
@@ -581,7 +589,8 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.16...v0.5.0
 [0.4.16]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.15...v0.4.16
