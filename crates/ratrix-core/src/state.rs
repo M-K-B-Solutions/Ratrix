@@ -74,6 +74,52 @@ pub const MSC4310_RTC_DECLINE_EVENT_TYPE: &str = "org.matrix.msc4310.rtc.decline
 pub const STABLE_RTC_DECLINE_EVENT_TYPE: &str = "m.rtc.decline";
 pub const RATRIX_CALL_SUMMARY_FIELD: &str = "ratrix.call_summary";
 
+/// Maximum answered incoming-call notification IDs retained in memory to prevent
+/// stale sync replays or races from marking an answered call as missed.
+const MAX_ANSWERED_CALL_NOTIFICATIONS: usize = 256;
+
+/// Ranks call-notice states so higher-specificity states never downgrade to lower ones.
+#[inline]
+const fn call_notice_rank(kind: CallNoticeKind) -> u8 {
+    match kind {
+        CallNoticeKind::Missed => 0,
+        CallNoticeKind::Cancelled => 1,
+        CallNoticeKind::Declined => 2,
+        CallNoticeKind::Ended => 3,
+    }
+}
+
+/// Returns `true` when `event_id` is a transient synthetic call-notice ID (`$...:call`,
+/// `$...:call:...`, or `$call-declined-...`) rather than a real persisted Matrix event ID.
+#[inline]
+fn is_synthetic_call_notice_id(event_id: &str) -> bool {
+    let trimmed = event_id.trim();
+    trimmed.ends_with(":call")
+        || trimmed.contains(":call:")
+        || trimmed.starts_with("$call-declined-")
+}
+
+/// Returns `true` when a persisted `CallNoticeKind::Ended` summary at `ended_ts_ms`
+/// (with optional `duration_secs`) covers an earlier call notice timestamp `notice_ts_ms`
+/// (e.g. a ring at `T=0` followed by a 15-minute call ending at `T=905s`).
+#[inline]
+pub(crate) fn persisted_ended_covers_call_notice(
+    ended_ts_ms: u64,
+    duration_secs: Option<u64>,
+    notice_ts_ms: u64,
+) -> bool {
+    if ended_ts_ms == 0 || notice_ts_ms == 0 {
+        return false;
+    }
+    if let Some(dur) = duration_secs {
+        let call_start_ms = ended_ts_ms.saturating_sub(dur.saturating_mul(1_000));
+        notice_ts_ms >= call_start_ms.saturating_sub(90_000)
+            && notice_ts_ms <= ended_ts_ms.saturating_add(5_000)
+    } else {
+        ended_ts_ms >= notice_ts_ms && ended_ts_ms <= notice_ts_ms.saturating_add(360_000)
+    }
+}
+
 /// Formats a Unix millisecond timestamp as `HH:MM:SS` (UTC).
 #[inline]
 pub fn format_utc_hms_ms(timestamp_ms: u64) -> String {
@@ -570,6 +616,14 @@ pub struct AppState {
     /// allowing retention up to `MAX_ACTIVE_HISTORY_BROWSE_ITEMS` until room switch/eviction.
     #[serde(default, skip)]
     history_browse_rooms: BTreeSet<String>,
+    /// Canonical `origin_server_ts` of the currently ringing `incoming_call`, kept alongside
+    /// `incoming_call` so live missed-call notices use the exact same timestamp as history backfill.
+    #[serde(default, skip)]
+    incoming_call_origin_ts_ms: Option<u64>,
+    /// Bounded set of incoming-call notification IDs answered/joined by the local user so
+    /// subsequent expiry races or sync replays can never mark an answered call as missed.
+    #[serde(default, skip)]
+    answered_call_notification_ids: BTreeSet<String>,
 }
 
 impl Default for AppState {
@@ -668,6 +722,8 @@ impl AppState {
             room_lru: Vec::new(),
             evicted_timeline_rooms: BTreeSet::new(),
             history_browse_rooms: BTreeSet::new(),
+            incoming_call_origin_ts_ms: None,
+            answered_call_notification_ids: BTreeSet::new(),
         }
     }
 
@@ -928,6 +984,8 @@ impl AppState {
             room_lru: vec!["room-general".to_owned()],
             evicted_timeline_rooms: BTreeSet::new(),
             history_browse_rooms: BTreeSet::new(),
+            incoming_call_origin_ts_ms: None,
+            answered_call_notification_ids: BTreeSet::new(),
         }
     }
 
@@ -1063,7 +1121,42 @@ impl AppState {
         Ok(())
     }
 
-    /// Returns `true` when the local user can redact messages sent by others in `room_id`.
+    /// Returns `true` when `room_id` is a known 1:1 Direct Message room (never a group room
+    /// or Space voice channel).
+    #[inline]
+    pub fn is_direct_dm_room(&self, room_id: &str) -> bool {
+        self.rooms
+            .iter()
+            .find(|r| r.id == room_id)
+            .is_some_and(|r| r.is_direct && r.kind != RoomKind::Voice)
+    }
+
+    /// Returns `true` when `room_id` is present in topology and known to be a group room
+    /// or Space voice channel (not a 1:1 DM).
+    #[inline]
+    fn is_known_non_dm_room(&self, room_id: &str) -> bool {
+        self.rooms
+            .iter()
+            .find(|r| r.id == room_id)
+            .is_some_and(|r| !r.is_direct || r.kind == RoomKind::Voice)
+    }
+
+    fn record_answered_call_notification(&mut self, notification_event_id: &str) {
+        let trimmed = notification_event_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.answered_call_notification_ids.contains(trimmed)
+            && self.answered_call_notification_ids.len() >= MAX_ANSWERED_CALL_NOTIFICATIONS
+        {
+            if let Some(oldest) = self.answered_call_notification_ids.iter().next().cloned() {
+                self.answered_call_notification_ids.remove(&oldest);
+            }
+        }
+        self.answered_call_notification_ids
+            .insert(trimmed.to_owned());
+    }
+
     /// Returns `true` only when `room_id` is a joined 1:1 DM where the local user still
     /// holds active room membership and permission to send regular room messages.
     pub fn can_send_call_summary(&self, room_id: &str) -> bool {
@@ -1077,7 +1170,7 @@ impl AppState {
         let Some(room) = self.rooms.iter().find(|r| r.id == trimmed) else {
             return false;
         };
-        if !room.is_direct || room.is_invited {
+        if !room.is_direct || room.is_invited || room.kind == RoomKind::Voice {
             return false;
         }
         if let Some(snap) = self.room_members.get(trimmed) {
@@ -2006,6 +2099,7 @@ impl AppState {
                     .is_some_and(|m| m.iter().any(|p| p.user_id == inc.caller_user_id));
                 if affected_rooms.iter().any(|(rid, _)| rid == &inc.room_id) && !caller_still_live {
                     self.incoming_call = None;
+                    self.incoming_call_origin_ts_ms = None;
                     changed = true;
                 }
             }
@@ -2022,6 +2116,7 @@ impl AppState {
             .is_some_and(|call| now_ms >= call.expires_at_ms);
         if expired {
             self.incoming_call = None;
+            self.incoming_call_origin_ts_ms = None;
             true
         } else {
             false
@@ -5665,10 +5760,13 @@ impl AppState {
                     .as_ref()
                     .filter(|c| c.room_id == trimmed_room)
                     .cloned();
-                if existing_inc.is_some() {
+                let origin_ts_opt = if existing_inc.is_some() {
                     self.incoming_call = None;
                     changed = true;
-                }
+                    self.incoming_call_origin_ts_ms.take()
+                } else {
+                    None
+                };
                 if self.bump_room_activity_ts(&trimmed_room, now_ms) {
                     changed = true;
                 }
@@ -5680,26 +5778,31 @@ impl AppState {
                         .map(|c| c.event_id.clone())
                         .unwrap_or_default()
                 };
+                // Strictly 1:1 DMs only: never synthesize timeline call notices in group rooms
+                // or Space voice channels.
                 if let Some(inc) = existing_inc {
-                    let notice_event_id = if effective_notif.is_empty() {
-                        format!("$call-declined-{now_ms}")
-                    } else {
-                        format!("{effective_notif}:call")
-                    };
-                    let item = build_call_notice_timeline_item(
-                        notice_event_id,
-                        trimmed_room.clone(),
-                        inc.caller_user_id.clone(),
-                        Some(inc.caller_display_name.clone()),
-                        now_ms,
-                        CallNoticeKind::Declined,
-                        inc.caller_user_id,
-                        Some(inc.caller_display_name),
-                        None,
-                        (!effective_notif.is_empty()).then_some(effective_notif.clone()),
-                    );
-                    if self.upsert_or_upgrade_call_notice(&trimmed_room, item) {
-                        changed = true;
+                    if self.is_direct_dm_room(&trimmed_room) {
+                        let notice_event_id = if effective_notif.is_empty() {
+                            format!("$call-declined-{now_ms}")
+                        } else {
+                            format!("{effective_notif}:call")
+                        };
+                        let notice_ts = origin_ts_opt.unwrap_or(inc.received_ts_ms).max(now_ms);
+                        let item = build_call_notice_timeline_item(
+                            notice_event_id,
+                            trimmed_room.clone(),
+                            inc.caller_user_id.clone(),
+                            Some(inc.caller_display_name.clone()),
+                            notice_ts,
+                            CallNoticeKind::Declined,
+                            inc.caller_user_id,
+                            Some(inc.caller_display_name),
+                            None,
+                            (!effective_notif.is_empty()).then_some(effective_notif.clone()),
+                        );
+                        if self.upsert_or_upgrade_call_notice(&trimmed_room, item) {
+                            changed = true;
+                        }
                     }
                 }
                 if effective_notif.is_empty() {
@@ -5734,21 +5837,29 @@ impl AppState {
                 let Some(inc) = self.incoming_call.take() else {
                     return ReduceOutcome::noop();
                 };
-                let ts_ms = inc.expires_at_ms.max(inc.received_ts_ms);
-                self.bump_room_activity_ts(&inc.room_id, ts_ms);
-                let item = build_call_notice_timeline_item(
-                    format!("{}:call", inc.event_id),
-                    inc.room_id.clone(),
-                    inc.caller_user_id.clone(),
-                    Some(inc.caller_display_name.clone()),
-                    ts_ms,
-                    CallNoticeKind::Missed,
-                    inc.caller_user_id,
-                    Some(inc.caller_display_name),
-                    None,
-                    Some(inc.event_id),
-                );
-                self.upsert_or_upgrade_call_notice(&inc.room_id, item);
+                let origin_ts_opt = self.incoming_call_origin_ts_ms.take();
+                // Strictly 1:1 DMs only, and never mark an answered call as missed.
+                if self.is_direct_dm_room(&inc.room_id)
+                    && !self.answered_call_notification_ids.contains(&inc.event_id)
+                {
+                    let ts_ms = origin_ts_opt.unwrap_or(inc.received_ts_ms);
+                    if ts_ms > 0 {
+                        self.bump_room_activity_ts(&inc.room_id, ts_ms);
+                        let item = build_call_notice_timeline_item(
+                            format!("{}:call", inc.event_id),
+                            inc.room_id.clone(),
+                            inc.caller_user_id.clone(),
+                            Some(inc.caller_display_name.clone()),
+                            ts_ms,
+                            CallNoticeKind::Missed,
+                            inc.caller_user_id,
+                            Some(inc.caller_display_name),
+                            None,
+                            Some(inc.event_id),
+                        );
+                        self.upsert_or_upgrade_call_notice(&inc.room_id, item);
+                    }
+                }
                 ReduceOutcome::changed()
             }
             CoreCommand::DismissIncomingCall { room_id } => {
@@ -5758,7 +5869,12 @@ impl AppState {
                     (None, _) => false,
                 };
                 if should_clear {
-                    self.incoming_call = None;
+                    if let Some(inc) = self.incoming_call.take() {
+                        // Dismissing on answer/join marks this notification answered so later
+                        // sync/expiry races never synthesize a bogus "Missed call" notice.
+                        self.record_answered_call_notification(&inc.event_id);
+                    }
+                    self.incoming_call_origin_ts_ms = None;
                     ReduceOutcome::changed()
                 } else {
                     ReduceOutcome::noop()
@@ -5900,6 +6016,8 @@ impl AppState {
                 self.user_presence.clear();
                 self.active_call_members.clear();
                 self.incoming_call = None;
+                self.incoming_call_origin_ts_ms = None;
+                self.answered_call_notification_ids.clear();
                 self.local_typing_room_id = None;
                 self.active_space_id.clear();
                 self.active_room_id.clear();
@@ -6016,6 +6134,8 @@ impl AppState {
                 self.user_presence.clear();
                 self.active_call_members.clear();
                 self.incoming_call = None;
+                self.incoming_call_origin_ts_ms = None;
+                self.answered_call_notification_ids.clear();
                 self.local_typing_room_id = None;
                 self.last_error = Some(formatted_reason.clone());
                 self.recompute_e2ee_banner();
@@ -6367,6 +6487,32 @@ impl AppState {
                 if self.rooms.as_ref() != &rooms {
                     self.rooms = Arc::new(rooms);
                     changed = true;
+                }
+                // Strip any stray call notices from timelines of rooms confirmed to be non-DM
+                // (group rooms or Space voice channels).
+                let non_dm_ids_with_call_notices: Vec<String> = self
+                    .rooms
+                    .iter()
+                    .filter(|r| !r.is_direct || r.kind == RoomKind::Voice)
+                    .filter(|r| {
+                        self.timelines.get(&r.id).is_some_and(|tl| {
+                            tl.items.iter().any(|it| {
+                                matches!(it.payload, TimelinePayload::SystemCallNotice { .. })
+                            })
+                        })
+                    })
+                    .map(|r| r.id.clone())
+                    .collect();
+                for non_dm_id in non_dm_ids_with_call_notices {
+                    if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &non_dm_id) {
+                        let before = tl.items.len();
+                        tl.items.retain(|it| {
+                            !matches!(it.payload, TimelinePayload::SystemCallNotice { .. })
+                        });
+                        if tl.items.len() != before {
+                            changed = true;
+                        }
+                    }
                 }
                 if self.dm_peer_statuses != filtered_dm_peer_statuses {
                     self.dm_peer_statuses = filtered_dm_peer_statuses;
@@ -8276,22 +8422,30 @@ impl AppState {
                 });
                 if dismiss_incoming {
                     if let Some(inc) = self.incoming_call.take() {
-                        if !own_joined {
-                            let ts_ms = current_unix_ms().max(inc.received_ts_ms);
-                            self.bump_room_activity_ts(&inc.room_id, ts_ms);
-                            let notice = build_call_notice_timeline_item(
-                                format!("{}:call", inc.event_id),
-                                inc.room_id.clone(),
-                                inc.caller_user_id.clone(),
-                                Some(inc.caller_display_name.clone()),
-                                ts_ms,
-                                CallNoticeKind::Missed,
-                                inc.caller_user_id,
-                                Some(inc.caller_display_name),
-                                None,
-                                Some(inc.event_id),
-                            );
-                            self.upsert_or_upgrade_call_notice(&inc.room_id, notice);
+                        let origin_ts_opt = self.incoming_call_origin_ts_ms.take();
+                        if own_joined {
+                            // Local user joined/answered this call — never mark it as missed.
+                            self.record_answered_call_notification(&inc.event_id);
+                        } else if self.is_direct_dm_room(&inc.room_id)
+                            && !self.answered_call_notification_ids.contains(&inc.event_id)
+                        {
+                            let ts_ms = origin_ts_opt.unwrap_or(inc.received_ts_ms);
+                            if ts_ms > 0 {
+                                self.bump_room_activity_ts(&inc.room_id, ts_ms);
+                                let notice = build_call_notice_timeline_item(
+                                    format!("{}:call", inc.event_id),
+                                    inc.room_id.clone(),
+                                    inc.caller_user_id.clone(),
+                                    Some(inc.caller_display_name.clone()),
+                                    ts_ms,
+                                    CallNoticeKind::Missed,
+                                    inc.caller_user_id,
+                                    Some(inc.caller_display_name),
+                                    None,
+                                    Some(inc.event_id),
+                                );
+                                self.upsert_or_upgrade_call_notice(&inc.room_id, notice);
+                            }
                         }
                     }
                     changed = true;
@@ -8359,7 +8513,17 @@ impl AppState {
                             .is_some_and(|me| live_members.iter().any(|m| m.user_id == me))
                 });
                 if dismiss_incoming {
-                    self.incoming_call = None;
+                    if let Some(inc) = self.incoming_call.take() {
+                        let own_joined = own_user_id.as_deref().is_some_and(|me| {
+                            self.active_call_members
+                                .get(&inc.room_id)
+                                .is_some_and(|m| m.iter().any(|p| p.user_id == me))
+                        });
+                        if own_joined {
+                            self.record_answered_call_notification(&inc.event_id);
+                        }
+                    }
+                    self.incoming_call_origin_ts_ms = None;
                     changed = true;
                 }
                 if changed {
@@ -8399,33 +8563,11 @@ impl AppState {
                 if (origin_ts_ms > 0
                     && now_ms.saturating_sub(origin_ts_ms) > INCOMING_CALL_DEFAULT_LIFETIME_MS)
                     || now_ms >= expires_at_ms
+                    || self.answered_call_notification_ids.contains(&event_id)
                 {
-                    let notice_ts = if origin_ts_ms > 0 {
-                        origin_ts_ms
-                    } else {
-                        now_ms
-                    };
-                    let mut changed = self.bump_room_activity_ts(&room_id, notice_ts);
-                    let notice = build_call_notice_timeline_item(
-                        format!("{event_id}:call"),
-                        room_id.clone(),
-                        sender.clone(),
-                        Some(sender_display_name.clone()),
-                        notice_ts,
-                        CallNoticeKind::Missed,
-                        sender,
-                        Some(sender_display_name),
-                        None,
-                        Some(event_id),
-                    );
-                    if self.upsert_or_upgrade_call_notice(&room_id, notice) {
-                        changed = true;
-                    }
-                    return if changed {
-                        ReduceOutcome::changed()
-                    } else {
-                        ReduceOutcome::noop()
-                    };
+                    // Never synthesize "Missed call" from stale/replayed historical
+                    // `m.call.notify` / `m.rtc.notification` events arriving during sync/backfill.
+                    return ReduceOutcome::noop();
                 }
                 if self
                     .incoming_call
@@ -8443,6 +8585,7 @@ impl AppState {
                     .map(|r| (r.name.clone(), r.is_direct))
                     .unwrap_or_else(|| (sender_display_name.clone(), false));
 
+                self.incoming_call_origin_ts_ms = (origin_ts_ms > 0).then_some(origin_ts_ms);
                 self.incoming_call = Some(IncomingCallState {
                     event_id,
                     room_id: room_id.clone(),
@@ -8496,6 +8639,7 @@ impl AppState {
                 });
                 if matching_inc.is_some() {
                     self.incoming_call = None;
+                    self.incoming_call_origin_ts_ms = None;
                     changed = true;
                 }
                 let ts_ms = if origin_ts_ms > 0 {
@@ -8506,33 +8650,38 @@ impl AppState {
                 if self.bump_room_activity_ts(&room_id, ts_ms) {
                     changed = true;
                 }
-                let (caller_mxid, caller_display_name) = if let Some(ref inc) = matching_inc {
-                    (
-                        inc.caller_user_id.clone(),
-                        Some(inc.caller_display_name.clone()),
-                    )
-                } else {
-                    (sender.clone(), Some(sender_display_name.clone()))
-                };
-                let notice_event_id = if notification_event_id.is_empty() {
-                    format!("{event_id}:call")
-                } else {
-                    format!("{notification_event_id}:call")
-                };
-                let notice = build_call_notice_timeline_item(
-                    notice_event_id,
-                    room_id.clone(),
-                    sender.clone(),
-                    Some(sender_display_name.clone()),
-                    ts_ms,
-                    CallNoticeKind::Declined,
-                    caller_mxid,
-                    caller_display_name,
-                    None,
-                    (!notification_event_id.is_empty()).then_some(notification_event_id.clone()),
-                );
-                if self.upsert_or_upgrade_call_notice(&room_id, notice) {
-                    changed = true;
+                // Strictly 1:1 DMs only: never synthesize declined-call timeline notices in
+                // group rooms or Space voice channels.
+                if self.is_direct_dm_room(&room_id) {
+                    let (caller_mxid, caller_display_name) = if let Some(ref inc) = matching_inc {
+                        (
+                            inc.caller_user_id.clone(),
+                            Some(inc.caller_display_name.clone()),
+                        )
+                    } else {
+                        (sender.clone(), Some(sender_display_name.clone()))
+                    };
+                    let notice_event_id = if notification_event_id.is_empty() {
+                        format!("{event_id}:call")
+                    } else {
+                        format!("{notification_event_id}:call")
+                    };
+                    let notice = build_call_notice_timeline_item(
+                        notice_event_id,
+                        room_id.clone(),
+                        sender.clone(),
+                        Some(sender_display_name.clone()),
+                        ts_ms,
+                        CallNoticeKind::Declined,
+                        caller_mxid,
+                        caller_display_name,
+                        None,
+                        (!notification_event_id.is_empty())
+                            .then_some(notification_event_id.clone()),
+                    );
+                    if self.upsert_or_upgrade_call_notice(&room_id, notice) {
+                        changed = true;
+                    }
                 }
                 ReduceOutcome {
                     state_changed: changed,
@@ -8971,6 +9120,50 @@ impl AppState {
             incoming.is_edited = true;
             incoming.latest_edit_ts_ms = existing.latest_edit_ts_ms;
         }
+        // Never downgrade a higher-specificity call notice (e.g. Declined/Ended -> Missed)
+        // or destabilize its timestamp across backfill/Sliding Sync refreshes.
+        if let (
+            TimelinePayload::SystemCallNotice {
+                kind: ex_kind,
+                caller_mxid: ex_caller,
+                caller_display_name: ex_name,
+                duration_secs: ex_dur,
+                notification_event_id: ex_notif,
+            },
+            TimelinePayload::SystemCallNotice {
+                kind: in_kind,
+                caller_mxid: ref mut in_caller,
+                caller_display_name: ref mut in_name,
+                duration_secs: ref mut in_dur,
+                notification_event_id: ref mut in_notif,
+            },
+        ) = (&existing.payload, &mut incoming.payload)
+        {
+            if call_notice_rank(*ex_kind) > call_notice_rank(*in_kind) {
+                incoming.payload = existing.payload.clone();
+                incoming.timestamp_ms = existing.timestamp_ms;
+                incoming.formatted_time = existing.formatted_time.clone();
+            } else {
+                if in_caller.trim().is_empty() && !ex_caller.trim().is_empty() {
+                    *in_caller = ex_caller.clone();
+                }
+                if in_name.is_none() && ex_name.is_some() {
+                    *in_name = ex_name.clone();
+                }
+                if in_dur.is_none() && ex_dur.is_some() {
+                    *in_dur = *ex_dur;
+                }
+                if in_notif.is_none() && ex_notif.is_some() {
+                    *in_notif = ex_notif.clone();
+                }
+                if call_notice_rank(*ex_kind) == call_notice_rank(*in_kind)
+                    && existing.timestamp_ms > 0
+                {
+                    incoming.timestamp_ms = existing.timestamp_ms;
+                    incoming.formatted_time = existing.formatted_time.clone();
+                }
+            }
+        }
         incoming
     }
 
@@ -9124,71 +9317,230 @@ impl AppState {
         room_id: &str,
         notice_item: TimelineEventItem,
     ) -> bool {
+        // Strictly 1:1 DMs only: never synthesize or insert call notices in group rooms
+        // or Space voice channels.
+        if !self.is_direct_dm_room(room_id) {
+            return false;
+        }
+        if notice_item.timestamp_ms == 0 {
+            return false;
+        }
         if let TimelinePayload::SystemCallNotice {
             kind: incoming_kind,
             caller_mxid: ref incoming_caller,
             caller_display_name: ref incoming_name,
             duration_secs: incoming_duration,
-            notification_event_id: Some(ref target_notif_id),
+            notification_event_id: ref incoming_notif_opt,
         } = notice_item.payload
         {
-            let existing_idx = self.timelines.get(room_id).and_then(|tl| {
-                tl.items.iter().position(|item| {
-                    matches!(
-                        &item.payload,
-                        TimelinePayload::SystemCallNotice {
-                            notification_event_id: Some(eid),
-                            ..
-                        } if eid == target_notif_id
-                    )
-                })
-            });
-            if let Some(idx) = existing_idx {
-                if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, room_id) {
-                    if let Some(existing) = tl.items.get_mut(idx) {
-                        if let TimelinePayload::SystemCallNotice {
-                            ref mut kind,
-                            ref mut caller_mxid,
-                            ref mut caller_display_name,
-                            ref mut duration_secs,
-                            ..
-                        } = existing.payload
-                        {
-                            let rank = |k: CallNoticeKind| -> u8 {
-                                match k {
-                                    CallNoticeKind::Missed => 0,
-                                    CallNoticeKind::Cancelled => 1,
-                                    CallNoticeKind::Declined => 2,
-                                    CallNoticeKind::Ended => 3,
+            if incoming_kind == CallNoticeKind::Missed {
+                if let Some(ref notif_id) = incoming_notif_opt {
+                    if self.answered_call_notification_ids.contains(notif_id) {
+                        return false;
+                    }
+                }
+                // Do not insert a transient Missed notice if a real persisted Ended summary
+                // already covers this call window.
+                let already_ended = self.timelines.get(room_id).is_some_and(|tl| {
+                    tl.items.iter().any(|item| {
+                        !is_synthetic_call_notice_id(&item.event_id)
+                            && matches!(
+                                item.payload,
+                                TimelinePayload::SystemCallNotice {
+                                    kind: CallNoticeKind::Ended,
+                                    duration_secs,
+                                    ..
+                                } if persisted_ended_covers_call_notice(
+                                    item.timestamp_ms,
+                                    duration_secs,
+                                    notice_item.timestamp_ms,
+                                )
+                            )
+                    })
+                });
+                if already_ended {
+                    return false;
+                }
+            }
+            if let Some(ref target_notif_id) = incoming_notif_opt {
+                let existing_idx = self.timelines.get(room_id).and_then(|tl| {
+                    tl.items.iter().position(|item| {
+                        matches!(
+                            &item.payload,
+                            TimelinePayload::SystemCallNotice {
+                                notification_event_id: Some(eid),
+                                ..
+                            } if eid == target_notif_id
+                        )
+                    })
+                });
+                if let Some(idx) = existing_idx {
+                    if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, room_id) {
+                        let mut ts_changed = false;
+                        let mut modified = false;
+                        if let Some(existing) = tl.items.get_mut(idx) {
+                            if let TimelinePayload::SystemCallNotice {
+                                ref mut kind,
+                                ref mut caller_mxid,
+                                ref mut caller_display_name,
+                                ref mut duration_secs,
+                                ..
+                            } = existing.payload
+                            {
+                                if call_notice_rank(incoming_kind) > call_notice_rank(*kind) {
+                                    *kind = incoming_kind;
+                                    if !incoming_caller.is_empty() {
+                                        *caller_mxid = incoming_caller.clone();
+                                    }
+                                    if incoming_name.is_some() {
+                                        *caller_display_name = incoming_name.clone();
+                                    }
+                                    if notice_item.timestamp_ms > existing.timestamp_ms {
+                                        existing.timestamp_ms = notice_item.timestamp_ms;
+                                        existing.formatted_time = notice_item.formatted_time;
+                                        ts_changed = true;
+                                    }
+                                    modified = true;
                                 }
-                            };
-                            let mut modified = false;
-                            if rank(incoming_kind) > rank(*kind) {
-                                *kind = incoming_kind;
-                                if !incoming_caller.is_empty() {
-                                    *caller_mxid = incoming_caller.clone();
+                                if incoming_duration.is_some()
+                                    && *duration_secs != incoming_duration
+                                {
+                                    *duration_secs = incoming_duration;
+                                    modified = true;
                                 }
-                                if incoming_name.is_some() {
-                                    *caller_display_name = incoming_name.clone();
-                                }
-                                modified = true;
                             }
-                            if incoming_duration.is_some() && *duration_secs != incoming_duration {
-                                *duration_secs = incoming_duration;
-                                modified = true;
-                            }
-                            if notice_item.timestamp_ms > existing.timestamp_ms {
-                                existing.timestamp_ms = notice_item.timestamp_ms;
-                                existing.formatted_time = notice_item.formatted_time;
-                                modified = true;
-                            }
-                            return modified;
                         }
+                        if ts_changed {
+                            Self::ensure_chronological_timeline_order(&mut tl.items);
+                        }
+                        return modified;
                     }
                 }
             }
         }
         self.upsert_timeline_items(room_id, vec![notice_item], false, None)
+    }
+
+    /// Deduplicates call notices in a DM timeline:
+    /// - Drops synthetic `:call` `Missed` notices for calls the local user answered.
+    /// - Prefers real persisted Matrix `m.notice` call summaries over transient synthetic `:call`
+    ///   items covering the same call or timestamp window.
+    /// - Merges duplicate synthetic `:call` items sharing the same `notification_event_id`.
+    fn reconcile_call_notices_in_timeline(
+        items: &mut Vec<TimelineEventItem>,
+        answered_ids: &BTreeSet<String>,
+    ) -> bool {
+        let has_any_call_notice = items
+            .iter()
+            .any(|it| matches!(it.payload, TimelinePayload::SystemCallNotice { .. }));
+        if !has_any_call_notice {
+            return false;
+        }
+
+        // 1. Collect all real persisted Matrix SystemCallNotice summaries.
+        let real_notices: Vec<(CallNoticeKind, u64, Option<u64>, Option<String>)> = items
+            .iter()
+            .filter_map(|it| {
+                if is_synthetic_call_notice_id(&it.event_id) {
+                    return None;
+                }
+                match &it.payload {
+                    TimelinePayload::SystemCallNotice {
+                        kind,
+                        duration_secs,
+                        notification_event_id,
+                        ..
+                    } => Some((
+                        *kind,
+                        it.timestamp_ms,
+                        *duration_secs,
+                        notification_event_id.clone(),
+                    )),
+                    _ => None,
+                }
+            })
+            .collect();
+
+        // 2. Track best synthetic item per `notification_event_id` (highest rank, earliest stable ts).
+        let mut best_synth_by_notif: HashMap<String, (u8, u64, String)> = HashMap::new();
+        for it in items.iter() {
+            if !is_synthetic_call_notice_id(&it.event_id) {
+                continue;
+            }
+            if let TimelinePayload::SystemCallNotice {
+                kind,
+                notification_event_id: Some(ref notif_id),
+                ..
+            } = it.payload
+            {
+                let cand = (call_notice_rank(kind), it.timestamp_ms, it.event_id.clone());
+                match best_synth_by_notif.get(notif_id) {
+                    Some(prev) => {
+                        let better = cand.0 > prev.0
+                            || (cand.0 == prev.0 && cand.1 < prev.1)
+                            || (cand.0 == prev.0 && cand.1 == prev.1 && cand.2 < prev.2);
+                        if better {
+                            best_synth_by_notif.insert(notif_id.clone(), cand);
+                        }
+                    }
+                    None => {
+                        best_synth_by_notif.insert(notif_id.clone(), cand);
+                    }
+                }
+            }
+        }
+
+        let before_len = items.len();
+        items.retain(|it| {
+            let TimelinePayload::SystemCallNotice {
+                kind,
+                notification_event_id: ref notif_opt,
+                ..
+            } = it.payload
+            else {
+                return true;
+            };
+            if !is_synthetic_call_notice_id(&it.event_id) {
+                return true;
+            }
+            // Drop synthetic Missed notices for calls the local user answered.
+            if kind == CallNoticeKind::Missed
+                && notif_opt
+                    .as_deref()
+                    .is_some_and(|nid| answered_ids.contains(nid))
+            {
+                return false;
+            }
+            // Deduplicate multiple synthetic notices pointing at the same notification_event_id.
+            if let Some(ref nid) = notif_opt {
+                if let Some((_, _, ref best_id)) = best_synth_by_notif.get(nid) {
+                    if &it.event_id != best_id {
+                        return false;
+                    }
+                }
+            }
+            // Prefer real persisted Matrix call summary events over transient synthetic items.
+            for (real_kind, real_ts, real_dur, real_notif) in &real_notices {
+                if let (Some(a), Some(b)) = (notif_opt.as_deref(), real_notif.as_deref()) {
+                    if a == b {
+                        return false;
+                    }
+                }
+                if *real_kind == CallNoticeKind::Ended
+                    && persisted_ended_covers_call_notice(*real_ts, *real_dur, it.timestamp_ms)
+                {
+                    return false;
+                }
+                if call_notice_rank(*real_kind) >= call_notice_rank(kind)
+                    && real_ts.abs_diff(it.timestamp_ms) <= 90_000
+                {
+                    return false;
+                }
+            }
+            true
+        });
+
+        items.len() != before_len
     }
 
     fn upsert_timeline_items(
@@ -9198,6 +9550,15 @@ impl AppState {
         prepend_history: bool,
         has_more_back: Option<bool>,
     ) -> bool {
+        let is_non_dm = self.is_known_non_dm_room(room_id);
+        let incoming: Vec<TimelineEventItem> = if is_non_dm {
+            incoming
+                .into_iter()
+                .filter(|item| !matches!(item.payload, TimelinePayload::SystemCallNotice { .. }))
+                .collect()
+        } else {
+            incoming
+        };
         let dm_peer_hint = self
             .rooms
             .iter()
@@ -9258,7 +9619,6 @@ impl AppState {
             if !prepended.is_empty() {
                 prepended.append(&mut tl.items);
                 tl.items = prepended;
-                Self::ensure_chronological_timeline_order(&mut tl.items);
             }
         } else {
             if let Some(more) = has_more_back {
@@ -9310,7 +9670,14 @@ impl AppState {
             }
         }
 
+        if Self::reconcile_call_notices_in_timeline(
+            &mut tl.items,
+            &self.answered_call_notification_ids,
+        ) {
+            changed = true;
+        }
         if changed {
+            Self::ensure_chronological_timeline_order(&mut tl.items);
             Self::backfill_sender_display_names(&mut tl.items, dm_peer_hint.as_ref());
             Self::rebuild_room_relations(&mut tl.items);
         }
@@ -19403,5 +19770,388 @@ mod tests {
                 event_id: Some("$real_msg_1".to_owned()),
             }]
         );
+    }
+
+    #[test]
+    fn group_rooms_and_space_voice_channels_never_generate_call_notices() {
+        use super::{build_call_notice_timeline_item, ActiveCallMember, CallNotificationType};
+        use crate::domain::CallNoticeKind;
+
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@alice:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "ADEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![
+                RoomItem {
+                    id: "!group:hs".to_owned(),
+                    space_id: "!space:hs".to_owned(),
+                    name: "General".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                    last_activity_ts: None,
+                },
+                RoomItem {
+                    id: "!voice:hs".to_owned(),
+                    space_id: "!space:hs".to_owned(),
+                    name: "Voice Lobby".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Voice,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                    last_activity_ts: None,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        let now = 1_733_200_000_000u64;
+        for room_id in ["!group:hs", "!voice:hs"] {
+            // 1. Outbound SendCallSummary is rejected cleanly.
+            let sum_out = state.reduce_command(CoreCommand::SendCallSummary {
+                room_id: room_id.to_owned(),
+                duration_secs: 95,
+                caller_mxid: "@alice:hs".to_owned(),
+            });
+            assert!(sum_out.effects.is_empty());
+
+            // 2. Incoming ring -> ExpireIncomingCall clears ring but NEVER inserts Missed call.
+            state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+                event_id: format!("$ring-exp-{room_id}"),
+                room_id: room_id.to_owned(),
+                sender: "@bob:hs".to_owned(),
+                sender_device_id: Some("BDEV".to_owned()),
+                sender_display_name: "Bob".to_owned(),
+                notification_type: CallNotificationType::Notify,
+                origin_ts_ms: now,
+                sender_ts_ms: Some(now),
+                lifetime_ms: 60_000,
+                now_ms: now,
+            });
+            state.reduce_command(CoreCommand::ExpireIncomingCall {
+                room_id: room_id.to_owned(),
+                notification_event_id: format!("$ring-exp-{room_id}"),
+            });
+            assert!(state.incoming_call.is_none());
+
+            // 3. Incoming ring -> caller leaves call (`RoomCallMembersUpdated` empty) NEVER inserts Missed call.
+            state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+                event_id: format!("$ring-left-{room_id}"),
+                room_id: room_id.to_owned(),
+                sender: "@bob:hs".to_owned(),
+                sender_device_id: Some("BDEV".to_owned()),
+                sender_display_name: "Bob".to_owned(),
+                notification_type: CallNotificationType::Notify,
+                origin_ts_ms: now + 10_000,
+                sender_ts_ms: Some(now + 10_000),
+                lifetime_ms: 60_000,
+                now_ms: now + 10_000,
+            });
+            state.reduce_backend_event(BackendEvent::RoomCallMembersUpdated {
+                room_id: room_id.to_owned(),
+                members: vec![ActiveCallMember {
+                    user_id: "@carol:hs".to_owned(),
+                    device_id: "CDEV".to_owned(),
+                    created_ts_ms: now + 11_000,
+                    expires_ms: 60_000,
+                    display_name: None,
+                    avatar_url: None,
+                }],
+            });
+
+            // 4. Stale historical IncomingCallNotification replay NEVER inserts Missed call.
+            state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+                event_id: format!("$ring-stale-{room_id}"),
+                room_id: room_id.to_owned(),
+                sender: "@bob:hs".to_owned(),
+                sender_device_id: None,
+                sender_display_name: "Bob".to_owned(),
+                notification_type: CallNotificationType::Notify,
+                origin_ts_ms: now - 120_000,
+                sender_ts_ms: Some(now - 120_000),
+                lifetime_ms: 60_000,
+                now_ms: now,
+            });
+
+            // 5. Inbound Decline & TimelineDiff carrying SystemCallNotice are stripped in non-DMs.
+            state.reduce_backend_event(BackendEvent::IncomingCallDeclined {
+                event_id: format!("$dec-{room_id}"),
+                room_id: room_id.to_owned(),
+                sender: "@bob:hs".to_owned(),
+                sender_display_name: "Bob".to_owned(),
+                notification_event_id: format!("$ring-exp-{room_id}"),
+                origin_ts_ms: now + 20_000,
+            });
+            state.reduce_backend_event(BackendEvent::TimelineDiff {
+                room_id: room_id.to_owned(),
+                items: vec![build_call_notice_timeline_item(
+                    format!("$real-sum-{room_id}"),
+                    room_id.to_owned(),
+                    "@bob:hs".to_owned(),
+                    Some("Bob".to_owned()),
+                    now + 30_000,
+                    CallNoticeKind::Ended,
+                    "@bob:hs".to_owned(),
+                    Some("Bob".to_owned()),
+                    Some(45),
+                    None,
+                )],
+                prepend_history: false,
+                has_more_back: None,
+            });
+
+            let call_notices: usize = state
+                .timelines
+                .get(room_id)
+                .map(|tl| {
+                    tl.items
+                        .iter()
+                        .filter(|it| matches!(it.payload, TimelinePayload::SystemCallNotice { .. }))
+                        .count()
+                })
+                .unwrap_or(0);
+            assert_eq!(
+                call_notices, 0,
+                "non-DM room `{room_id}` must never contain call notices"
+            );
+        }
+    }
+
+    #[test]
+    fn dm_call_notices_deduplicate_never_mark_answered_as_missed_and_stay_stable_across_sync() {
+        use super::{
+            build_call_notice_timeline_item, format_utc_hms_ms, ActiveCallMember,
+            CallNotificationType,
+        };
+        use crate::domain::CallNoticeKind;
+
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@alice:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "ADEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![RoomItem {
+                id: "!dm:hs".to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: "Bob".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: true,
+                dm_peer_mxid: Some("@bob:hs".to_owned()),
+                is_encrypted: true,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+                last_activity_ts: None,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        let t0 = 1_733_300_000_000u64;
+
+        // 1. Answered call: local user joins via RoomCallMembersUpdated -> never marked missed,
+        //    even if a stale replay of the same notification arrives later during sync.
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ring-answered".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: Some("BDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: t0,
+            sender_ts_ms: Some(t0),
+            lifetime_ms: 60_000,
+            now_ms: t0 + 1_000,
+        });
+        state.reduce_backend_event(BackendEvent::RoomCallMembersUpdated {
+            room_id: "!dm:hs".to_owned(),
+            members: vec![
+                ActiveCallMember {
+                    user_id: "@bob:hs".to_owned(),
+                    device_id: "BDEV".to_owned(),
+                    created_ts_ms: t0,
+                    expires_ms: 60_000,
+                    display_name: None,
+                    avatar_url: None,
+                },
+                ActiveCallMember {
+                    user_id: "@alice:hs".to_owned(),
+                    device_id: "ADEV".to_owned(),
+                    created_ts_ms: t0 + 3_000,
+                    expires_ms: 60_000,
+                    display_name: None,
+                    avatar_url: None,
+                },
+            ],
+        });
+        // Stale replay of "$ring-answered" after expiry must be a strict noop.
+        let replay = state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ring-answered".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: Some("BDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: t0,
+            sender_ts_ms: Some(t0),
+            lifetime_ms: 60_000,
+            now_ms: t0 + 120_000,
+        });
+        assert!(!replay.state_changed);
+        assert!(state
+            .timelines
+            .get("!dm:hs")
+            .is_none_or(|tl| tl.items.is_empty()));
+
+        // 2. Real persisted Matrix `Call ended` (20-minute call!) supersedes any transient
+        //    synthetic `:call` Missed notice for that call without duplication.
+        let call2_start = t0 + 200_000;
+        let call2_end = call2_start + 1_200_000; // 20 minutes later
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:hs".to_owned(),
+            items: vec![build_call_notice_timeline_item(
+                "$ring-long:call".to_owned(),
+                "!dm:hs".to_owned(),
+                "@bob:hs".to_owned(),
+                Some("Bob".to_owned()),
+                call2_start,
+                CallNoticeKind::Missed,
+                "@bob:hs".to_owned(),
+                Some("Bob".to_owned()),
+                None,
+                Some("$ring-long".to_owned()),
+            )],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:hs".to_owned(),
+            items: vec![build_call_notice_timeline_item(
+                "$real-ended-long".to_owned(),
+                "!dm:hs".to_owned(),
+                "@alice:hs".to_owned(),
+                Some("Alice".to_owned()),
+                call2_end,
+                CallNoticeKind::Ended,
+                "@bob:hs".to_owned(),
+                Some("Bob".to_owned()),
+                Some(1_200),
+                None,
+            )],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        let tl = &state.timelines["!dm:hs"];
+        assert_eq!(tl.items.len(), 1);
+        assert_eq!(tl.items[0].event_id, "$real-ended-long");
+        assert!(matches!(
+            tl.items[0].payload,
+            TimelinePayload::SystemCallNotice {
+                kind: CallNoticeKind::Ended,
+                duration_secs: Some(1_200),
+                ..
+            }
+        ));
+
+        // 3. Genuine missed call uses canonical `origin_ts_ms`, stays chronologically ordered
+        //    with text messages, and does NOT duplicate or jump on repeated sync/backfill refreshes.
+        let miss_ts = call2_end + 100_000;
+        let msg_after_ts = miss_ts + 10_000;
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:hs".to_owned(),
+            items: vec![TimelineEventItem {
+                event_id: "$msg-after".to_owned(),
+                room_id: "!dm:hs".to_owned(),
+                sender: "@bob:hs".to_owned(),
+                sender_display_name: Some("Bob".to_owned()),
+                timestamp_ms: msg_after_ts,
+                formatted_time: format_utc_hms_ms(msg_after_ts),
+                payload: TimelinePayload::Text {
+                    body: "call me back".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: true,
+                delivery: DeliveryState::Sent,
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            }],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ring-genuine-miss".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: Some("BDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: miss_ts,
+            sender_ts_ms: Some(miss_ts),
+            lifetime_ms: 60_000,
+            now_ms: miss_ts + 2_000,
+        });
+        state.reduce_command(CoreCommand::ExpireIncomingCall {
+            room_id: "!dm:hs".to_owned(),
+            notification_event_id: "$ring-genuine-miss".to_owned(),
+        });
+
+        let expected_order = vec!["$real-ended-long", "$ring-genuine-miss:call", "$msg-after"];
+        let actual_ids = |s: &AppState| -> Vec<String> {
+            s.timelines["!dm:hs"]
+                .items
+                .iter()
+                .map(|it| it.event_id.clone())
+                .collect()
+        };
+        assert_eq!(actual_ids(&state), expected_order);
+        assert_eq!(state.timelines["!dm:hs"].items[1].timestamp_ms, miss_ts);
+
+        // Simulated Sliding Sync / backfill refresh re-delivering the exact same synthetic notice
+        // keeps order, count, and timestamp 100% stable.
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm:hs".to_owned(),
+            items: vec![build_call_notice_timeline_item(
+                "$ring-genuine-miss:call".to_owned(),
+                "!dm:hs".to_owned(),
+                "@bob:hs".to_owned(),
+                Some("Bob".to_owned()),
+                miss_ts,
+                CallNoticeKind::Missed,
+                "@bob:hs".to_owned(),
+                Some("Bob".to_owned()),
+                None,
+                Some("$ring-genuine-miss".to_owned()),
+            )],
+            prepend_history: true,
+            has_more_back: Some(false),
+        });
+        assert_eq!(actual_ids(&state), expected_order);
+        assert_eq!(state.timelines["!dm:hs"].items[1].timestamp_ms, miss_ts);
     }
 }

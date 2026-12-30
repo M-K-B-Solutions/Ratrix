@@ -2128,7 +2128,9 @@ pub fn compute_call_moderation_power_levels(
             })
         }
         CallPowerLevelModerationAction::UnmuteInCall => {
-            let unmute_pl = current.users_default;
+            // Restore at least `events_default` (and `users_default` when higher) so the target
+            // reliably regains voice transmission even in rooms where `events_default > users_default`.
+            let unmute_pl = current.users_default.max(current.events_default);
             validate_assignable_power_level(unmute_pl)?;
             if !is_privileged_creator_power_level(local_power_level)
                 && unmute_pl > local_power_level
@@ -2477,10 +2479,12 @@ impl RoomMembersSnapshot {
         self.events_default.saturating_sub(1)
     }
 
-    /// Standard Matrix power-level unmute target (`users_default`, removing explicit `users` override).
+    /// Standard Matrix power-level unmute target (`max(users_default, events_default)` so
+    /// unmuting always clears `power_level < events_default`, removing explicit `users` override
+    /// whenever `users_default >= events_default`).
     #[inline]
     pub fn unmute_power_level(&self) -> i64 {
-        self.users_default
+        self.users_default.max(self.events_default)
     }
 
     /// Returns `true` if the local user can mute `target` in this room via power levels.
@@ -6088,6 +6092,24 @@ mod tests {
         .expect("unmute plan");
         assert_eq!(unmute_plan.target_power_level, 0);
         assert_eq!(unmute_plan.call_member_threshold, None);
+
+        // Custom-PL room (`events_default = 10 > users_default = 0`): UnmuteInCall restores PL >= events_default.
+        let custom_policy = RoomPowerLevelsPolicy {
+            events_default: 10,
+            users_default: 0,
+            ..policy.clone()
+        };
+        let custom_unmute = compute_call_moderation_power_levels(
+            &custom_policy,
+            "@admin:hs",
+            100,
+            "@bob:hs",
+            9,
+            CallPowerLevelModerationAction::UnmuteInCall,
+        )
+        .expect("custom-PL unmute plan");
+        assert_eq!(custom_unmute.target_power_level, 10);
+        assert!(custom_unmute.target_power_level >= custom_policy.events_default);
 
         // Creator immutability enforced in compute_call_moderation_power_levels.
         assert!(compute_call_moderation_power_levels(

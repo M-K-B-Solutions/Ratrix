@@ -368,6 +368,7 @@ pub enum RtcEffect {
     ApplyLocalMuteDeafen {
         mic_muted: bool,
         deafened: bool,
+        server_muted: bool,
     },
     StartOrUpdateScreenshare {
         plan: Box<ResolvedScreensharePlan>,

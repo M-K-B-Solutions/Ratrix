@@ -586,7 +586,11 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
     let hardware = hardware_probe.probe();
     let mut state = RtcState::new(hardware);
     let voice_gate = Arc::new(StdMutex::new(VoiceGate::new(state.voice_input_mode)));
-    let mute_deafen = Arc::new(StdMutex::new((state.mic_muted, state.deafened)));
+    let mute_deafen = Arc::new(StdMutex::new((
+        state.mic_muted,
+        state.deafened,
+        state.mic_force_muted_by_room,
+    )));
     let mic_testing_active = Arc::new(AtomicBool::new(false));
     let mic_meter_detail_active = Arc::new(AtomicBool::new(false));
     let shared_mixer = Arc::new(SharedMixerGains::default());
@@ -780,10 +784,16 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                         .await;
                                     schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::IdleOrTray);
                                 }
-                                RtcEffect::ApplyLocalMuteDeafen { mic_muted, deafened } => {
-                                    *lock_unpoisoned(&mute_deafen) = (mic_muted, deafened);
+                                RtcEffect::ApplyLocalMuteDeafen {
+                                    mic_muted,
+                                    deafened,
+                                    server_muted,
+                                } => {
+                                    let effective_mic_muted = mic_muted || deafened || server_muted;
+                                    *lock_unpoisoned(&mute_deafen) =
+                                        (mic_muted, deafened, server_muted);
                                     shared_mixer.set_deafened(deafened);
-                                    if deafened {
+                                    if deafened || server_muted {
                                         lock_unpoisoned(&voice_gate).set_ptt_pressed(false, now_ms());
                                     }
                                     if let Some(rt) = active.as_mut() {
@@ -793,7 +803,10 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                             pb.set_output_muted(false);
                                         }
                                         if let Some(session) = rt.session.as_mut() {
-                                            if let Err(err) = session.set_microphone_muted(mic_muted || deafened).await {
+                                            if let Err(err) = session
+                                                .set_microphone_muted(effective_mic_muted)
+                                                .await
+                                            {
                                                 tracing::warn!(%err, "set_microphone_muted failed");
                                             }
                                         }
@@ -809,9 +822,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                             if let Err(err) = republish_mic_track(
                                                 rt,
                                                 profile,
-                                                state.mic_muted
-                                                    || state.mic_force_muted_by_room
-                                                    || state.deafened,
+                                                state.effective_mic_muted(),
                                             )
                                             .await
                                             {
@@ -850,13 +861,12 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                                         if let Some(session) = rt.session.as_mut() {
                                                             match session.publish_microphone(state.voice_profile).await {
                                                                 Ok(sfu_tx) => {
-                                                                    let effective_muted = state.mic_muted
-                                                                        || state.mic_force_muted_by_room
-                                                                        || state.deafened;
+                                                                    let effective_muted =
+                                                                        state.effective_mic_muted();
                                                                     *lock_unpoisoned(&mute_deafen) = (
-                                                                        state.mic_muted
-                                                                            || state.mic_force_muted_by_room,
+                                                                        state.mic_muted,
                                                                         state.deafened,
+                                                                        state.mic_force_muted_by_room,
                                                                     );
                                                                     if effective_muted {
                                                                         let _ = session.set_microphone_muted(true).await;
@@ -1802,7 +1812,7 @@ async fn start_call<S, J, T, A>(
     audio_device: &Arc<A>,
     evt_tx: &flume::Sender<RtcEvent>,
     voice_gate: &Arc<StdMutex<VoiceGate>>,
-    mute_deafen: &Arc<StdMutex<(bool, bool)>>,
+    mute_deafen: &Arc<StdMutex<(bool, bool, bool)>>,
     shared_mixer: &Arc<SharedMixerGains>,
     soundboard_limiter: &mut SoundboardRateLimiter,
     override_mic_rx: Option<FrameReceiver<RawAudioFrame>>,
@@ -2042,8 +2052,9 @@ where
         }
 
         *lock_unpoisoned(mute_deafen) = (
-            state.mic_muted || state.mic_force_muted_by_room,
+            state.mic_muted,
             state.deafened,
+            state.mic_force_muted_by_room,
         );
         sync_mixer_gains(state, shared_mixer);
         if state.deafened {
@@ -2123,7 +2134,7 @@ where
                 cleanup_mic = mic_session;
                 let session_ref = cleanup_session.as_mut().ok_or(RtcError::NotConnected)?;
                 let mic_sfu_tx = session_ref.publish_microphone(voice_profile).await?;
-                if state.mic_muted || state.mic_force_muted_by_room || state.deafened {
+                if state.effective_mic_muted() {
                     let _ = session_ref.set_microphone_muted(true).await;
                 }
                 let sfu_slot = Arc::new(StdMutex::new(Some(mic_sfu_tx)));
@@ -3194,12 +3205,8 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             let out = state.reduce_internal_event(RtcInternalEvent::TransportReconnected);
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
             if let Some(profile) = rt.pending_mic_profile_republish.take() {
-                if let Err(err) = republish_mic_track(
-                    rt,
-                    profile,
-                    state.mic_muted || state.mic_force_muted_by_room || state.deafened,
-                )
-                .await
+                if let Err(err) =
+                    republish_mic_track(rt, profile, state.effective_mic_muted()).await
                 {
                     let _ = evt_tx
                         .send_async(RtcEvent::ErrorOccurred {
@@ -4835,7 +4842,7 @@ fn spawn_mic_gate_pump(
     mic_rx: FrameReceiver<RawAudioFrame>,
     sfu_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
     voice_gate: Arc<StdMutex<VoiceGate>>,
-    mute_deafen: Arc<StdMutex<(bool, bool)>>,
+    mute_deafen: Arc<StdMutex<(bool, bool, bool)>>,
     evt_tx: flume::Sender<RtcEvent>,
     report_device_loss: bool,
     mic_meter_detail_active: Arc<AtomicBool>,
@@ -4851,14 +4858,15 @@ fn spawn_mic_gate_pump(
         while let Some(frame) = mic_rx.recv().await {
             let ts_ms = now_ms();
             let testing_mic = mic_testing_active.load(Ordering::Acquire);
-            let (muted, deafened) = *lock_unpoisoned(&mute_deafen);
+            let (mic_muted, deafened, server_muted) = *lock_unpoisoned(&mute_deafen);
+            let effective_mic_muted = mic_muted || deafened || server_muted;
             let (decision, use_pre_roll) = {
                 let mut gate = lock_unpoisoned(&voice_gate);
                 let decision = gate.evaluate_with_vad(
                     frame.samples(),
                     frame.vad_prob(),
                     ts_ms,
-                    muted,
+                    effective_mic_muted,
                     deafened,
                 );
                 let use_pre_roll = matches!(gate.mode(), VoiceInputMode::VoiceActivity { .. });
@@ -4878,6 +4886,13 @@ fn spawn_mic_gate_pump(
                 if let Some(lb_tx) = lock_unpoisoned(&mic_loopback_tx_slot).clone() {
                     let _ = lb_tx.send_drop_oldest(frame.clone());
                 }
+            }
+
+            if server_muted {
+                // Hard server-mute gate: reset smooth fade/pre-roll state and transmit ZERO
+                // microphone audio frames to LiveKit / the SFU while server-muted.
+                smooth_gate.reset();
+                continue;
             }
 
             let out_ts = smooth_gate.process_into(
@@ -4906,8 +4921,9 @@ fn spawn_mic_gate_pump(
                     window_raw_peak_dbfs = stage_tel.window_raw_peak_dbfs,
                     window_post_gate_peak_dbfs = stage_tel.window_post_gate_peak_dbfs,
                     gate_open = stage_tel.last_gate_open,
-                    mic_muted = muted,
+                    mic_muted,
                     deafened,
+                    server_muted,
                     "Audio mic gate stage telemetry"
                 );
                 last_stage_log = tokio::time::Instant::now();
@@ -13678,7 +13694,7 @@ mod tests {
         let sfu_slot = Arc::new(StdMutex::new(Some(sfu_tx)));
         let lb_slot = Arc::new(StdMutex::new(Some(lb_tx)));
         let voice_gate = Arc::new(StdMutex::new(VoiceGate::new(VoiceInputMode::OpenMic)));
-        let mute_deafen = Arc::new(StdMutex::new((false, false)));
+        let mute_deafen = Arc::new(StdMutex::new((false, false, false)));
         let detail = Arc::new(AtomicBool::new(false));
         let testing = Arc::new(AtomicBool::new(true));
 
@@ -13724,6 +13740,89 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(live_sfu.samples().iter().all(|&s| (s - 0.4).abs() < 1e-6));
+
+        drop(mic_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), pump).await;
+    }
+
+    #[tokio::test]
+    async fn server_mute_blocks_100_percent_outbound_mic_frames_and_resumes_only_when_locally_unmuted(
+    ) {
+        let (mic_tx, mic_rx) = frame_channel::<RawAudioFrame>(8);
+        let (sfu_tx, sfu_rx) = frame_channel::<RawAudioFrame>(8);
+        let (evt_tx, _evt_rx) = flume::bounded::<RtcEvent>(16);
+        let sfu_slot = Arc::new(StdMutex::new(Some(sfu_tx)));
+        let lb_slot = Arc::new(StdMutex::new(None));
+        let voice_gate = Arc::new(StdMutex::new(VoiceGate::new(VoiceInputMode::OpenMic)));
+        let mute_deafen = Arc::new(StdMutex::new((false, false, false)));
+        let detail = Arc::new(AtomicBool::new(false));
+        let testing = Arc::new(AtomicBool::new(false));
+
+        let pump = spawn_mic_gate_pump(
+            mic_rx,
+            sfu_slot,
+            voice_gate,
+            Arc::clone(&mute_deafen),
+            evt_tx,
+            false,
+            detail,
+            testing,
+            lb_slot,
+        );
+
+        let loud = |ts: u64| {
+            RawAudioFrame::new_48khz(AudioChannels::Mono, vec![0.5_f32; 480], ts).unwrap()
+        };
+
+        // 1. Locally unmuted + not server-muted -> audio flows to SFU.
+        mic_tx.send_drop_oldest(loud(1_000)).unwrap();
+        let f1 = tokio::time::timeout(Duration::from_secs(1), sfu_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(f1.samples().iter().any(|&s| s.abs() > 0.1));
+
+        // 2. Server-muted (`server_muted = true`, local `mic_muted = false`) ->
+        // ZERO frames transmitted to SFU.
+        *lock_unpoisoned(&mute_deafen) = (false, false, true);
+        for i in 0..5 {
+            mic_tx.send_drop_oldest(loud(2_000 + i * 10_000)).unwrap();
+        }
+        let blocked = tokio::time::timeout(Duration::from_millis(80), sfu_rx.recv()).await;
+        assert!(
+            blocked.is_err(),
+            "zero microphone audio frames may be transmitted while server_muted == true"
+        );
+
+        // 3. Server-unmuted while local `mic_muted` remained `false` -> audio resumes immediately.
+        *lock_unpoisoned(&mute_deafen) = (false, false, false);
+        mic_tx.send_drop_oldest(loud(100_000)).unwrap();
+        let resumed = tokio::time::timeout(Duration::from_secs(1), sfu_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resumed.samples().iter().any(|&s| s.abs() > 0.1));
+
+        // 4. Locally muted (`mic_muted = true`) + server-muted -> server-unmuted ->
+        // local mute stays enforced (only silence, never live speech).
+        *lock_unpoisoned(&mute_deafen) = (true, false, true);
+        mic_tx.send_drop_oldest(loud(110_000)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), sfu_rx.recv())
+                .await
+                .is_err(),
+            "server_muted must still block all frames when also locally muted"
+        );
+        *lock_unpoisoned(&mute_deafen) = (true, false, false);
+        mic_tx.send_drop_oldest(loud(120_000)).unwrap();
+        let muted_out = tokio::time::timeout(Duration::from_secs(1), sfu_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            muted_out.samples().iter().all(|&s| s == 0.0),
+            "locally muted target must remain muted after server-unmute"
+        );
 
         drop(mic_tx);
         let _ = tokio::time::timeout(Duration::from_secs(1), pump).await;

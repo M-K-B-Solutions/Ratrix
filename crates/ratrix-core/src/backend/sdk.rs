@@ -209,8 +209,9 @@ use crate::{
     },
     state::{
         build_call_notice_timeline_item, deduplicate_active_call_members,
-        deduplicate_active_call_users_unfiltered, ActiveCallMember, ActiveCallMemberCandidate,
-        CallNotificationType, INCOMING_CALL_DEFAULT_LIFETIME_MS, LEGACY_CALL_NOTIFY_EVENT_TYPE,
+        deduplicate_active_call_users_unfiltered, persisted_ended_covers_call_notice,
+        ActiveCallMember, ActiveCallMemberCandidate, CallNotificationType,
+        INCOMING_CALL_DEFAULT_LIFETIME_MS, LEGACY_CALL_NOTIFY_EVENT_TYPE,
         MSC4075_RTC_NOTIFICATION_EVENT_TYPE, MSC4310_RTC_DECLINE_EVENT_TYPE,
         RATRIX_CALL_SUMMARY_FIELD, STABLE_RTC_DECLINE_EVENT_TYPE,
         STABLE_RTC_NOTIFICATION_EVENT_TYPE,
@@ -357,6 +358,15 @@ fn current_unix_ms() -> u64 {
 #[inline]
 fn is_voice_room_type(room_type: Option<&RoomType>) -> bool {
     room_type.is_some_and(|rt| rt.as_str() == VOICE_ROOM_CUSTOM_TYPE)
+}
+
+/// Returns `true` only when `room` is a joined 1:1 Direct Message room (never a Space,
+/// group room, or Space voice channel).
+async fn is_direct_dm_room(room: &Room) -> bool {
+    room.state() == RoomState::Joined
+        && !room.is_space()
+        && !is_voice_room_type(room.room_type().as_ref())
+        && room.is_direct().await.unwrap_or(false)
 }
 
 fn build_typing_request(
@@ -8212,9 +8222,9 @@ impl MatrixBackend for MatrixSdkBackend {
             else {
                 return Ok(());
             };
-            // S7: Call summaries are only emitted for joined 1:1 DMs where the local user
-            // still has permission to send `m.room.message` events.
-            if !room.is_direct().await.unwrap_or(false) {
+            // S7: Call summaries are only emitted for joined 1:1 DMs (never group rooms or Space
+            // voice channels) where the local user still has permission to send `m.room.message`.
+            if !is_direct_dm_room(&room).await {
                 return Ok(());
             }
             if let Ok(power_levels) = room.power_levels().await {
@@ -8984,9 +8994,12 @@ async fn execute_sdk_backfill_loop(
 
                 let raw_chunk_len = resp.chunk.len();
                 let end_token = resp.end;
+                let is_dm = is_direct_dm_room(&room).await;
+                let local_uid_owned = client.user_id().map(|u| u.as_str().to_owned());
                 let mut items: Vec<TimelineEventItem> = Vec::new();
                 let mut msc4075_notifications: Vec<ParsedCallNotification> = Vec::new();
                 let mut msc4310_declines: BTreeMap<String, ParsedCallDecline> = BTreeMap::new();
+                let mut local_call_join_timestamps_ms: Vec<u64> = Vec::new();
                 let mut member_name_cache: HashMap<OwnedUserId, Option<String>> = HashMap::new();
 
                 // `backward()` returns newest-first; reverse so prepended slice is chronological.
@@ -9046,37 +9059,38 @@ async fn execute_sdk_backfill_loop(
                                     &maps,
                                 )
                                 .await;
-                                let summary_item = serde_json::from_str::<serde_json::Value>(
+                                let parsed_summary = serde_json::from_str::<serde_json::Value>(
                                     tl_event.raw().json().get(),
                                 )
                                 .ok()
-                                .and_then(|val| parse_call_summary_from_json(&val))
-                                .map(|summary| {
-                                    build_call_notice_timeline_item(
-                                        orig.event_id.to_string(),
-                                        room_id_owned.clone(),
-                                        orig.sender.to_string(),
-                                        sender_display_name.clone(),
-                                        u64::from(orig.origin_server_ts.0),
-                                        summary.kind,
-                                        summary.caller_mxid,
-                                        sender_display_name.clone(),
-                                        summary.duration_secs,
-                                        None,
-                                    )
-                                });
-                                if let Some(item) = summary_item.or_else(|| {
-                                    convert_timeline_message(
-                                        &room_id_owned,
-                                        orig.event_id.as_str(),
-                                        orig.sender.as_str(),
-                                        sender_display_name,
-                                        u64::from(orig.origin_server_ts.0),
-                                        &orig.content,
-                                        is_encrypted,
-                                        &maps,
-                                    )
-                                }) {
+                                .and_then(|val| parse_call_summary_from_json(&val));
+                                if let Some(summary) = parsed_summary {
+                                    // Strictly 1:1 DMs only: suppress call-summary notices in
+                                    // group rooms and Space voice channels.
+                                    if is_dm {
+                                        items.push(build_call_notice_timeline_item(
+                                            orig.event_id.to_string(),
+                                            room_id_owned.clone(),
+                                            orig.sender.to_string(),
+                                            sender_display_name.clone(),
+                                            u64::from(orig.origin_server_ts.0),
+                                            summary.kind,
+                                            summary.caller_mxid,
+                                            sender_display_name,
+                                            summary.duration_secs,
+                                            None,
+                                        ));
+                                    }
+                                } else if let Some(item) = convert_timeline_message(
+                                    &room_id_owned,
+                                    orig.event_id.as_str(),
+                                    orig.sender.as_str(),
+                                    sender_display_name,
+                                    u64::from(orig.origin_server_ts.0),
+                                    &orig.content,
+                                    is_encrypted,
+                                    &maps,
+                                ) {
                                     items.push(item);
                                 }
                             }
@@ -9223,21 +9237,32 @@ async fn execute_sdk_backfill_loop(
                             }
                         }
                         _ => {
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(
-                                tl_event.raw().json().get(),
-                            ) {
-                                if let Some(parsed) = parse_incoming_call_notification_json(&val) {
-                                    msc4075_notifications.push(parsed);
-                                } else if let Some(decline) = parse_call_decline_json(&val) {
-                                    msc4310_declines
-                                        .insert(decline.notification_event_id.clone(), decline);
+                            if is_dm {
+                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(
+                                    tl_event.raw().json().get(),
+                                ) {
+                                    if let Some(parsed) =
+                                        parse_incoming_call_notification_json(&val)
+                                    {
+                                        msc4075_notifications.push(parsed);
+                                    } else if let Some(decline) = parse_call_decline_json(&val) {
+                                        msc4310_declines
+                                            .insert(decline.notification_event_id.clone(), decline);
+                                    } else if let Some(join_ts) =
+                                        extract_local_call_member_join_ts_ms(
+                                            &val,
+                                            local_uid_owned.as_deref(),
+                                        )
+                                    {
+                                        local_call_join_timestamps_ms.push(join_ts);
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                if !msc4075_notifications.is_empty() {
+                if is_dm && !msc4075_notifications.is_empty() {
                     let mut resolved_names: HashMap<String, Option<String>> = HashMap::new();
                     for notif in &msc4075_notifications {
                         if !resolved_names.contains_key(&notif.sender) {
@@ -9275,9 +9300,12 @@ async fn execute_sdk_backfill_loop(
                     }
                     let synthesized = synthesize_call_notices_from_history(
                         &room_id_owned,
+                        is_dm,
+                        local_uid_owned.as_deref(),
                         &items,
                         &msc4075_notifications,
                         &msc4310_declines,
+                        &local_call_join_timestamps_ms,
                         current_unix_ms(),
                         &resolved_names,
                     );
@@ -9646,6 +9674,9 @@ fn register_client_handlers(
 
                     if let Some(summary) = raw_json.as_ref().and_then(parse_call_summary_from_json)
                     {
+                        if !is_direct_dm_room(&room).await {
+                            return;
+                        }
                         let sender_display_name =
                             resolve_member_display_name(Some(&room), &ev.sender, &maps).await;
                         let item = build_call_notice_timeline_item(
@@ -13495,16 +13526,68 @@ fn parse_call_summary_from_json(val: &serde_json::Value) -> Option<ParsedCallSum
     })
 }
 
+/// Extracts `origin_server_ts` when `val` is a non-empty call membership join state event
+/// authored by `local_user_id` (used to avoid marking calls answered by the local user as missed).
+fn extract_local_call_member_join_ts_ms(
+    val: &serde_json::Value,
+    local_user_id: Option<&str>,
+) -> Option<u64> {
+    let me = local_user_id?;
+    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+    if !is_call_member_state_event_type(ev_type) {
+        return None;
+    }
+    if val.get("sender").and_then(|v| v.as_str()) != Some(me) {
+        return None;
+    }
+    let content = val.get("content")?.as_object()?;
+    let has_active_membership = content
+        .get("memberships")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+        || (content.get("application").is_some() || content.get("slot_id").is_some());
+    if !has_active_membership {
+        return None;
+    }
+    val.get("origin_server_ts")
+        .and_then(|v| v.as_u64())
+        .filter(|&ts| ts > 0)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn synthesize_call_notices_from_history(
     room_id: &str,
+    is_direct: bool,
+    local_user_id: Option<&str>,
     existing_items: &[TimelineEventItem],
     notifications: &[ParsedCallNotification],
     declines: &BTreeMap<String, ParsedCallDecline>,
+    local_call_join_timestamps_ms: &[u64],
     now_ms: u64,
     resolved_names: &HashMap<String, Option<String>>,
 ) -> Vec<TimelineEventItem> {
+    // Strictly 1:1 DMs only: group rooms and Space voice channels NEVER synthesize call notices.
+    if !is_direct {
+        return Vec::new();
+    }
     let mut out = Vec::new();
+    let mut seen_notification_ids: HashSet<&str> = HashSet::new();
     for notif in notifications {
+        if notif.origin_ts_ms == 0 || !seen_notification_ids.insert(notif.event_id.as_str()) {
+            continue;
+        }
+        let already_referenced = existing_items.iter().any(|item| {
+            matches!(
+                &item.payload,
+                TimelinePayload::SystemCallNotice {
+                    notification_event_id: Some(eid),
+                    ..
+                } if eid == &notif.event_id
+            )
+        });
+        if already_referenced {
+            continue;
+        }
         let expires_at = notif.origin_ts_ms.saturating_add(notif.lifetime_ms);
         if let Some(decline) = declines.get(&notif.event_id) {
             let ts_ms = decline.origin_ts_ms.max(notif.origin_ts_ms);
@@ -13523,20 +13606,39 @@ fn synthesize_call_notices_from_history(
             ));
             continue;
         }
-        if notif.origin_ts_ms == 0 || now_ms < expires_at {
+        if now_ms < expires_at {
             continue;
         }
-        let answered_with_summary = existing_items.iter().any(|item| {
-            matches!(
-                item.payload,
-                TimelinePayload::SystemCallNotice {
-                    kind: CallNoticeKind::Ended,
-                    ..
-                }
-            ) && item.timestamp_ms >= notif.origin_ts_ms
-                && item.timestamp_ms <= expires_at.saturating_add(300_000)
+        // Never mark a call initiated by the local user as "Missed call".
+        if local_user_id.is_some_and(|me| me == notif.sender) {
+            continue;
+        }
+        // Never mark a call as missed if the local user joined/answered it during the ring window.
+        let local_user_joined_call = local_call_join_timestamps_ms.iter().any(|&join_ts| {
+            join_ts >= notif.origin_ts_ms.saturating_sub(5_000)
+                && join_ts <= expires_at.saturating_add(30_000)
         });
-        if answered_with_summary {
+        if local_user_joined_call {
+            continue;
+        }
+        // Never mark a call as missed if a persisted Call ended (of any duration) or other
+        // call notice already covers this notification's ring/call window.
+        let covered_by_existing_notice = existing_items.iter().any(|item| match item.payload {
+            TimelinePayload::SystemCallNotice {
+                kind: CallNoticeKind::Ended,
+                duration_secs,
+                ..
+            } => persisted_ended_covers_call_notice(
+                item.timestamp_ms,
+                duration_secs,
+                notif.origin_ts_ms,
+            ),
+            TimelinePayload::SystemCallNotice { .. } => {
+                item.timestamp_ms.abs_diff(notif.origin_ts_ms) <= 90_000
+            }
+            _ => false,
+        });
+        if covered_by_existing_notice {
             continue;
         }
         let caller_name = resolved_names.get(&notif.sender).cloned().flatten();
@@ -14259,36 +14361,47 @@ async fn dispatch_decrypted_timeline_event(
                     .and_then(|rid| client.get_room(&rid));
                 let sender_display_name =
                     resolve_member_display_name(room.as_ref(), &orig.sender, maps).await;
-                let summary_item =
+                let parsed_summary =
                     serde_json::from_str::<serde_json::Value>(tl_ev.raw().json().get())
                         .ok()
-                        .and_then(|val| parse_call_summary_from_json(&val))
-                        .map(|summary| {
-                            build_call_notice_timeline_item(
-                                orig.event_id.to_string(),
-                                room_id.to_owned(),
-                                orig.sender.to_string(),
-                                sender_display_name.clone(),
-                                u64::from(orig.origin_server_ts.0),
-                                summary.kind,
-                                summary.caller_mxid,
-                                sender_display_name.clone(),
-                                summary.duration_secs,
-                                None,
-                            )
-                        });
-                if let Some(item) = summary_item.or_else(|| {
-                    convert_timeline_message(
-                        room_id,
-                        orig.event_id.as_str(),
-                        orig.sender.as_str(),
-                        sender_display_name,
-                        u64::from(orig.origin_server_ts.0),
-                        &orig.content,
-                        is_encrypted,
-                        maps,
-                    )
-                }) {
+                        .and_then(|val| parse_call_summary_from_json(&val));
+                if let Some(summary) = parsed_summary {
+                    let is_dm = match room.as_ref() {
+                        Some(r) => is_direct_dm_room(r).await,
+                        None => false,
+                    };
+                    if is_dm {
+                        let item = build_call_notice_timeline_item(
+                            orig.event_id.to_string(),
+                            room_id.to_owned(),
+                            orig.sender.to_string(),
+                            sender_display_name.clone(),
+                            u64::from(orig.origin_server_ts.0),
+                            summary.kind,
+                            summary.caller_mxid,
+                            sender_display_name,
+                            summary.duration_secs,
+                            None,
+                        );
+                        let _ = evt_tx
+                            .send_async(BackendEvent::TimelineDiff {
+                                room_id: room_id.to_owned(),
+                                items: vec![item],
+                                prepend_history: false,
+                                has_more_back: None,
+                            })
+                            .await;
+                    }
+                } else if let Some(item) = convert_timeline_message(
+                    room_id,
+                    orig.event_id.as_str(),
+                    orig.sender.as_str(),
+                    sender_display_name,
+                    u64::from(orig.origin_server_ts.0),
+                    &orig.content,
+                    is_encrypted,
+                    maps,
+                ) {
                     let _ = evt_tx
                         .send_async(BackendEvent::TimelineDiff {
                             room_id: room_id.to_owned(),
@@ -17968,9 +18081,12 @@ mod tests {
         ]);
         let synthesized = synthesize_call_notices_from_history(
             "!dm:matrix.org",
+            true,
+            Some("@bob:matrix.org"),
             &existing_items,
             &notifications,
             &declines,
+            &[],
             1_733_140_000_000,
             &names,
         );
@@ -17990,6 +18106,117 @@ mod tests {
                 notification_event_id: Some(eid),
                 ..
             } if eid == "$ring_missed"
+        ));
+    }
+
+    #[test]
+    fn history_call_notice_synthesis_strictly_dm_only_skips_answered_self_initiated_and_long_calls()
+    {
+        let base_ts = 1_733_500_000_000u64;
+        let notifications = vec![
+            // 1. Self-initiated outbound ring (sender == local_user_id) -> NEVER Missed.
+            ParsedCallNotification {
+                event_id: "$ring-self".to_owned(),
+                sender: "@bob:matrix.org".to_owned(),
+                sender_device_id: None,
+                notification_type: CallNotificationType::Ring,
+                origin_ts_ms: base_ts,
+                sender_ts_ms: None,
+                lifetime_ms: 60_000,
+            },
+            // 2. Incoming ring answered via local call.member join (no Call ended summary) -> NEVER Missed.
+            ParsedCallNotification {
+                event_id: "$ring-joined".to_owned(),
+                sender: "@alice:matrix.org".to_owned(),
+                sender_device_id: None,
+                notification_type: CallNotificationType::Ring,
+                origin_ts_ms: base_ts + 200_000,
+                sender_ts_ms: None,
+                lifetime_ms: 60_000,
+            },
+            // 3. Incoming ring answered with a 25-minute persisted Call ended summary -> NEVER Missed.
+            ParsedCallNotification {
+                event_id: "$ring-long-call".to_owned(),
+                sender: "@alice:matrix.org".to_owned(),
+                sender_device_id: None,
+                notification_type: CallNotificationType::Ring,
+                origin_ts_ms: base_ts + 500_000,
+                sender_ts_ms: None,
+                lifetime_ms: 60_000,
+            },
+            // 4. Duplicate genuine missed ring -> emitted EXACTLY once.
+            ParsedCallNotification {
+                event_id: "$ring-real-miss".to_owned(),
+                sender: "@alice:matrix.org".to_owned(),
+                sender_device_id: None,
+                notification_type: CallNotificationType::Ring,
+                origin_ts_ms: base_ts + 3_000_000,
+                sender_ts_ms: None,
+                lifetime_ms: 60_000,
+            },
+            ParsedCallNotification {
+                event_id: "$ring-real-miss".to_owned(),
+                sender: "@alice:matrix.org".to_owned(),
+                sender_device_id: None,
+                notification_type: CallNotificationType::Ring,
+                origin_ts_ms: base_ts + 3_000_000,
+                sender_ts_ms: None,
+                lifetime_ms: 60_000,
+            },
+        ];
+        let existing_items = vec![build_call_notice_timeline_item(
+            "$sum-long".to_owned(),
+            "!dm:matrix.org".to_owned(),
+            "@alice:matrix.org".to_owned(),
+            Some("Alice".to_owned()),
+            base_ts + 500_000 + 1_505_000, // 25 min 5 sec after ring
+            CallNoticeKind::Ended,
+            "@alice:matrix.org".to_owned(),
+            Some("Alice".to_owned()),
+            Some(1_500), // 25 min duration
+            None,
+        )];
+        let local_joins = vec![base_ts + 205_000];
+        let names = HashMap::from([
+            ("@alice:matrix.org".to_owned(), Some("Alice".to_owned())),
+            ("@bob:matrix.org".to_owned(), Some("Bob".to_owned())),
+        ]);
+
+        // Group room / Space voice channel (`is_direct == false`) -> ZERO notices.
+        let group_out = synthesize_call_notices_from_history(
+            "!voice:matrix.org",
+            false,
+            Some("@bob:matrix.org"),
+            &existing_items,
+            &notifications,
+            &BTreeMap::new(),
+            &local_joins,
+            base_ts + 4_000_000,
+            &names,
+        );
+        assert!(group_out.is_empty());
+
+        // 1:1 DM (`is_direct == true`) -> ONLY the single deduplicated `$ring-real-miss`.
+        let dm_out = synthesize_call_notices_from_history(
+            "!dm:matrix.org",
+            true,
+            Some("@bob:matrix.org"),
+            &existing_items,
+            &notifications,
+            &BTreeMap::new(),
+            &local_joins,
+            base_ts + 4_000_000,
+            &names,
+        );
+        assert_eq!(dm_out.len(), 1);
+        assert_eq!(dm_out[0].event_id, "$ring-real-miss:call");
+        assert_eq!(dm_out[0].timestamp_ms, base_ts + 3_000_000);
+        assert!(matches!(
+            dm_out[0].payload,
+            TimelinePayload::SystemCallNotice {
+                kind: CallNoticeKind::Missed,
+                ..
+            }
         ));
     }
 

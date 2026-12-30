@@ -217,7 +217,10 @@ pub(super) fn render_timeline_event_row_inner(
             .rooms
             .iter()
             .find(|r| r.id == msg.room_id)
-            .is_some_and(|r| r.is_direct);
+            .is_some_and(|r| r.is_direct && r.kind != ratrix_core::RoomKind::Voice);
+        if !is_dm {
+            return div().into_any_element();
+        }
         let call_active = shell.rtc_state().connection.is_active();
         let caller_label = if caller_mxid.trim().is_empty() {
             msg.display_sender()
@@ -271,7 +274,7 @@ pub(super) fn render_timeline_event_row_inner(
             };
         let callback_room_id = msg.room_id.clone();
         let ts = msg.formatted_time.clone();
-        return div()
+        let notice_row = div()
             .id(SharedString::from(format!("call-notice-{}", msg.event_id)))
             .w_full()
             .px(px(spacing::SPACE_4))
@@ -345,6 +348,14 @@ pub(super) fn render_timeline_event_row_inner(
                     ),
             )
             .into_any_element();
+        return wrap_row_with_dividers(
+            notice_row,
+            &msg.room_id,
+            &msg.event_id,
+            show_unread_divider && !in_thread_drawer,
+            date_divider,
+            cx,
+        );
     }
     if let TimelinePayload::SystemPinNotice { target_event_id } = &msg.payload {
         let jump_room = msg.room_id.clone();
@@ -2006,10 +2017,26 @@ pub(super) fn render_timeline_event_row_inner(
         .children(row_action_bar)
         .into_any_element();
 
-    let mut wrapped = row_el;
+    wrap_row_with_dividers(
+        row_el,
+        &msg.room_id,
+        &msg.event_id,
+        show_unread_divider && !in_thread_drawer,
+        date_divider,
+        cx,
+    )
+}
 
-    if show_unread_divider && !in_thread_drawer {
-        let room_id_mark = msg.room_id.clone();
+fn wrap_row_with_dividers(
+    mut wrapped: AnyElement,
+    room_id: &str,
+    event_id: &str,
+    show_unread_divider: bool,
+    date_divider: Option<&str>,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    if show_unread_divider {
+        let room_id_mark = room_id.to_owned();
         let unread_el = div()
             .w_full()
             .px(px(spacing::SPACE_2))
@@ -2037,7 +2064,7 @@ pub(super) fn render_timeline_event_row_inner(
             )
             .child(
                 mono_ghost_button(
-                    SharedString::from(format!("unread-mark-read-{}", msg.event_id)),
+                    SharedString::from(format!("unread-mark-read-{event_id}")),
                     "[MARK AS READ]",
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {

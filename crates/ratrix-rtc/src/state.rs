@@ -230,6 +230,13 @@ impl RtcState {
         self.hardware = hardware;
     }
 
+    /// Returns `true` when outbound microphone transmission must be suppressed:
+    /// local mute, local deafen, OR room/moderator server-mute (`mic_force_muted_by_room`).
+    #[inline]
+    pub const fn effective_mic_muted(&self) -> bool {
+        self.mic_muted || self.deafened || self.mic_force_muted_by_room
+    }
+
     /// Pure command reducer: validates commands and returns state changes + declarative effects.
     pub fn reduce_command(&mut self, cmd: crate::protocol::RtcCommand) -> RtcReduceOutcome {
         use crate::protocol::RtcCommand;
@@ -264,20 +271,6 @@ impl RtcState {
                 RtcReduceOutcome::with_effect(true, RtcEffect::LeaveRoomCall)
             }
             RtcCommand::SetMicMuted(muted) => {
-                if !muted && self.mic_force_muted_by_room {
-                    // Unmute is locked by room power levels until moderator restores PL >= events_default.
-                    if !self.mic_muted {
-                        self.mic_muted = true;
-                        return RtcReduceOutcome::with_effect(
-                            true,
-                            RtcEffect::ApplyLocalMuteDeafen {
-                                mic_muted: true,
-                                deafened: self.deafened,
-                            },
-                        );
-                    }
-                    return RtcReduceOutcome::noop();
-                }
                 if !muted && self.deafened {
                     self.mic_muted = false;
                     self.deafened = false;
@@ -286,8 +279,9 @@ impl RtcState {
                         state_changed: true,
                         effects: vec![
                             RtcEffect::ApplyLocalMuteDeafen {
-                                mic_muted: false,
-                                deafened: false,
+                                mic_muted: self.mic_muted,
+                                deafened: self.deafened,
+                                server_muted: self.mic_force_muted_by_room,
                             },
                             RtcEffect::SyncPlaybackMixerState,
                         ],
@@ -303,6 +297,7 @@ impl RtcState {
                     RtcEffect::ApplyLocalMuteDeafen {
                         mic_muted: self.mic_muted,
                         deafened: self.deafened,
+                        server_muted: self.mic_force_muted_by_room,
                     },
                 )
             }
@@ -317,12 +312,7 @@ impl RtcState {
                     self.ptt_pressed = false;
                 } else {
                     self.deafened = false;
-                    self.mic_muted = if self.mic_force_muted_by_room {
-                        self.mic_muted_before_deafen = None;
-                        true
-                    } else {
-                        self.mic_muted_before_deafen.take().unwrap_or(false)
-                    };
+                    self.mic_muted = self.mic_muted_before_deafen.take().unwrap_or(false);
                 }
                 RtcReduceOutcome {
                     state_changed: true,
@@ -330,6 +320,7 @@ impl RtcState {
                         RtcEffect::ApplyLocalMuteDeafen {
                             mic_muted: self.mic_muted,
                             deafened: self.deafened,
+                            server_muted: self.mic_force_muted_by_room,
                         },
                         RtcEffect::SyncPlaybackMixerState,
                     ],
@@ -1307,7 +1298,6 @@ impl RtcState {
         self.local_participant_id = None;
         self.mic_force_muted_by_room = force_muted;
         if force_muted {
-            self.mic_muted = true;
             self.ptt_pressed = false;
             self.call_notice = Some(CALL_MUTED_BY_MODERATOR_NOTICE.to_owned());
         } else {
@@ -1697,25 +1687,25 @@ impl RtcState {
 
                 if !can_speak {
                     let newly_locked = !self.mic_force_muted_by_room;
-                    let mic_changed = !self.mic_muted;
                     let ptt_changed = self.ptt_pressed;
                     self.mic_force_muted_by_room = true;
-                    self.mic_muted = true;
+                    // Never overwrite local `mic_muted` or `mic_muted_before_deafen` on server-mute.
                     self.ptt_pressed = false;
                     if newly_locked {
                         self.call_notice = Some(CALL_MUTED_BY_MODERATOR_NOTICE.to_owned());
                     }
                     let mut effects = Vec::new();
-                    if newly_locked || mic_changed {
+                    if newly_locked {
                         effects.push(RtcEffect::ApplyLocalMuteDeafen {
-                            mic_muted: true,
+                            mic_muted: self.mic_muted,
                             deafened: self.deafened,
+                            server_muted: true,
                         });
                     }
                     if ptt_changed {
                         effects.push(RtcEffect::SetPttGate { pressed: false });
                     }
-                    if state_changed || newly_locked || mic_changed || ptt_changed {
+                    if state_changed || newly_locked || ptt_changed {
                         return RtcReduceOutcome {
                             state_changed: true,
                             effects,
@@ -1725,13 +1715,22 @@ impl RtcState {
                     return RtcReduceOutcome::noop();
                 }
 
-                // PL recovered (`can_be_in_call && can_speak`): unlock unmute controls.
+                // PL recovered (`can_be_in_call && can_speak`): clear server-mute while keeping
+                // local `mic_muted` and `mic_muted_before_deafen` untouched, and immediately
+                // re-sync outbound mic gating + LiveKit track mute state.
                 if self.mic_force_muted_by_room {
                     self.mic_force_muted_by_room = false;
                     if self.call_notice.as_deref() == Some(CALL_MUTED_BY_MODERATOR_NOTICE) {
                         self.call_notice = None;
                     }
-                    state_changed = true;
+                    return RtcReduceOutcome::with_effect(
+                        true,
+                        RtcEffect::ApplyLocalMuteDeafen {
+                            mic_muted: self.mic_muted,
+                            deafened: self.deafened,
+                            server_muted: false,
+                        },
+                    );
                 }
                 if state_changed {
                     RtcReduceOutcome::changed()
@@ -1970,6 +1969,7 @@ mod tests {
                 RtcEffect::ApplyLocalMuteDeafen {
                     mic_muted: true,
                     deafened: true,
+                    server_muted: false,
                 },
                 RtcEffect::SyncPlaybackMixerState,
             ]
@@ -1986,6 +1986,7 @@ mod tests {
                 RtcEffect::ApplyLocalMuteDeafen {
                     mic_muted: false,
                     deafened: false,
+                    server_muted: false,
                 },
                 RtcEffect::SyncPlaybackMixerState,
             ]
@@ -2015,6 +2016,7 @@ mod tests {
                 RtcEffect::ApplyLocalMuteDeafen {
                     mic_muted: true,
                     deafened: false,
+                    server_muted: false,
                 },
                 RtcEffect::SyncPlaybackMixerState,
             ]
@@ -2043,6 +2045,7 @@ mod tests {
                     RtcEffect::ApplyLocalMuteDeafen {
                         mic_muted: false,
                         deafened: false,
+                        server_muted: false,
                     },
                     RtcEffect::SyncPlaybackMixerState,
                 ]
@@ -2530,7 +2533,7 @@ mod tests {
         assert!(!s.call_join_blocked_rooms.contains("!chat:hs"));
         connect_to(&mut s, "!chat:hs");
 
-        // 4. call.member <= PL < events_default -> stay connected, force-mute + lock unmute/PTT.
+        // 4. call.member <= PL < events_default -> stay connected, server-mute without touching local mic_muted.
         let _ = s.reduce_command(RtcCommand::SetPttPressed(true));
         let mute_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
             RtcRoomModerationEvent::PowerLevelsUpdated {
@@ -2542,32 +2545,36 @@ mod tests {
         ));
         assert_eq!(s.connection, CallConnectionState::Connected);
         assert!(s.mic_force_muted_by_room);
-        assert!(s.mic_muted);
+        assert!(!s.mic_muted);
+        assert!(s.effective_mic_muted());
         assert!(!s.ptt_pressed);
         assert_eq!(
             s.call_notice.as_deref(),
             Some(CALL_MUTED_BY_MODERATOR_NOTICE)
         );
         assert!(mute_out.effects.contains(&RtcEffect::ApplyLocalMuteDeafen {
-            mic_muted: true,
+            mic_muted: false,
             deafened: false,
+            server_muted: true,
         }));
 
-        // Unmute and PTT attempts are locked while force-muted.
+        // Unmute and PTT attempts cannot bypass server-mute; local mic_muted stays untouched.
         let unmute_attempt = s.reduce_command(RtcCommand::SetMicMuted(false));
-        assert!(s.mic_muted);
+        assert!(!s.mic_muted);
+        assert!(s.effective_mic_muted());
         assert!(unmute_attempt.effects.is_empty());
         let ptt_attempt = s.reduce_command(RtcCommand::SetPttPressed(true));
         assert!(!s.ptt_pressed);
         assert!(ptt_attempt.effects.is_empty());
 
-        // Deafen -> undeafen keeps mic muted while force-muted.
+        // Deafen -> undeafen preserves local mic_muted=false while keeping effective_mic_muted=true.
         let _ = s.reduce_command(RtcCommand::SetDeafened(true));
         let _ = s.reduce_command(RtcCommand::SetDeafened(false));
         assert!(!s.deafened);
-        assert!(s.mic_muted);
+        assert!(!s.mic_muted);
+        assert!(s.effective_mic_muted());
 
-        // 5. PL recovery (>= events_default) unlocks unmute controls.
+        // 5. PL recovery (>= events_default) clears server-mute and immediately restores outbound audio.
         let recover_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
             RtcRoomModerationEvent::PowerLevelsUpdated {
                 room_id: "!chat:hs".to_owned(),
@@ -2578,14 +2585,15 @@ mod tests {
         ));
         assert!(recover_out.state_changed);
         assert!(!s.mic_force_muted_by_room);
-        assert!(s.call_notice.is_none());
-        let unmute_ok = s.reduce_command(RtcCommand::SetMicMuted(false));
         assert!(!s.mic_muted);
+        assert!(!s.effective_mic_muted());
+        assert!(s.call_notice.is_none());
         assert_eq!(
-            unmute_ok.effects,
+            recover_out.effects,
             vec![RtcEffect::ApplyLocalMuteDeafen {
                 mic_muted: false,
                 deafened: false,
+                server_muted: false,
             }]
         );
 
@@ -2682,14 +2690,15 @@ mod tests {
         assert!(s.call_muted_rooms.contains("!voice:hs"));
         assert!(!s.call_join_blocked_rooms.contains("!voice:hs"));
 
-        // Cold-join MUST set mic_force_muted_by_room = true and mic_muted = true IMMEDIATELY
-        // (before TransportConnected / mic track publish).
+        // Cold-join MUST set mic_force_muted_by_room = true and effective_mic_muted() = true
+        // IMMEDIATELY (before TransportConnected / mic track publish) without overwriting local mic_muted.
         let join_out = s.reduce_command(RtcCommand::JoinCall {
             room_id: "!voice:hs".to_owned(),
         });
         assert_eq!(s.connection, CallConnectionState::DiscoveringFocus);
         assert!(s.mic_force_muted_by_room);
-        assert!(s.mic_muted);
+        assert!(!s.mic_muted);
+        assert!(s.effective_mic_muted());
         assert!(!s.ptt_pressed);
         assert_eq!(
             s.call_notice.as_deref(),
@@ -2705,7 +2714,8 @@ mod tests {
             .reduce_command(RtcCommand::SetMicMuted(false))
             .effects
             .is_empty());
-        assert!(s.mic_muted);
+        assert!(!s.mic_muted);
+        assert!(s.effective_mic_muted());
         assert!(s
             .reduce_command(RtcCommand::SetPttPressed(true))
             .effects
@@ -2720,7 +2730,8 @@ mod tests {
         let _ = s.reduce_command(RtcCommand::SetDeafened(true));
         let _ = s.reduce_command(RtcCommand::SetDeafened(false));
         assert!(!s.deafened);
-        assert!(s.mic_muted);
+        assert!(!s.mic_muted);
+        assert!(s.effective_mic_muted());
         assert!(s.mic_force_muted_by_room);
 
         // Leaving the muted room and joining an unmuted room clears mic_force_muted_by_room.
@@ -3024,5 +3035,184 @@ mod tests {
         let leave = state.reduce_command(RtcCommand::LeaveCall);
         assert!(leave.state_changed);
         assert!(state.active_screenshare.is_none());
+    }
+
+    #[test]
+    fn server_mute_decouples_from_local_mic_muted_for_unmuted_muted_and_deafened_targets() {
+        use crate::protocol::RtcRoomModerationEvent;
+
+        let connect = |room_id: &str| -> RtcState {
+            let mut s = test_state();
+            let _ = s.reduce_command(RtcCommand::JoinCall {
+                room_id: room_id.to_owned(),
+            });
+            s.reduce_internal_event(RtcInternalEvent::TransportConnected {
+                room_id: room_id.to_owned(),
+                local_participant_id: "@bob:hs:BDEV".to_owned(),
+                e2ee_status: CallE2eeStatus::Unencrypted,
+            });
+            s
+        };
+
+        // (a) Locally unmuted -> server-muted -> server-unmuted:
+        // `mic_muted` stays `false`, effective gate blocks while server-muted, resumes immediately on unmute.
+        let mut s = connect("!voice:hs");
+        assert!(!s.mic_muted);
+        assert!(!s.mic_force_muted_by_room);
+        assert!(!s.effective_mic_muted());
+
+        let mute_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!voice:hs".to_owned(),
+                local_power_level: -1,
+                events_default: 0,
+                call_member_level: -1,
+            },
+        ));
+        assert!(s.mic_force_muted_by_room);
+        assert!(!s.mic_muted, "server-mute must never flip local mic_muted");
+        assert!(s.effective_mic_muted());
+        assert!(mute_out.effects.contains(&RtcEffect::ApplyLocalMuteDeafen {
+            mic_muted: false,
+            deafened: false,
+            server_muted: true,
+        }));
+
+        let unmute_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!voice:hs".to_owned(),
+                local_power_level: 0,
+                events_default: 0,
+                call_member_level: -1,
+            },
+        ));
+        assert!(!s.mic_force_muted_by_room);
+        assert!(
+            !s.mic_muted,
+            "server-unmute must leave local mic_muted=false"
+        );
+        assert!(!s.effective_mic_muted());
+        assert_eq!(
+            unmute_out.effects,
+            vec![RtcEffect::ApplyLocalMuteDeafen {
+                mic_muted: false,
+                deafened: false,
+                server_muted: false,
+            }]
+        );
+
+        // (b) Locally muted (`mic_muted=true`) -> server-muted -> server-unmuted:
+        // `mic_muted` MUST stay `true` (never force-unmuted!) and outbound audio remains muted.
+        let mut s_muted = connect("!voice:hs");
+        let _ = s_muted.reduce_command(RtcCommand::SetMicMuted(true));
+        assert!(s_muted.mic_muted);
+        let _ = s_muted.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!voice:hs".to_owned(),
+                local_power_level: -1,
+                events_default: 0,
+                call_member_level: -1,
+            },
+        ));
+        assert!(s_muted.mic_force_muted_by_room);
+        assert!(s_muted.mic_muted);
+        assert!(s_muted.effective_mic_muted());
+
+        let unmute_muted = s_muted.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!voice:hs".to_owned(),
+                local_power_level: 0,
+                events_default: 0,
+                call_member_level: -1,
+            },
+        ));
+        assert!(!s_muted.mic_force_muted_by_room);
+        assert!(
+            s_muted.mic_muted,
+            "server-unmute must NEVER force-unmute a locally muted user"
+        );
+        assert!(s_muted.effective_mic_muted());
+        assert_eq!(
+            unmute_muted.effects,
+            vec![RtcEffect::ApplyLocalMuteDeafen {
+                mic_muted: true,
+                deafened: false,
+                server_muted: false,
+            }]
+        );
+
+        // (c) Target deafened -> server-muted -> server-unmuted -> undeafened:
+        // `mic_muted_before_deafen` and `mic_muted` remain intact for both initial states.
+        for initially_muted in [false, true] {
+            let mut sd = connect("!voice:hs");
+            if initially_muted {
+                let _ = sd.reduce_command(RtcCommand::SetMicMuted(true));
+            }
+            let _ = sd.reduce_command(RtcCommand::SetDeafened(true));
+            assert!(sd.deafened);
+            assert!(sd.mic_muted);
+            assert_eq!(sd.mic_muted_before_deafen, Some(initially_muted));
+
+            let _ = sd.reduce_command(RtcCommand::EnforceRoomModeration(
+                RtcRoomModerationEvent::PowerLevelsUpdated {
+                    room_id: "!voice:hs".to_owned(),
+                    local_power_level: -1,
+                    events_default: 0,
+                    call_member_level: -1,
+                },
+            ));
+            assert!(sd.mic_force_muted_by_room);
+            assert_eq!(sd.mic_muted_before_deafen, Some(initially_muted));
+            assert!(sd.effective_mic_muted());
+
+            let _ = sd.reduce_command(RtcCommand::EnforceRoomModeration(
+                RtcRoomModerationEvent::PowerLevelsUpdated {
+                    room_id: "!voice:hs".to_owned(),
+                    local_power_level: 0,
+                    events_default: 0,
+                    call_member_level: -1,
+                },
+            ));
+            assert!(!sd.mic_force_muted_by_room);
+            assert!(sd.deafened);
+            assert!(sd.mic_muted);
+            assert_eq!(sd.mic_muted_before_deafen, Some(initially_muted));
+            assert!(sd.effective_mic_muted());
+
+            let _ = sd.reduce_command(RtcCommand::SetDeafened(false));
+            assert!(!sd.deafened);
+            assert_eq!(sd.mic_muted, initially_muted);
+            assert_eq!(sd.mic_muted_before_deafen, None);
+            assert_eq!(sd.effective_mic_muted(), initially_muted);
+        }
+
+        // Also: deafened -> server-muted -> undeafened (still server-muted) -> server-unmuted:
+        // restores pre-deafen `mic_muted=false` cleanly without leaking audio during server-mute.
+        let mut sd2 = connect("!voice:hs");
+        let _ = sd2.reduce_command(RtcCommand::SetDeafened(true));
+        let _ = sd2.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!voice:hs".to_owned(),
+                local_power_level: -1,
+                events_default: 0,
+                call_member_level: -1,
+            },
+        ));
+        let _ = sd2.reduce_command(RtcCommand::SetDeafened(false));
+        assert!(!sd2.deafened);
+        assert!(!sd2.mic_muted);
+        assert!(sd2.mic_force_muted_by_room);
+        assert!(sd2.effective_mic_muted());
+        let _ = sd2.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!voice:hs".to_owned(),
+                local_power_level: 0,
+                events_default: 0,
+                call_member_level: -1,
+            },
+        ));
+        assert!(!sd2.mic_force_muted_by_room);
+        assert!(!sd2.mic_muted);
+        assert!(!sd2.effective_mic_muted());
     }
 }

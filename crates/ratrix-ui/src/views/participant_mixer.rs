@@ -4,7 +4,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
     MouseMoveEvent, SharedString, Window,
 };
-use ratrix_core::{AppState, CallPowerLevelModerationAction, RoomMembersSnapshot};
+use ratrix_core::{AppState, CallPowerLevelModerationAction, CoreCommand, RoomMembersSnapshot};
 use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
@@ -405,6 +405,44 @@ pub fn build_reset_volumes_command(participant_id: &str) -> RtcViewCommand {
     RtcViewCommand::ResetParticipantVolumes {
         participant_id: participant_id.to_owned(),
     }
+}
+
+/// Builds the server-side Matrix power-level moderation command (`CoreCommand::ModerateCallPowerLevel`)
+/// for `[MUTE IN CALL]` / `[UNMUTE IN CALL]` without ever touching local participant volume/mute
+/// overrides or emitting any `RtcViewCommand`.
+pub fn build_call_moderation_mute_command(
+    snapshot: Option<&RoomMembersSnapshot>,
+    local_user_id: Option<&str>,
+    room_id: &str,
+    target_user_id: &str,
+    is_direct: bool,
+    mute: bool,
+) -> Option<CoreCommand> {
+    let trimmed_room = room_id.trim();
+    let trimmed_target = target_user_id.trim();
+    if trimmed_room.is_empty() || trimmed_target.is_empty() {
+        return None;
+    }
+    let perms = resolve_call_participant_moderation_permissions(
+        snapshot,
+        local_user_id,
+        trimmed_target,
+        is_direct,
+    );
+    let action = if mute {
+        perms
+            .can_mute_in_call
+            .then_some(CallPowerLevelModerationAction::MuteInCall)?
+    } else {
+        perms
+            .can_unmute_in_call
+            .then_some(CallPowerLevelModerationAction::UnmuteInCall)?
+    };
+    Some(CoreCommand::ModerateCallPowerLevel {
+        room_id: trimmed_room.to_owned(),
+        user_id: trimmed_target.to_owned(),
+        action,
+    })
 }
 
 /// Formats the compact inline voice override badge for remote participant rows/tiles.
@@ -2559,5 +2597,116 @@ mod tests {
             "!voice:hs",
             "@zombie:hs"
         ));
+    }
+
+    #[test]
+    fn moderator_mute_and_unmute_dispatch_server_moderation_only_without_touching_local_mixer() {
+        use ratrix_core::{RoomMemberItem, RoomMemberMembership, RoomMemberRole};
+
+        let mut bob = make_participant("@bob:hs:BDEV", "@bob:hs", "Bob", true);
+        bob.audio.voice_volume = 1.4;
+        bob.audio.voice_muted = false;
+        bob.audio.stream_volume = 0.7;
+        bob.audio.stream_muted = true;
+        let bob_before = bob.clone();
+
+        let target_unmuted = RoomMemberItem {
+            user_id: "@bob:hs".to_owned(),
+            display_name: "Bob".to_owned(),
+            avatar_url: None,
+            power_level: 0,
+            role: RoomMemberRole::Member,
+            membership: RoomMemberMembership::Joined,
+        };
+        let target_server_muted = RoomMemberItem {
+            power_level: -1,
+            ..target_unmuted.clone()
+        };
+
+        let snap_unmuted = RoomMembersSnapshot {
+            members: vec![target_unmuted],
+            local_power_level: 100,
+            kick_level: 50,
+            redact_level: 50,
+            power_levels_event_level: 100,
+            events_default: 0,
+            users_default: 0,
+            call_member_level: 0,
+            call_member_explicit: true,
+            ..Default::default()
+        };
+        let snap_muted = RoomMembersSnapshot {
+            members: vec![target_server_muted],
+            call_member_level: -1,
+            ..snap_unmuted.clone()
+        };
+
+        // Clicking [MUTE IN CALL] produces ONLY the Matrix server-moderation CoreCommand.
+        let mute_cmd = build_call_moderation_mute_command(
+            Some(&snap_unmuted),
+            Some("@admin:hs"),
+            "!voice:hs",
+            "@bob:hs",
+            false,
+            true,
+        );
+        assert_eq!(
+            mute_cmd,
+            Some(CoreCommand::ModerateCallPowerLevel {
+                room_id: "!voice:hs".to_owned(),
+                user_id: "@bob:hs".to_owned(),
+                action: CallPowerLevelModerationAction::MuteInCall,
+            })
+        );
+        // Clicking [UNMUTE IN CALL] on an already unmuted member is rejected cleanly.
+        assert_eq!(
+            build_call_moderation_mute_command(
+                Some(&snap_unmuted),
+                Some("@admin:hs"),
+                "!voice:hs",
+                "@bob:hs",
+                false,
+                false,
+            ),
+            None
+        );
+
+        // Clicking [UNMUTE IN CALL] on a server-muted member produces ONLY UnmuteInCall.
+        let unmute_cmd = build_call_moderation_mute_command(
+            Some(&snap_muted),
+            Some("@admin:hs"),
+            "!voice:hs",
+            "@bob:hs",
+            false,
+            false,
+        );
+        assert_eq!(
+            unmute_cmd,
+            Some(CoreCommand::ModerateCallPowerLevel {
+                room_id: "!voice:hs".to_owned(),
+                user_id: "@bob:hs".to_owned(),
+                action: CallPowerLevelModerationAction::UnmuteInCall,
+            })
+        );
+
+        // 1:1 DMs never emit server-moderation commands.
+        assert_eq!(
+            build_call_moderation_mute_command(
+                Some(&snap_unmuted),
+                Some("@admin:hs"),
+                "!dm:hs",
+                "@bob:hs",
+                true,
+                true,
+            ),
+            None
+        );
+
+        // Moderator's local per-user mixer mute & gain overrides remain 100% untouched.
+        assert_eq!(bob, bob_before);
+        assert!((bob.voice_gain() - 1.4).abs() < 1e-6);
+        assert!(!bob.voice_locally_muted());
+        assert!((bob.screenshare_audio_gain() - 0.7).abs() < 1e-6);
+        assert!(bob.screenshare_audio_locally_muted());
     }
 }
