@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-30
+
+Focused quality and polish release adding one-key Quick-Share defaults, sharper zero-allocation dual-app split scaling, Encoder Rack live audio draft staging, decoupled moderator server-mute handling, DM-only call notices, and a stacked `Toggle Screenshare` keybindings row layout.
+
+### Added
+- **Direct Quick-Share Keybind & Defaults Modal (`e3d7e69`):** Pressing `Toggle Screenshare` now starts or stops entire-screen sharing directly using persisted `QuickShareDefaults` (Native resolution, `30 fps`, auto resolution-matched bitrate, System Audio ON, best available hardware encoder, multi-monitor default display picker, and persisted Wayland `persist_mode = 2` monitor-only restore token), configurable via **Settings → Keybindings → `[CONFIGURE QUICK SHARE]`**.
+
+### Fixed
+- **Dual-App Split Quality & Sharpness (`e3d7e69`):** Replaced nearest-neighbor downscaling in `DualFrameCompositor` with zero-allocation fixed-point bilinear / area-box downscaling and tight-packed 16-aligned dual canvases (`2560x720` Side-by-Side, `2304x896` Focus 70/30, `1360x1520` Top/Bottom) with pixel-area budget preservation in `ratrix-rtc`, eliminating wasted letterbox black bars and aliased text while leaving single-app screenshare untouched.
+- **Encoder Rack Live Footer & Draft Audio Staging (`e3d7e69`):** Fixed `[Apply Changes]` overflowing the modal border, staged live audio toggle and app filter edits in the Encoder Rack draft until `[Apply Changes]` is clicked (applying seamlessly without restarting video), and removed the redundant Dual-App `Audio: App A | App B | Both | All Desktop` row.
+- **Moderator Server-Mute Decoupling (`693f5a6`):** Decoupled `server_muted` from local `mic_muted` and `mic_muted_before_deafen`, ensured zero outbound mic audio reaches the server while server-muted, fixed unmute power-level calculation (`users_default.max(events_default)`), and preserved the target's exact last local mute state upon server unmute without touching the moderator's local mixer.
+- **DM-Only Call Notices (`693f5a6`):** Restricted `"Missed call"`, `"Declined call"`, and call-summary synthesis strictly to 1:1 DMs (eliminating stray notices in group rooms and Space voice channels) and fixed duplicate/replayed/out-of-order call notices across syncs and room switches.
+- **Keybindings UI Layout:** Stacked the `Toggle Screenshare` row vertically in **Settings → Keybindings** so description text renders at full width above the action buttons.
+
 ## [0.5.0] - 2026-12-29
 
 Major feature and performance release introducing dual-app simultaneous screenshare with a live layout compositor, per-app selective audio sharing, stream zoom and drag-pan, configurable in-app and cross-platform global hotkeys, Matrix server-saved profile status, message forwarding, public room directory, E2EE room key export/import, OS-aware "What's New" popup, hardware-first GPU selection, DM history backfill pagination, startup key-backup `429` storm elimination, and active-room `@` mention scoping.
@@ -567,7 +581,8 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.16...v0.5.0
 [0.4.16]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.15...v0.4.16
 [0.4.15]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.14...v0.4.15

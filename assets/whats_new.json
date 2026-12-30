@@ -1,5 +1,27 @@
 [
   {
+    "version": "0.5.1",
+    "headline": "Sharper split-screen sharing, one-key Quick Share & call moderation fixes",
+    "all": [
+      "Side-by-Side, Focus 70/30, and Top-and-Bottom dual-app screenshares are now noticeably sharper and pack more screen area without wasted black bars.",
+      "Pressing your Toggle Screenshare shortcut now starts or stops full-screen sharing immediately using your saved Quick-Share defaults (resolution, frame rate, bitrate, system audio, encoder, and default monitor).",
+      "Fixed the Apply Changes button overflowing the Encoder Rack window, kept live audio changes staged until you click Apply Changes (without restarting your video), and removed the redundant Dual-App audio row.",
+      "Fixed the Toggle Screenshare row in Settings -> Keybindings so its description spans cleanly at full width above the buttons.",
+      "Being server-muted by a moderator no longer overwrites your own mute toggle, completely silences your mic while muted, and restores your exact previous mute state when unmuted.",
+      "Stopped stray missed-call and declined-call notices from appearing in group rooms and Space voice channels, and prevented duplicate or out-of-order call notices after reconnecting."
+    ],
+    "linux": [
+      "Wayland remembers your chosen Quick-Share monitor so one-key full-screen sharing can restart on the right display without extra prompts."
+    ],
+    "windows": [
+      "Pick your preferred default display for one-key Quick-Share across multi-monitor Windows setups in Settings -> Keybindings."
+    ],
+    "other_os_note": {
+      "for_linux": "Bug fixes and improvements for Windows — no changes needed on Linux.",
+      "for_windows": "Bug fixes and improvements for Linux — no changes needed on Windows."
+    }
+  },
+  {
     "version": "0.5.0",
     "headline": "Dual-app screenshare, per-app audio, global hotkeys & faster startup",
     "all": [

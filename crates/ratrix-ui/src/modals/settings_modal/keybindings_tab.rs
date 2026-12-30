@@ -17,6 +17,10 @@ use crate::{
     },
 };
 
+pub(super) const fn row_stacks_controls_below(action: KeybindAction) -> bool {
+    matches!(action, KeybindAction::ToggleScreenshare)
+}
+
 pub(super) fn render_keybindings_tab(
     shell: &RatrixShell,
     cx: &mut Context<RatrixShell>,
@@ -41,6 +45,7 @@ pub(super) fn render_keybindings_tab(
                     let is_global_conflicted = global_status.is_action_conflicted(action);
                     let portal_trigger =
                         global_status.portal_trigger_for(action).map(str::to_owned);
+                    let stack_controls_below = row_stacks_controls_below(action);
                     let badge_text = if is_recording {
                         "[PRESS KEYS...]".to_owned()
                     } else {
@@ -51,6 +56,173 @@ pub(super) fn render_keybindings_tab(
                     let record_id = SharedString::from(format!("settings-kb-rec-{action:?}"));
                     let clear_id = SharedString::from(format!("settings-kb-clr-{action:?}"));
 
+                    let info = div()
+                        .when(stack_controls_below, |el| el.w_full())
+                        .when(!stack_controls_below, |el| el.flex_1().min_w_0())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(action.label()),
+                                )
+                                .when_some(portal_trigger, |hdr, trig| {
+                                    hdr.child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .text_color(semantic_rgb(semantic::OK_FG))
+                                            .child(SharedString::from(format!("PORTAL: {trig}"))),
+                                    )
+                                })
+                                .when(is_global_conflicted, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(semantic_rgb(semantic::WARN_FG))
+                                            .child("[CONFLICT]"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(action.description()),
+                        );
+
+                    let controls = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .when(stack_controls_below, |el| el.w_full().flex_wrap())
+                        .when(!stack_controls_below, |el| el.flex_shrink_0())
+                        .when(action == KeybindAction::ToggleScreenshare, |controls| {
+                            controls.child(
+                                mono_ghost_button(
+                                    "settings-kb-configure-quick-share",
+                                    "[CONFIGURE QUICK SHARE]",
+                                )
+                                .flex_shrink_0()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.open_quick_share_config_modal(cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .when(is_global_eligible, |controls| {
+                            controls.child(
+                                mono_toggle_button(
+                                    global_id,
+                                    if is_global_enabled {
+                                        "[GLOBAL: ON]"
+                                    } else {
+                                        "[GLOBAL]"
+                                    },
+                                    is_global_enabled,
+                                )
+                                .flex_shrink_0()
+                                .when(is_global_conflicted, |btn| {
+                                    btn.bg(semantic_rgb(semantic::WARN_BG))
+                                        .border_color(semantic_rgb(semantic::WARN_BORDER))
+                                        .text_color(semantic_rgb(semantic::WARN_FG))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.toggle_keybind_global_scope(action, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_MICRO))
+                                .border_1()
+                                .bg(if is_recording {
+                                    semantic_rgb(semantic::WARN_BG)
+                                } else {
+                                    mono_rgb(palette::BG_BASE)
+                                })
+                                .border_color(if is_recording {
+                                    semantic_rgb(semantic::WARN_BORDER)
+                                } else if is_bound {
+                                    mono_rgb(palette::BORDER_STRONG)
+                                } else {
+                                    mono_rgb(palette::BORDER_SUBTLE)
+                                })
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if is_recording {
+                                    semantic_rgb(semantic::WARN_FG)
+                                } else if is_bound {
+                                    mono_rgb(palette::PURE_WHITE)
+                                } else {
+                                    mono_rgb(palette::TEXT_MUTED)
+                                })
+                                .child(SharedString::from(badge_text)),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                record_id,
+                                if is_recording {
+                                    "[PRESS KEYS...]"
+                                } else {
+                                    "[RECORD]"
+                                },
+                                is_recording,
+                            )
+                            .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if this.keybind_recorder.recording_action == Some(action) {
+                                        this.cancel_keybind_recording(cx);
+                                    } else {
+                                        this.start_keybind_recording(action, window, cx);
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            mono_ghost_button(clear_id, "[CLEAR]")
+                                .flex_shrink_0()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .when(!is_bound, |btn| {
+                                    btn.text_color(mono_rgb(palette::TEXT_MUTED))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_keybind_action(action, cx);
+                                })),
+                        );
+
                     div()
                         .id(row_id)
                         .w_full()
@@ -58,174 +230,16 @@ pub(super) fn render_keybindings_tab(
                         .border_b_1()
                         .border_color(mono_rgb(palette::BORDER_SUBTLE))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(spacing::SPACE_3))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(spacing::SPACE_2))
-                                        .child(
-                                            div()
-                                                .font_family(typography::FONT_TABULAR_MONO)
-                                                .text_size(px(typography::TEXT_XS))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(mono_rgb(palette::PURE_WHITE))
-                                                .child(action.label()),
-                                        )
-                                        .when_some(portal_trigger, |hdr, trig| {
-                                            hdr.child(
-                                                div()
-                                                    .font_family(typography::FONT_TABULAR_MONO)
-                                                    .text_size(px(typography::TEXT_XS))
-                                                    .text_color(semantic_rgb(semantic::OK_FG))
-                                                    .child(SharedString::from(format!(
-                                                        "PORTAL: {trig}"
-                                                    ))),
-                                            )
-                                        })
-                                        .when(is_global_conflicted, |hdr| {
-                                            hdr.child(
-                                                div()
-                                                    .font_family(typography::FONT_TABULAR_MONO)
-                                                    .text_size(px(typography::TEXT_XS))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(semantic_rgb(semantic::WARN_FG))
-                                                    .child("[CONFLICT]"),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_UI_SANS)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                                        .child(action.description()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .flex_shrink_0()
-                                .when(action == KeybindAction::ToggleScreenshare, |controls| {
-                                    controls.child(
-                                        mono_ghost_button(
-                                            "settings-kb-configure-quick-share",
-                                            "[CONFIGURE QUICK SHARE]",
-                                        )
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.open_quick_share_config_modal(cx);
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .when(is_global_eligible, |controls| {
-                                    controls.child(
-                                        mono_toggle_button(
-                                            global_id,
-                                            if is_global_enabled {
-                                                "[GLOBAL: ON]"
-                                            } else {
-                                                "[GLOBAL]"
-                                            },
-                                            is_global_enabled,
-                                        )
-                                        .when(is_global_conflicted, |btn| {
-                                            btn.bg(semantic_rgb(semantic::WARN_BG))
-                                                .border_color(semantic_rgb(semantic::WARN_BORDER))
-                                                .text_color(semantic_rgb(semantic::WARN_FG))
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.toggle_keybind_global_scope(action, cx);
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .px(px(spacing::SPACE_2))
-                                        .py(px(spacing::SPACE_MICRO))
-                                        .border_1()
-                                        .bg(if is_recording {
-                                            semantic_rgb(semantic::WARN_BG)
-                                        } else {
-                                            mono_rgb(palette::BG_BASE)
-                                        })
-                                        .border_color(if is_recording {
-                                            semantic_rgb(semantic::WARN_BORDER)
-                                        } else if is_bound {
-                                            mono_rgb(palette::BORDER_STRONG)
-                                        } else {
-                                            mono_rgb(palette::BORDER_SUBTLE)
-                                        })
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(if is_recording {
-                                            semantic_rgb(semantic::WARN_FG)
-                                        } else if is_bound {
-                                            mono_rgb(palette::PURE_WHITE)
-                                        } else {
-                                            mono_rgb(palette::TEXT_MUTED)
-                                        })
-                                        .child(SharedString::from(badge_text)),
-                                )
-                                .child(
-                                    mono_toggle_button(
-                                        record_id,
-                                        if is_recording {
-                                            "[PRESS KEYS...]"
-                                        } else {
-                                            "[RECORD]"
-                                        },
-                                        is_recording,
-                                    )
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            if this.keybind_recorder.recording_action
-                                                == Some(action)
-                                            {
-                                                this.cancel_keybind_recording(cx);
-                                            } else {
-                                                this.start_keybind_recording(action, window, cx);
-                                            }
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    mono_ghost_button(clear_id, "[CLEAR]")
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .when(!is_bound, |btn| {
-                                            btn.text_color(mono_rgb(palette::TEXT_MUTED))
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.clear_keybind_action(action, cx);
-                                        })),
-                                ),
-                        )
+                        .when(stack_controls_below, |row| {
+                            row.flex_col().gap(px(spacing::SPACE_2))
+                        })
+                        .when(!stack_controls_below, |row| {
+                            row.items_center()
+                                .justify_between()
+                                .gap(px(spacing::SPACE_3))
+                        })
+                        .child(info)
+                        .child(controls)
                         .into_any_element()
                 })
                 .collect();
@@ -432,4 +446,24 @@ pub(super) fn render_keybindings_tab(
         .child(mono_hairline_h())
         .children(groups)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_screenshare_row_stacks_controls_below_description() {
+        assert!(row_stacks_controls_below(KeybindAction::ToggleScreenshare));
+        for group in KeybindGroup::ALL {
+            for action in KeybindAction::for_group(group) {
+                if action != KeybindAction::ToggleScreenshare {
+                    assert!(
+                        !row_stacks_controls_below(action),
+                        "expected {action:?} to use standard horizontal row layout"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -11,7 +11,7 @@ Once the first release containing `ratrix-v<version>-x86_64-windows-setup.exe` i
 
    ```bash
    python3 packaging/winget/generate_manifests.py \
-     --version 0.4.7 \
+     --version 0.5.1 \
      --sums-file SHA256SUMS.txt \
      --out /path/to/winget-pkgs
    ```
@@ -19,7 +19,7 @@ Once the first release containing `ratrix-v<version>-x86_64-windows-setup.exe` i
 3. On Windows, validate the generated directory before opening the PR:
 
    ```powershell
-   winget validate --manifest C:\path\to\winget-pkgs\manifests\m\M-K-B-Solutions\Ratrix\0.4.7
+   winget validate --manifest C:\path\to\winget-pkgs\manifests\m\M-K-B-Solutions\Ratrix\0.5.1
    ```
 
 4. Submit a pull request to `microsoft/winget-pkgs` with the three generated files under `manifests/m/M-K-B-Solutions/Ratrix/<version>/`.
